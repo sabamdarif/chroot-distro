@@ -169,6 +169,8 @@ chroot-distro login ubuntu --bind "$PWD:/work:ro" --work-dir /work
 - **Opening another shell.** Use the same isolation settings as the running
   session. You can add folders or variables. Chroot-Distro skips folders that
   conflict with mounts already in use.
+- **Guest commands on Termux.** Programs use paths inside the container
+  independently of the host's `termux-exec` preload.
 
 ### run
 
