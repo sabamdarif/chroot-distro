@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
-from chroot_distro.syscalls import nsenter
+from chroot_distro.syscalls import chroot, foreground, nsenter
 from chroot_distro.syscalls._constants import CLONE_NEWNS, CLONE_NEWUSER
 
 
@@ -186,3 +186,15 @@ def test_deferred_mount_namespace_is_retried_after_user_namespace():
         nsenter.enter_namespaces(42, CLONE_NEWNS | CLONE_NEWUSER)
 
     assert order == [CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWNS]
+
+
+def test_enter_and_run_leaves_guest_privileges_to_chroot_setup(monkeypatch):
+    order = []
+    monkeypatch.setattr(foreground, "run_foreground", lambda launch, **kwargs: launch(None))
+    monkeypatch.setattr(nsenter, "enter_namespaces", lambda *a, **kw: order.append("setns"))
+    monkeypatch.setattr(chroot, "_apply_guest_privileges", lambda **kw: order.append("privileges"))
+    monkeypatch.setattr(chroot, "_try_exec", lambda *a: order.append("exec"))
+
+    nsenter.enter_and_run_with_pty(42, CLONE_NEWNS, ["/bin/sh"], setup=lambda: order.append("setup"))
+
+    assert order == ["setns", "setup", "exec"]
