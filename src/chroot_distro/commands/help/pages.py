@@ -589,7 +589,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
             ),
             ("-w, --work-dir [PATH]", "Set the initial working directory."),
             ("-e, --env VAR=VALUE", "Set an environment variable. Can be specified multiple times."),
-            ("--get-chroot-cmd", "Print the fully assembled chroot command line and exit without running it."),
+            ("--get-chroot-cmd", "Print a shell command that repeats this request through chroot-distro."),
         ],
         "examples": [
             f"{PROGRAM_NAME} login ubuntu",
@@ -838,7 +838,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
                 "printed) and the container stays mounted. Stop the detached "
                 f"command with '{PROGRAM_NAME} kill CONTAINER'.",
             ),
-            ("--get-chroot-cmd", "Print the fully assembled chroot command line and exit without running it."),
+            ("--get-chroot-cmd", "Print a shell command that repeats this request through chroot-distro."),
         ],
         "examples": [
             f"{PROGRAM_NAME} run nextcloud",

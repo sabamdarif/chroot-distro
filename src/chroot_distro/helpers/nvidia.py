@@ -462,7 +462,7 @@ def nvidia_env_vars() -> dict[str, str]:
     return env
 
 
-def setup_ldconfig_for_wsl(rootfs: str) -> None:
+def setup_ldconfig_for_wsl(root_fd: int) -> None:
     """Ensure ``/usr/lib/wsl/lib`` is in the guest's ldconfig search path.
 
     Creates ``/etc/ld.so.conf.d/wsl-nvidia.conf`` inside the rootfs
@@ -471,12 +471,10 @@ def setup_ldconfig_for_wsl(rootfs: str) -> None:
     """
     try:
         with contextlib.ExitStack() as stack:
-            root_fd = dirfd.opendir(rootfs)
-            stack.callback(os.close, root_fd)
             parts = safe_resolve_parts_at(root_fd, ("etc", "ld.so.conf.d"))
             if parts is None:
                 return
-            parent_fd = dirfd.descend_at(root_fd, parts, create=True)
+            parent_fd = dirfd.descend_at(root_fd, parts, create=True, same_mount=True)
             stack.callback(os.close, parent_fd)
             if dirfd.exists_at(parent_fd, "wsl-nvidia.conf"):
                 return
@@ -539,7 +537,6 @@ def get_nvidia_integration(
     if is_wsl():
         wsl_binds = find_wsl_libraries(rootfs)
         binds.extend(wsl_binds)
-        setup_ldconfig_for_wsl(rootfs)
     else:
         binds.extend(find_nvidia_libraries(rootfs))
 

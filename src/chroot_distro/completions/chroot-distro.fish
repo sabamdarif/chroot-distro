@@ -278,7 +278,7 @@ complete -c chroot-distro -n __chroot_distro_seen_login \
 complete -c chroot-distro -f -n __chroot_distro_seen_login \
     -s e -l env        -r -d 'Set environment variable VAR=VALUE (repeatable)'
 complete -c chroot-distro -f -n __chroot_distro_seen_login \
-    -l get-chroot-cmd      -d 'Print the chroot command line and exit'
+    -l get-chroot-cmd      -d 'Print a command to repeat this request'
 complete -c chroot-distro -f -n __chroot_distro_seen_login \
     -s h -l help          -d 'Show help'
 
@@ -403,7 +403,7 @@ complete -c chroot-distro -f -n '__chroot_distro_seen_command run' \
 complete -c chroot-distro -f -n '__chroot_distro_seen_command run' \
     -s d -l detach        -d 'Run the command in the background and return immediately'
 complete -c chroot-distro -f -n '__chroot_distro_seen_command run' \
-    -l get-chroot-cmd      -d 'Print the chroot command line and exit'
+    -l get-chroot-cmd      -d 'Print a command to repeat this request'
 complete -c chroot-distro -f -n '__chroot_distro_seen_command run' \
     -s h -l help          -d 'Show help'
 

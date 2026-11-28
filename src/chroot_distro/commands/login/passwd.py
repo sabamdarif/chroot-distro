@@ -35,6 +35,37 @@ from chroot_distro.helpers.tar_extract import safe_resolve_parts_at
 log = logging.getLogger(__name__)
 
 
+def account_id(text: str) -> int:
+    """Parse a decimal Linux UID or GID, excluding the all-ones sentinel."""
+    if not text.isascii() or not text.isdecimal():
+        raise ValueError("expected an ASCII decimal ID")
+    digits = text.lstrip("0") or "0"
+    if len(digits) > 10 or (value := int(digits)) >= 0xFFFFFFFF:
+        raise ValueError("ID is outside the Linux UID/GID range")
+    return value
+
+
+def read_account_records(root_fd: int, database: str) -> list[list[str]]:
+    """Read a bounded snapshot of a regular guest account database."""
+    parts = safe_resolve_parts_at(root_fd, ("etc", database))
+    if not parts:
+        raise OSError(errno.EINVAL, "invalid guest account path", database)
+    try:
+        parent_fd = dirfd.descend_at(root_fd, parts[:-1])
+        try:
+            fd, _ = dirfd.open_regular_at(parent_fd, parts[-1], os.O_RDONLY)
+        finally:
+            os.close(parent_fd)
+    except FileNotFoundError:
+        return []
+    limit = 1 << 20
+    with os.fdopen(fd, "rb") as fh:
+        data = fh.read(limit + 1)
+    if len(data) > limit:
+        raise OSError(errno.EFBIG, "guest account database exceeds 1 MiB", database)
+    return [line.split(":") for line in data.decode("utf-8", errors="surrogateescape").split("\n") if line and not line.startswith("#")]
+
+
 def resolve_rootfs_path(rootfs: str, guest_path: str) -> str:
     """Resolve an absolute guest path to its real host path.
 

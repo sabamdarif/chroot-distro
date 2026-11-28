@@ -171,13 +171,17 @@ def test_provision_guest_xauthority(tmp_path):
         patch("chroot_distro.helpers.x11._invoking_home", return_value=str(tmp_path)),
         patch("os.path.isfile", return_value=True),
     ):
-        result = provision_guest_xauthority(
-            str(rootfs),
-            host_xauthority=str(host_xauth),
-            display=":1",
-            guest_uid=1001,
-            guest_gid=1001,
-        )
+        root_fd = os.open(rootfs, os.O_DIRECTORY)
+        try:
+            result = provision_guest_xauthority(
+                root_fd,
+                host_xauthority=str(host_xauth),
+                display=":1",
+                guest_uid=1001,
+                guest_gid=1001,
+            )
+        finally:
+            os.close(root_fd)
 
     assert result == GUEST_XAUTHORITY_PATH
     assert guest_file.is_file()
@@ -196,16 +200,17 @@ def test_provision_guest_xauthority_no_xauth(tmp_path):
         patch("os.path.isfile", return_value=True),
         patch("chroot_distro.helpers.x11._invoking_home", return_value=str(tmp_path)),
     ):
-        assert (
-            provision_guest_xauthority(
-                str(rootfs),
+        root_fd = os.open(rootfs, os.O_DIRECTORY)
+        try:
+            assert provision_guest_xauthority(
+                root_fd,
                 host_xauthority=str(host_xauth),
                 display=":1",
                 guest_uid=1001,
                 guest_gid=1001,
-            )
-            is None
-        )
+            ) is None
+        finally:
+            os.close(root_fd)
 
 
 def test_discover_runtime_xauthority(tmp_path):

@@ -200,9 +200,9 @@ entry with a mode 0600 file; hostname updates skip hardlinked or non-regular
 files. Missing directories are left alone.
 
 When stdin is a terminal, `login` forwards guest terminal output to stdout.
-If forwarding fails, `login` closes the guest PTY and exits with status 1
-after the guest wait and session cleanup. The relay keeps handling SIGTERM,
-SIGINT and SIGHUP while waiting for the guest after closing the PTY.
+An unexpected terminal closure sends SIGHUP to the guest command. If the
+command stays alive after the grace period, the launcher kills its process
+group. An output failure returns status 1 after the guest wait and cleanup.
 
 ```sh
 chroot-distro login ubuntu
@@ -221,7 +221,11 @@ chroot-distro login ubuntu -- uname -a
 | `-b`, `--bind SRC[:DEST[:OPTIONS]]` | Make any host folder available inside the container, with optional mount options like `ro,nosuid`. A single device node under `/dev` is also allowed, e.g. `--bind /dev/ttyUSB0` (Docker's `--device` equivalent). Can be given more than once. |
 | `-w`, `--work-dir PATH`             | Start in this folder instead of the user's home.                                                                                                                                                                                                |
 | `-e`, `--env VAR=VALUE`             | Set an environment variable inside the container. Can be given more than once.                                                                                                                                                                  |
-| `--get-chroot-cmd`                  | Print the exact chroot command that would run, without running it.                                                                                                                                                                              |
+| `--get-chroot-cmd`                  | Print a shell command that repeats this request through chroot-distro.                                                                                                                                                                          |
+
+Run the command printed by `--get-chroot-cmd` from the same directory and
+environment to repeat relative paths and environment defaults. chroot-distro
+checks the container and sets up mounts and namespaces when you run it.
 
 Set `CD_USE_NS=1` for namespace isolation while keeping the normal shared folders, instead of `--isolated`.
 
@@ -232,6 +236,15 @@ With `--shared-display`, an X11 cookie copied for a guest user must come from th
 On Linux, `--shared-display` uses the guest's login identity. Access to host Wayland, audio or the D-Bus session bus may require a guest account with the desktop user's UID. When also using `--shared-home`, the normal shared-home account mapping applies.
 
 When matching a named guest account to a home owner, `login` and `run` update only the guest's `/etc/passwd` on the installed rootfs mount. Numeric user selections keep their specified identity. Account changes are skipped if mount IDs are unavailable or a bind covers the account file or rootfs, including a live Termux exec self-bind. Start a fresh session if a running Termux container needs a different account mapping.
+
+A name and its numeric UID select the same supplementary guest groups. An
+explicit `:group` selects only that group, with Android network groups added
+when required by the normal Termux mount mode. A Termux rootfs defaults to
+the guest Termux home owner. Supply `--user` to select a different account.
+
+A login starts in the requested directory or the selected user's home. When
+the default home cannot be entered, login tries the image working directory
+and then `/`. An unavailable explicit login directory falls back to `/`.
 
 Hostname, DNS and environment profile updates require access to the installed rootfs mount. Mounts covering the update paths, including a live Termux exec self-bind over the rootfs, or unavailable mount IDs can cause updates to be skipped. A skipped profile update can leave the previous snippet in effect.
 
@@ -245,11 +258,18 @@ On rooted Android, `login` and `run` prepare the app cache for Termux guests unl
 
 A second `login` to a busy container joins the running session and adds whatever extra `--bind`/`--shared-*`/`--env` it asks for, so no `unmount` is needed to bring a folder in. Conflicting `--bind` destinations are ignored with a warning; `--isolated` and `CD_USE_NS` cannot be turned on for a container that is already running.
 
-The first `login` or `run` creates missing image-declared volume directories on the container's own filesystem before applying session mounts. If the kernel cannot report mount IDs for open directories, any required volume directories must already exist in the image or be supplied by the caller.
+Login can create a missing home, and the first `login` or `run` can create
+missing image volume directories before session mounts. Creation requires an
+existing parent on the installed rootfs mount and a matching owner and group
+for the new directory. Include other required directories in the image or
+supply them through a bind mount.
 
 GPU acceleration needs no flag on regular Linux: AMD/Intel render nodes (`/dev/dri/*`) and a host NVIDIA driver's devices, libraries and tools are bound in automatically. On Termux `login` binds no GPU nodes.
 
 On WSL, missing guest loader configuration for `/usr/lib/wsl/lib` is created automatically. Existing configuration is kept.
+When namespace isolation is requested, chroot-distro skips the automatic
+NVIDIA loader cache refresh. If the guest needs a refresh, run it from inside
+the guest session.
 
 ### run
 
@@ -263,6 +283,9 @@ Run the start command (Entrypoint/Cmd) defined by the container's image, like `d
 
 Foreground `run` uses the same [terminal output handling as `login`](#login).
 Display forwarding uses the same account rules as [`login`](#login).
+`run` uses the requested working directory, the image's working directory,
+or `/` in that order. It reports a startup error if the chosen directory
+cannot be entered. Its environment overrides apply to the command it starts.
 
 `run` accepts all `login` options above, plus:
 

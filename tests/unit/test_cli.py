@@ -543,3 +543,39 @@ def test_main_without_json_writes_no_document(capsys):
     ):
         main()
     assert capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("command, flags", [
+    ("sh", ["--isolate", "--no-new-privs", "--work-dir=/var/my path", "--env=PATH="]),
+    ("run", ["--detach", "--entrypoint=/bin/my cmd", "--env=A=two words", "--env=B=quote'"]),
+])
+def test_command_replay_round_trips_argv_without_elevation(tmp_path, monkeypatch, capsys, command, flags):
+    import json
+    import os
+    import subprocess
+    import sys
+    from unittest.mock import Mock
+
+    from chroot_distro import cli, elevate
+    from chroot_distro.parser import build_parser
+
+    script = tmp_path / "launcher with spaces.py"
+    script.write_text("import sys, json; print(json.dumps(sys.argv[1:]))")
+    guest = ["--get-chroot-cmd", "two words", "single'quote", "$literal", "A=B", ""]
+    original = [command, *flags, "--get-chroot", "demo", "--", *guest]
+    monkeypatch.setattr(sys, "argv", [str(script), *original])
+    monkeypatch.setattr(elevate, "get_reexec_argv", lambda: [sys.executable, *sys.argv])
+    ensure_root = Mock(side_effect=AssertionError("preview elevated"))
+    monkeypatch.setattr(cli, "_ensure_root_user", ensure_root)
+    cli._run()
+
+    printed = capsys.readouterr().out
+    observed = json.loads(subprocess.check_output(["/bin/sh", "-c", printed], text=True, env=os.environ))
+    observed_args, unknown = build_parser().parse_known_args(observed)
+    wanted_args, wanted_unknown = build_parser().parse_known_args(original)
+    wanted_args.get_chroot_cmd = False
+    if command == "sh":
+        wanted_args.command = "login"
+    assert not unknown and not wanted_unknown
+    assert vars(observed_args) == vars(wanted_args)
+    ensure_root.assert_not_called()

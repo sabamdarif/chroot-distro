@@ -77,6 +77,7 @@ import logging
 import os
 import shlex
 import signal as _signal
+import stat
 import sys
 import time as _time
 from collections.abc import Iterator
@@ -89,8 +90,6 @@ from chroot_distro.commands.login import bindings
 from chroot_distro.commands.login.chroot_cmd import (
     ChrootConfig,
     build_chroot_config,
-    chroot_display_argv,
-    format_get_chroot_cmd,
 )
 from chroot_distro.commands.login.env import (
     ANDROID_HOST_ENV_VARS,
@@ -98,25 +97,24 @@ from chroot_distro.commands.login.env import (
     apply_user_env,
     inherited_env_entries,
     inject_env_profile,
+    manifest_arch,
+    manifest_has_command,
     persistable_env,
     read_cd_env,
     read_manifest_arch,
-    read_manifest_env,
-    read_manifest_exposed_ports,
-    read_manifest_has_command,
     read_manifest_shell,
-    read_manifest_user,
-    read_manifest_volumes,
-    read_manifest_workdir,
+    read_runtime_manifest,
     resolve_override,
     resolve_term,
+    runtime_env,
+    runtime_keys,
+    runtime_string,
+    runtime_string_list,
     user_env_keys,
 )
 from chroot_distro.commands.login.passwd import (
-    find_passwd_by_uid,
-    find_user_groups,
-    read_group_gid,
-    read_passwd_field,
+    account_id,
+    read_account_records,
     resolve_host_home,
     resolve_rootfs_path,
     set_passwd_uid_gid,
@@ -141,8 +139,10 @@ from chroot_distro.helpers.isolation import resolve_isolated, safe_hostname
 from chroot_distro.helpers.namespace import NamespaceError
 from chroot_distro.helpers.nvidia import (
     detect_nvidia_gpu,
+    is_wsl,
     nvidia_env_vars,
     run_ldconfig_in_chroot,
+    setup_ldconfig_for_wsl,
 )
 from chroot_distro.helpers.rootfs import ensure_hosts_entry, write_resolv_conf
 from chroot_distro.helpers.session_registry import register_session
@@ -154,7 +154,7 @@ from chroot_distro.helpers.x11 import (
     x11_auth_bind_path,
 )
 from chroot_distro.locking import ContainerLock
-from chroot_distro.message import StdoutError, crit_error, quote_path, stdout_output, warn
+from chroot_distro.message import StdoutError, crit_error, quote_path, warn
 from chroot_distro.names import require_valid_name
 from chroot_distro.paths import (
     container_dir,
@@ -224,12 +224,6 @@ def _reap_session_processes(container_name: str, *, exclude_pid: int | None = No
     return _sweep_pids()
 
 
-def _sweep_if_last_session(container_name: str, exclude_pid: int | None = None) -> None:
-    """Sweep the rootfs, but only when no other session's processes would die."""
-    if session.count(container_name) <= 1:
-        _reap_session_processes(container_name, exclude_pid=exclude_pid)
-
-
 def _exit_teardown(container_name: str, rootfs: str, holder, sess_handle) -> None:
     """An exit path's whole teardown: decrement, sweep, unmount, release.
 
@@ -292,92 +286,113 @@ def _detect_dist_type(rootfs: str) -> str:
     return "normal"
 
 
-def _resolve_login_user(rootfs: str, container_name: str, user_arg: str) -> dict:
-    if ":" in user_arg:
-        user_spec, group_spec = user_arg.split(":", 1)
-        if not user_spec or not group_spec:
-            crit_error("'--user' with ':' separator requires both user and group to be non-empty.")
-            sys.exit(1)
-    else:
-        user_spec = user_arg
-        group_spec = None
+def _resolve_login_user(container_name: str, user_arg: str) -> dict:
+    user_spec, separator, group_spec = user_arg.partition(":")
+    if not user_spec or (separator and not group_spec) or "\0" in user_arg:
+        raise ChrootDistroError("--user requires a user and, after ':', a group.")
 
-    passwd_available = False
-    passwd_path = ""
+    root_fd = open_container_rootfs(container_name)
     try:
-        passwd_path = resolve_rootfs_path(rootfs, "/etc/passwd")
-        passwd_available = os.path.isfile(passwd_path)
+        passwd = read_account_records(root_fd, "passwd")
+        group_db = read_account_records(root_fd, "group")
     except OSError as exc:
-        log.warning("Failed to check if passwd file is available: %s", exc)
+        raise ChrootDistroError(f"cannot read guest accounts: {quote_path(str(exc))}") from exc
+    finally:
+        os.close(root_fd)
 
-    if passwd_available:
-        if user_spec.isdigit():
-            uid = user_spec
-            home, shell, primary_gid = find_passwd_by_uid(rootfs, user_spec)
-            home = home or "/"
-            shell = shell or "/bin/sh"
-        else:
-            try:
-                with open(passwd_path) as fh:
-                    user_found = any(line.startswith(f"{user_spec}:") for line in fh)
-            except OSError:
-                user_found = False
-            if not user_found:
-                crit_error(f"no user '{user_spec}' defined in /etc/passwd.")
-                sys.exit(1)
-
-            uid = read_passwd_field(rootfs, user_spec, 2)
-            primary_gid = read_passwd_field(rootfs, user_spec, 3)
-            home = read_passwd_field(rootfs, user_spec, 5) or "/"
-            shell = read_passwd_field(rootfs, user_spec, 6) or "/bin/sh"
-
-            if not uid:
-                crit_error(f"failed to retrieve UID for user '{user_spec}'.")
-                sys.exit(1)
-
-        if group_spec is None:
-            gid = primary_gid or uid
-        elif group_spec.isdigit():
-            gid = group_spec
-        else:
-            gid = read_group_gid(rootfs, group_spec)
-            if not gid:
-                crit_error(f"no group '{group_spec}' defined in /etc/group.")
-                sys.exit(1)
-    else:
-        if user_spec == "root":
-            uid = "0"
-        elif user_spec.isdigit():
-            uid = user_spec
-        else:
-            crit_error(
-                f"container '{container_name}' has no /etc/passwd, so no user name can be "
-                f"resolved in it: pass a numeric UID instead, as '--user 1000'."
+    numeric = user_spec.isascii() and user_spec.isdecimal()
+    home, shell = "/", "/bin/sh"
+    account_name = user_spec
+    try:
+        if numeric:
+            uid = account_id(user_spec)
+            entry = next(
+                (
+                    row for row in passwd
+                    if len(row) > 2
+                    and row[2].isascii()
+                    and row[2].isdecimal()
+                    and (row[2].lstrip("0") or "0") == str(uid)
+                ),
+                None,
             )
-            sys.exit(1)
-        if group_spec is None:
-            gid = uid
-        elif group_spec.isdigit():
-            gid = group_spec
         else:
-            crit_error(
-                f"container '{container_name}' has no /etc/group, so no group name can be "
-                f"resolved in it: pass a numeric GID instead, as '--user 1000:1000'."
-            )
-            sys.exit(1)
-        home = "/"
-        shell = "/bin/sh"
+            entry = next((row for row in passwd if row[0] == user_spec), None)
+            if entry is None and (passwd or user_spec != "root"):
+                raise ChrootDistroError(f"no user {quote_path(user_spec)} defined in guest /etc/passwd.")
+            uid = 0
 
-    gids = find_user_groups(rootfs, user_spec, gid)
+        gid = uid
+        if entry is not None:
+            if len(entry) != 7 or any("\0" in field for field in entry):
+                raise ValueError("malformed guest passwd entry")
+            account_name, _, uid_text, gid_text, _, guest_home, guest_shell = entry
+            uid, gid = account_id(uid_text), account_id(gid_text)
+            home, shell = guest_home or "/", guest_shell or "/bin/sh"
+
+        groups = []
+        if separator:
+            if group_spec.isascii() and group_spec.isdecimal():
+                gid = account_id(group_spec)
+            else:
+                group = next((row for row in group_db if row[0] == group_spec), None)
+                if group is None:
+                    raise ChrootDistroError(f"no group {quote_path(group_spec)} defined in guest /etc/group.")
+                if len(group) != 4:
+                    raise ValueError("malformed guest group entry")
+                gid = account_id(group[2])
+        else:
+            groups = [gid]
+            if entry is not None:
+                for group in group_db:
+                    if len(group) == 4 and account_name in group[3].split(","):
+                        member_gid = account_id(group[2])
+                        if member_gid not in groups:
+                            groups.append(member_gid)
+    except ValueError as exc:
+        raise ChrootDistroError(f"invalid guest identity {quote_path(user_arg)}: {exc}.") from exc
 
     return {
         "name": user_spec,
-        "uid": uid,
-        "gid": gid,
-        "groups": gids,
+        "uid": str(uid),
+        "gid": str(gid),
+        "groups": [str(member_gid) for member_gid in groups],
         "home": home,
         "shell": shell,
     }
+
+
+def _termux_guest_identity(container_name: str) -> tuple[str, str, list[str]]:
+    try:
+        with contextlib.ExitStack() as stack:
+            root_fd = open_container_rootfs(container_name, same_mount=True)
+            stack.callback(os.close, root_fd)
+            parts = safe_resolve_parts_at(root_fd, TERMUX_HOME.split("/"))
+            if not parts:
+                raise OSError("invalid Termux home path")
+            home_fd = dirfd.descend_at(root_fd, parts, same_mount=True)
+            stack.callback(os.close, home_fd)
+            info = os.fstat(home_fd)
+            uid, gid = info.st_uid, info.st_gid
+    except OSError as exc:
+        try:
+            uid, gid = termux_home_owner_ids() if IS_TERMUX else (0, 0)
+        except OSError:
+            uid, gid = 0, 0
+        if uid == 0:
+            raise ChrootDistroError(f"cannot determine the guest Termux home owner: {quote_path(str(exc))}") from exc
+
+    group_ids = []
+    if IS_TERMUX and uid != 0 and uid == resolve_invoking_uid():
+        try:
+            import pwd
+
+            account = pwd.getpwuid(uid)
+            group_ids = os.getgrouplist(account.pw_name, account.pw_gid)
+        except (AttributeError, KeyError, OSError):
+            group_ids = [gid, 3003, 9997]
+
+    return str(uid), str(gid), [str(group_id) for group_id in group_ids]
 
 
 def _align_login_account(
@@ -389,7 +404,7 @@ def _align_login_account(
     shared_home: bool = False,
 ) -> dict:
     username = user["name"]
-    if username.isdigit() or (owner_ids is None and user["home"] in ("", "/")):
+    if (username.isascii() and username.isdecimal()) or (owner_ids is None and user["home"] in ("", "/")):
         return user
     if username == "root":
         owner_ids = (0, 0)
@@ -409,7 +424,7 @@ def _align_login_account(
                         root_fd, username, *owner_ids, release_conflicts=not IS_TERMUX and username != "root"
                     )
                 if result is not None:
-                    return _resolve_login_user(container_rootfs(container_name), container_name, user_spec)
+                    return _resolve_login_user(container_name, user_spec)
                 if shared_home:
                     raise ChrootDistroError(f"guest account {quote_path(username)} has no usable /etc/passwd entry")
             finally:
@@ -437,7 +452,7 @@ def _merge_image_path(image_path: str, system_path: str) -> str:
     return ":".join(merged)
 
 
-def _ensure_guest_arch_runnable(container_path: str, rootfs: str) -> None:
+def _ensure_guest_arch_runnable(container_path: str, rootfs: str, *, claimed_arch: str | None = None) -> None:
     """Register a QEMU handler for a foreign-arch guest, or refuse to enter it.
 
     Two sources, and either one alone is enough to go looking for a handler: the
@@ -457,7 +472,7 @@ def _ensure_guest_arch_runnable(container_path: str, rootfs: str) -> None:
     host_arch = get_device_cpu_arch()
     on_disk = detect_installed_arch(rootfs)
     confirmed = on_disk not in ("", "unknown") and needs_emulation(on_disk, host_arch)
-    claimed = read_manifest_arch(container_path)
+    claimed = read_manifest_arch(container_path) if claimed_arch is None else claimed_arch
 
     if confirmed:
         guest_arch = on_disk
@@ -482,7 +497,7 @@ def _ensure_guest_arch_runnable(container_path: str, rootfs: str) -> None:
     warn(f"{detail} Binaries may fail to execute.")
 
 
-def _build_termux_env(rootfs, container_path, extra_env, minimal, isolated, container_name=""):
+def _build_termux_env(rootfs, image_env, extra_env, minimal, isolated, container_name=""):
     env: dict = {}
     if not minimal:
         env["HOME"] = TERMUX_HOME
@@ -495,7 +510,7 @@ def _build_termux_env(rootfs, container_path, extra_env, minimal, isolated, cont
         env["HOSTNAME"] = _safe_hostname(container_name)
 
     # Image manifest Env applies in every mode (including isolated and minimal).
-    for entry in read_manifest_env(container_path):
+    for entry in image_env:
         key, _, val = entry.partition("=")
         if key and key not in IMAGE_ENV_BLOCKED:
             if key == "PATH":
@@ -524,7 +539,7 @@ def _build_termux_env(rootfs, container_path, extra_env, minimal, isolated, cont
     return env
 
 
-def _build_normal_env(rootfs, container_path, login_user, login_home, extra_env, minimal, isolated, container_name=""):
+def _build_normal_env(rootfs, image_env, login_user, login_home, extra_env, minimal, isolated, container_name=""):
     env: dict = {}
 
     if not minimal:
@@ -535,7 +550,7 @@ def _build_normal_env(rootfs, container_path, login_user, login_home, extra_env,
             env["PULSE_SERVER"] = "127.0.0.1"
 
     # Image manifest Env applies in every mode (including isolated and minimal).
-    for entry in read_manifest_env(container_path):
+    for entry in image_env:
         key, _, val = entry.partition("=")
         if key and key not in IMAGE_ENV_BLOCKED:
             if key == "PATH":
@@ -561,56 +576,37 @@ def _build_normal_env(rootfs, container_path, login_user, login_home, extra_env,
     return env
 
 
-def find_login_shell(rootfs, container_path, login_shell):
-    """The shell a login would exec in *rootfs*, or None when it has none.
-
-    *login_shell* is the shell the session resolved for its user; the image's
-    ``Shell[0]`` is the fallback when that one is missing from the rootfs.
-    """
+def _usable_login_shell(rootfs: str, shell: str) -> bool:
+    if not shell or "\0" in shell:
+        return False
     try:
-        if os.path.isfile(resolve_rootfs_path(rootfs, login_shell)):
-            return login_shell
-    except OSError:
-        pass
-
-    manifest_shell = read_manifest_shell(container_path)
-    if manifest_shell:
-        try:
-            if os.path.isfile(resolve_rootfs_path(rootfs, manifest_shell)):
-                log.info(
-                    "Shell '%s' unavailable; falling back to image Shell '%s'.",
-                    login_shell,
-                    manifest_shell,
-                )
-                return manifest_shell
-        except OSError as exc:
-            log.debug("Failed to check if manifest shell is available: %s", exc)
-    return None
+        mode = os.stat(resolve_rootfs_path(rootfs, shell)).st_mode
+    except (OSError, UnicodeError):
+        return False
+    return stat.S_ISREG(mode) and bool(mode & 0o111)
 
 
-def _check_shell_available(rootfs, container_path, login_shell, container_name):
-    """Verify *login_shell* exists in rootfs; return a fallback if found.
+def find_login_shell(rootfs, container_path, login_shell):
+    """Find an executable passwd shell or the image's Shell[0] fallback."""
+    if _usable_login_shell(rootfs, login_shell):
+        return login_shell
+    fallback = read_manifest_shell(container_path)
+    return fallback if fallback and _usable_login_shell(rootfs, fallback) else None
 
-    Returns the original *login_shell* when it exists, or the image's
-    ``Shell[0]`` when that is available as a fallback.  Exits with an
-    error message if no usable shell can be found.
-    """
-    found = find_login_shell(rootfs, container_path, login_shell)
-    if found:
-        return found
 
-    if read_manifest_has_command(container_path):
+def _check_shell_available(rootfs, image_config, image_shell, login_shell, container_name):
+    if _usable_login_shell(rootfs, login_shell):
+        return login_shell
+    if image_shell and _usable_login_shell(rootfs, image_shell):
+        return image_shell
+    shell, container = quote_path(login_shell), quote_path(container_name)
+    if manifest_has_command(image_config):
         crit_error(
-            f"shell '{login_shell}' is not available in container "
-            f"'{container_name}'. The image defines an Entrypoint or "
-            f"Cmd; use '{PROGRAM_NAME} run {container_name}' instead."
+            f"shell '{shell}' is not available in container '{container}'. The image defines an "
+            f"Entrypoint or Cmd. Use '{PROGRAM_NAME} run {container}' instead."
         )
     else:
-        crit_error(
-            f"shell '{login_shell}' is not available in container "
-            f"'{container_name}' and the image has no Entrypoint or "
-            f"Cmd defined."
-        )
+        crit_error(f"shell '{shell}' is not available in container '{container}' and the image has no Entrypoint or Cmd.")
     sys.exit(1)
 
 
@@ -675,38 +671,49 @@ def _translate_host_path_to_guest(host_path: str, rootfs: str, resolved_binds: l
     return host_path
 
 
-def _prepare_image_volumes(container_name: str, volumes: list[str], uid: int, gid: int) -> None:
-    """Create missing volume directories on the pinned rootfs mount."""
-    if not volumes or not (0 <= uid < 0xFFFFFFFF and 0 <= gid < 0xFFFFFFFF):
+def _create_missing_guest_directory(
+    root_fd: int, guest_path: str, uid: int, gid: int, mode: int, *, follow_leaf: bool
+) -> None:
+    if not guest_path.startswith("/") or "\0" in guest_path:
+        raise ValueError("expected an absolute guest path")
+    path = [part for part in guest_path.split("/") if part not in ("", ".")]
+    if not path:
         return
-    try:
-        root_fd = open_container_rootfs(container_name, same_mount=True)
-    except OSError as exc:
-        log.debug("Skipping image volume directories: %r", exc)
+    if follow_leaf:
+        parts = safe_resolve_parts_at(root_fd, path)
+    else:
+        if ".." in path:
+            return
+        parent = safe_resolve_parts_at(root_fd, path[:-1])
+        parts = [*parent, path[-1]] if parent is not None else None
+    if parts is None:
+        raise OSError(errno.ELOOP, "cannot resolve the guest path")
+    if not parts:
         return
+
+    parent_fd = dirfd.descend_at(root_fd, parts[:-1], same_mount=True)
     try:
-        for volume in volumes:
-            parts = [part for part in volume.split("/") if part not in ("", ".")]
-            if not parts or ".." in parts or "\0" in volume:
-                continue
-            try:
-                parent = safe_resolve_parts_at(root_fd, parts[:-1])
-                if parent is None:
-                    continue
-                with contextlib.ExitStack() as stack:
-                    parent_fd = dirfd.descend_at(root_fd, parent, create=True, same_mount=True)
-                    stack.callback(os.close, parent_fd)
-                    try:
-                        os.mkdir(parts[-1], dir_fd=parent_fd)
-                    except FileExistsError:
-                        continue
-                    volume_fd = dirfd.descend_at(parent_fd, parts[-1:], same_mount=True)
-                    stack.callback(os.close, volume_fd)
-                    os.fchown(volume_fd, uid, gid)
-            except (OSError, UnicodeError) as exc:
-                log.debug("Could not create image volume %r: %r", volume, exc)
+        if dirfd.exists_at(parent_fd, parts[-1]):
+            return
+        if (uid, gid) != (os.geteuid(), os.getegid()) or os.fstat(parent_fd).st_gid != gid:
+            raise PermissionError(errno.EPERM, "create the directory with the guest's owner and group first")
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(parts[-1], mode, dir_fd=parent_fd)
     finally:
-        os.close(root_fd)
+        os.close(parent_fd)
+
+
+def _prepare_guest_directories(container_name: str, paths: list[str], uid: int, gid: int, *, home: bool = False) -> None:
+    if not paths:
+        return
+    with _open_setup_rootfs(container_name) as root_fd:
+        if root_fd is None:
+            return
+        for guest_path in paths:
+            try:
+                _create_missing_guest_directory(root_fd, guest_path, uid, gid, 0o700 if home else 0o755, follow_leaf=home)
+            except (OSError, ValueError) as exc:
+                warn(f"cannot create guest directory {quote_path(guest_path)}: {quote_path(str(exc))}")
 
 
 def _prepare_termux_cache(container_name: str) -> None:
@@ -742,8 +749,6 @@ def _open_setup_rootfs(container_name: str) -> Iterator[int | None]:
 
 
 def _command_login_inner_once(container_name: str, args) -> None:
-    display_command = getattr(args, "get_chroot_cmd", False)
-    command_line: str | None = None
     rootfs = container_rootfs(container_name)
     if not container_is_installed(container_name):
         crit_error(f"container '{container_name}' is not installed.")
@@ -751,8 +756,12 @@ def _command_login_inner_once(container_name: str, args) -> None:
 
     dist_type = _detect_dist_type(rootfs)
     container_path = container_dir(container_name)
-
-    _ensure_guest_arch_runnable(container_path, rootfs)
+    run_inner = getattr(args, "_run_inner", None)
+    loaded_manifest = getattr(args, "_run_manifest", None)
+    manifest, image_config = loaded_manifest if loaded_manifest is not None else read_runtime_manifest(container_name)
+    image_env = runtime_env(image_config)
+    image_volumes = runtime_keys(image_config, "Volumes")
+    image_ports = runtime_keys(image_config, "ExposedPorts")
 
     # Precedence: CLI flag > CD_* env > image default. Already resolved by
     # command_run on the `run` path, so these are no-ops there.
@@ -761,13 +770,13 @@ def _command_login_inner_once(container_name: str, args) -> None:
     if not getattr(args, "work_dir", None):
         args.work_dir = resolve_override(None, "CD_WORKDIR")
 
-    _explicit_user = getattr(args, "user", None)
-    if _explicit_user is not None:
-        login_user = _explicit_user
-    else:
-        manifest_user = read_manifest_user(container_path)
-        login_user = manifest_user if manifest_user else "root"
+    selected_user = getattr(args, "user", None) or runtime_string(image_config, "User")
+    login_user = selected_user or ("0" if run_inner is not None and dist_type == "normal" else "root")
     login_wd = getattr(args, "work_dir", "") or ""
+    default_workdir = not login_wd
+    image_workdir = runtime_string(image_config, "WorkingDir") if default_workdir else None
+    image_shell = next(iter(runtime_string_list(image_config, "Shell")), None) if run_inner is None else None
+    _ensure_guest_arch_runnable(container_path, rootfs, claimed_arch=manifest_arch(manifest))
     # `--isolated` or CD_USE_ISOLATION=1; CD_USE_NS (namespace-only) is
     # handled separately by should_use_namespaces().
     isolated = resolve_isolated(args)
@@ -809,16 +818,6 @@ def _command_login_inner_once(container_name: str, args) -> None:
         args.bind = []
     hostname_arg = container_name
 
-    # Map both the container hostname and the live UTS name to 127.0.0.1 in
-    # guest /etc/hosts so sudo doesn't fail with "unable to resolve host".
-    if not minimal:
-        try:
-            live_nodename = os.uname().nodename
-        except OSError:
-            live_nodename = ""
-        with _open_setup_rootfs(container_name) as root_fd:
-            if root_fd is not None:
-                ensure_hosts_entry(root_fd, _safe_hostname(hostname_arg), live_nodename)
     raw_custom_binds = getattr(args, "bind", []) or []
     # CD_ENV entries are layered first so a matching --env override wins.
     extra_env = read_cd_env() + (getattr(args, "env", []) or [])
@@ -852,7 +851,6 @@ def _command_login_inner_once(container_name: str, args) -> None:
     # Keys the caller set explicitly: nothing derived below may overwrite them.
     user_keys = user_env_keys(extra_env)
     login_cmd = getattr(args, "login_cmd", []) or []
-    run_inner = getattr(args, "_run_inner", None)
 
     # GPU device nodes (host Linux only; --isolated would defeat them by
     # binding host devices/libraries). NVIDIA gets its full integration
@@ -867,18 +865,19 @@ def _command_login_inner_once(container_name: str, args) -> None:
 
     user_spec = login_user
     if dist_type == "termux":
-        if not login_wd:
-            login_wd = TERMUX_HOME
+        if selected_user:
+            user = _resolve_login_user(container_name, selected_user)
+            login_uid, login_gid, groups = user["uid"], user["gid"], user["groups"]
+            login_home = user["home"]
+        else:
+            login_uid, login_gid, groups = _termux_guest_identity(container_name)
+            login_home = TERMUX_HOME
+        login_wd = login_wd or login_home
         child_env = _build_termux_env(
-            rootfs,
-            container_path,
-            extra_env,
-            minimal,
-            skip_extra_mounts,
-            container_name=hostname_arg,
+            rootfs, image_env, extra_env, minimal, skip_extra_mounts, container_name=hostname_arg
         )
-
-        # Never bound from the host, so the guest needs its own.
+        if selected_user and not minimal and "HOME" not in user_keys:
+            child_env["HOME"] = login_home
         if IS_TERMUX and not skip_extra_mounts:
             _prepare_termux_cache(container_name)
 
@@ -888,30 +887,8 @@ def _command_login_inner_once(container_name: str, args) -> None:
             inner = [f"{TERMUX_PREFIX}/bin/login"]
             if login_cmd:
                 inner += ["-c", shlex.join(login_cmd)]
-        # Use the owner of the in-rootfs Termux home as the login user:
-        # Termux executables are often mode 700, so the UIDs must match.
-        termux_home_path = os.path.join(rootfs, TERMUX_HOME.lstrip("/"))
-        try:
-            st = os.stat(termux_home_path)
-            login_uid = str(st.st_uid)
-            login_gid = str(st.st_gid)
-        except OSError:
-            login_uid = str(resolve_invoking_uid())
-            login_gid = login_uid
-
-        login_home = TERMUX_HOME
-
-        invoking_uid = resolve_invoking_uid()
-        try:
-            import pwd
-
-            username = pwd.getpwuid(invoking_uid).pw_name
-            primary_gid = pwd.getpwuid(invoking_uid).pw_gid
-            groups = [str(g) for g in os.getgrouplist(username, primary_gid)]
-        except Exception:
-            groups = [login_gid, "3003", "9997"] if IS_TERMUX else [login_gid]
     else:
-        user = _resolve_login_user(rootfs, container_name, user_spec)
+        user = _resolve_login_user(container_name, user_spec)
         login_user = user["name"]
 
         if use_shared_home and not minimal:
@@ -937,53 +914,29 @@ def _command_login_inner_once(container_name: str, args) -> None:
         login_gid = user["gid"]
         groups = user["groups"]
         login_home = user["home"]
-        login_shell = user["shell"]
 
         if login_home and login_home != "/":
-            try:
-                host_home_path = resolve_rootfs_path(rootfs, login_home)
-                home_exists = os.path.isdir(host_home_path)
-            except OSError:
-                home_exists = False
-                host_home_path = os.path.join(rootfs, login_home.lstrip("/"))
+            _prepare_guest_directories(container_name, [login_home], int(login_uid), int(login_gid), home=True)
 
-            if not home_exists:
-                try:
-                    os.makedirs(host_home_path, exist_ok=True)
-                    uid_int = int(login_uid) if login_uid is not None else 0
-                    gid_int = int(login_gid) if login_gid is not None else 0
-                    os.chown(host_home_path, uid_int, gid_int)
-                    os.chmod(host_home_path, 0o700)
-                except Exception as e:
-                    warn(f"failed to create home directory {login_home}: {e}")
-
-        if not login_wd:
-            login_wd = login_home
-            if login_wd and login_wd != "/":
-                wd_host = os.path.join(rootfs, login_wd.lstrip("/"))
-                if not os.path.isdir(wd_host):
-                    manifest_wd = read_manifest_workdir(container_path)
-                    if manifest_wd:
-                        manifest_wd_host = os.path.join(rootfs, manifest_wd.lstrip("/"))
-                        if os.path.isdir(manifest_wd_host):
-                            login_wd = manifest_wd
-
+        login_wd = login_wd or login_home
         child_env = _build_normal_env(
-            rootfs,
-            container_path,
-            login_user,
-            login_home,
-            extra_env,
-            minimal,
-            skip_extra_mounts,
-            container_name=hostname_arg,
+            rootfs, image_env, login_user, login_home, extra_env, minimal, skip_extra_mounts, container_name=hostname_arg
         )
 
         if run_inner is not None:
             inner = run_inner
         else:
-            login_shell = _check_shell_available(rootfs, container_path, login_shell, container_name)
+            login_shell = _check_shell_available(rootfs, image_config, image_shell, user["shell"], container_name)
             inner = [login_shell, "-c", shlex.join(login_cmd)] if login_cmd else [login_shell, "-l"]
+
+    if not minimal:
+        try:
+            live_nodename = os.uname().nodename
+        except OSError:
+            live_nodename = ""
+        with _open_setup_rootfs(container_name) as root_fd:
+            if root_fd is not None:
+                ensure_hosts_entry(root_fd, _safe_hostname(hostname_arg), live_nodename)
 
     # Android paranoid-network: socket() needs AID_INET (3003) / AID_NET_RAW
     # (3004) in the supplementary groups, or all networking fails.
@@ -993,31 +946,25 @@ def _command_login_inner_once(container_name: str, args) -> None:
             if net_gid not in groups:
                 groups.append(net_gid)
 
-    # Termux bin goes last in PATH so guest tools can still invoke host
-    # Termux utilities without shadowing the guest's own. Skipped where
-    # TERMUX_PREFIX is not bound into the guest.
-    if IS_TERMUX and not skip_extra_mounts and not minimal:
+    append_termux_bin = IS_TERMUX and not skip_extra_mounts and not minimal and "PATH" not in user_keys
+    if append_termux_bin:
         termux_bin = f"{TERMUX_PREFIX}/bin"
         components = [c for c in child_env.get("PATH", "").split(":") if c and c != termux_bin]
         components.append(termux_bin)
         child_env["PATH"] = ":".join(components)
 
-    session_profile = IS_TERMUX and dist_type == "normal" and not skip_extra_mounts and not minimal
-    if session_profile or run_inner is None:
-        force_keys = user_keys if run_inner is None else set()
-        profile_env = child_env if session_profile else {k: v for k, v in child_env.items() if k in force_keys}
-        profile_uid = int(login_uid) if login_uid is not None else 0
-        profile_gid = int(login_gid) if login_gid is not None else profile_uid
+    if run_inner is None:
+        profile_env = {key: value for key, value in child_env.items() if key in user_keys}
         with _open_setup_rootfs(container_name) as root_fd:
             if root_fd is not None:
                 inject_env_profile(
                     root_fd,
                     profile_env,
-                    force_keys=force_keys,
+                    force_keys=user_keys,
                     guest_prefix=TERMUX_PREFIX if dist_type == "termux" else "",
-                    owner_uid=profile_uid,
-                    owner_gid=profile_gid,
-                    append_termux_bin=session_profile,
+                    owner_uid=int(login_uid),
+                    owner_gid=int(login_gid),
+                    append_termux_bin=append_termux_bin and dist_type == "normal",
                 )
 
     x11_auth_binds: list[str] = []
@@ -1050,13 +997,14 @@ def _command_login_inner_once(container_name: str, args) -> None:
             x11_auth_binds.append(bind_path)
 
         if xauth and login_uid is not None and not guest_can_read_auth(int(login_uid), xauth):
-            guest_xauth = provision_guest_xauthority(
-                rootfs,
-                host_xauthority=xauth,
-                display=child_env.get("DISPLAY", ""),
-                guest_uid=int(login_uid),
-                guest_gid=int(login_gid) if login_gid is not None else int(login_uid),
-            )
+            with _open_setup_rootfs(container_name) as root_fd:
+                guest_xauth = provision_guest_xauthority(
+                    root_fd,
+                    host_xauthority=xauth,
+                    display=child_env.get("DISPLAY", ""),
+                    guest_uid=int(login_uid),
+                    guest_gid=int(login_gid),
+                ) if root_fd is not None else None
             if guest_xauth and "XAUTHORITY" not in user_keys:
                 child_env["XAUTHORITY"] = guest_xauth
                 x11_auth_binds = [p for p in x11_auth_binds if os.path.realpath(p) != os.path.realpath(xauth)]
@@ -1116,10 +1064,20 @@ def _command_login_inner_once(container_name: str, args) -> None:
     if login_wd:
         login_wd = _translate_host_path_to_guest(login_wd, rootfs, resolved_binds)
 
+    if has_nvidia and is_wsl():
+        with _open_setup_rootfs(container_name) as root_fd:
+            if root_fd is not None:
+                setup_ldconfig_for_wsl(root_fd)
+
     if has_nvidia:
         for key, val in nvidia_env_vars().items():
             if key not in user_keys:
                 child_env[key] = val
+
+    fallback_workdir = None
+    if run_inner is None:
+        fallback_workdir = (image_workdir if default_workdir else None) or "/"
+        fallback_workdir = _translate_host_path_to_guest(fallback_workdir, rootfs, resolved_binds)
 
     chroot_config = build_chroot_config(
         rootfs=rootfs,
@@ -1129,6 +1087,7 @@ def _command_login_inner_once(container_name: str, args) -> None:
         workdir=login_wd,
         inner_cmd=inner,
         is_run=run_inner is not None,
+        fallback_workdir=fallback_workdir,
     )
 
     holder = None
@@ -1204,7 +1163,7 @@ def _command_login_inner_once(container_name: str, args) -> None:
                     # enter_chroot) before execing, so the command is PID 1 and
                     # the chroot /proc/1/root escape stays closed.
                     _detach_run = getattr(args, "detach", False) and run_inner is not None
-                    if run_inner is not None and not _detach_run and not display_command:
+                    if run_inner is not None and not _detach_run:
                         from chroot_distro.syscalls.chroot import _copy_terminal_size
 
                         pipe_r, pipe_w = os.pipe()
@@ -1227,6 +1186,7 @@ def _command_login_inner_once(container_name: str, args) -> None:
                                     gid=chroot_config.gid,
                                     groups=chroot_config.groups,
                                     workdir=chroot_config.workdir,
+                                    fallback_workdir=chroot_config.fallback_workdir,
                                     drop_caps=not has_userns,
                                     no_new_privs=no_new_privs,
                                 ),
@@ -1255,9 +1215,9 @@ def _command_login_inner_once(container_name: str, args) -> None:
                 with _open_setup_rootfs(container_name) as root_fd:
                     if root_fd is not None:
                         write_resolv_conf(rootfs, root_fd=root_fd, same_mount=True)
-                _prepare_image_volumes(
+                _prepare_guest_directories(
                     container_name,
-                    read_manifest_volumes(container_path),
+                    image_volumes,
                     chroot_config.uid or 0,
                     chroot_config.gid or 0,
                 )
@@ -1367,14 +1327,13 @@ def _command_login_inner_once(container_name: str, args) -> None:
                 crit_error(f"Failed to apply special mounts: {e}")
                 sys.exit(1)
 
-            if has_nvidia:
+            if has_nvidia and not use_ns_requested:
                 run_ldconfig_in_chroot(rootfs)
 
-            exposed = read_manifest_exposed_ports(container_path)
-            if exposed:
+            if image_ports:
                 from chroot_distro.message import log_info
 
-                log_info(f"Image declares exposed ports: {', '.join(exposed)}")
+                log_info(f"Image declares exposed ports: {quote_path(', '.join(image_ports))}")
 
             session.save_mount_options(container_name, current_opts, state_fd=state_fd)
 
@@ -1470,35 +1429,6 @@ def _command_login_inner_once(container_name: str, args) -> None:
             # The union is what a third session inherits.
             session.save_mount_options(container_name, current_opts, state_fd=state_fd)
 
-        if display_command:
-            try:
-                ns_prefix = (
-                    ["nsenter", "--target", str(holder.pid), *holder.nsenter_flags] if holder is not None else None
-                )
-                command_line = format_get_chroot_cmd(child_env, chroot_display_argv(chroot_config, ns_prefix))
-            finally:
-                if session.decrement(container_name, state_fd=state_fd) == 0:
-                    try:
-                        mount_manager.unmount_all(rootfs, holder=holder)
-                    except BaseException:
-                        if holder is not None:
-                            with contextlib.suppress(Exception):
-                                namespace.release_holder(container_name, state_fd=state_fd)
-                            with contextlib.suppress(Exception):
-                                session.clear_mount_options(container_name, state_fd=state_fd)
-                            with contextlib.suppress(Exception):
-                                namespace.clear_isolation_mode(container_name, state_fd=state_fd)
-                        raise
-                    if holder is not None:
-                        namespace.release_holder(container_name, state_fd=state_fd)
-                    session.clear_mount_options(container_name, state_fd=state_fd)
-                    namespace.clear_isolation_mode(container_name, state_fd=state_fd)
-
-    if command_line is not None:
-        with stdout_output() as stream:
-            print(command_line, file=stream)
-        sys.exit(0)
-
     # Record this session for `ps`; the handle's flock tracks liveness, so
     # keep the reference alive for the whole session.
     _sess_handle = register_session(
@@ -1524,23 +1454,19 @@ def _command_login_inner_once(container_name: str, args) -> None:
 
     exit_code = 0
 
-    def _signal_sweep() -> None:
-        # A relayed signal left the child alive: sweep, but only when no
-        # other session's processes would die with it.
-        _sweep_if_last_session(container_name, holder.pid if holder is not None else None)
-
     # Only a foreground holder execs the command itself and exits through its
     # launcher. A sleeping holder (isolated login, CD_USE_NS) also has a live
     # launcher_pid but never execs it, so it must be entered below to run the
     # command; waiting on its launcher here would hang the session forever.
     if holder is not None and holder.is_foreground:
+        supervised = holder.pid != holder.launcher_pid
         try:
             from chroot_distro.syscalls.chroot import _pty_relay, _wait_for_child_with_signals
 
             if holder.master_fd >= 0:
-                exit_code = _pty_relay(holder.master_fd, holder.launcher_pid, escalate=_signal_sweep)
+                exit_code = _pty_relay(holder.master_fd, holder.launcher_pid, supervised=supervised)
             else:
-                exit_code = _wait_for_child_with_signals(holder.launcher_pid, escalate=_signal_sweep)
+                exit_code = _wait_for_child_with_signals(holder.launcher_pid, supervised=supervised)
         finally:
             _exit_teardown(container_name, rootfs, holder, _sess_handle)
     else:
@@ -1553,10 +1479,10 @@ def _command_login_inner_once(container_name: str, args) -> None:
                     gid=chroot_config.gid,
                     groups=chroot_config.groups,
                     workdir=chroot_config.workdir,
+                    fallback_workdir=chroot_config.fallback_workdir,
                     env=child_env,
                     drop_caps=not has_userns,
                     no_new_privs=no_new_privs,
-                    escalate=_signal_sweep,
                 ).returncode
             else:
                 # The chroot is the child's own last step, after setns(2) and
@@ -1568,6 +1494,7 @@ def _command_login_inner_once(container_name: str, args) -> None:
                         gid=chroot_config.gid,
                         groups=chroot_config.groups,
                         workdir=chroot_config.workdir,
+                        fallback_workdir=chroot_config.fallback_workdir,
                         no_new_privs=no_new_privs,
                         regain_ids=True,
                     )
@@ -1579,7 +1506,6 @@ def _command_login_inner_once(container_name: str, args) -> None:
                     env=child_env,
                     drop_caps=not has_userns,
                     setup=_enter,
-                    escalate=_signal_sweep,
                 )
         finally:
             _exit_teardown(container_name, rootfs, holder, _sess_handle)
@@ -1617,21 +1543,23 @@ def _run_detached(
             extra_fds = (session_handle.fileno(),) if session_handle is not None else ()
             ns_flags = holder._live_ns_flags() if holder is not None else 0
             holder_pid = holder.pid if holder is not None else -1
-            from chroot_distro.syscalls._constants import CLONE_NEWUSER
+            from chroot_distro.syscalls._constants import CLONE_NEWPID, CLONE_NEWUSER
 
             drop_caps = not bool(ns_flags & CLONE_NEWUSER)
 
-            def _become_guest() -> None:
-                if holder_pid > 0:
-                    from chroot_distro.syscalls.nsenter import enter_namespaces
+            def _join_holder() -> None:
+                from chroot_distro.syscalls.nsenter import enter_namespaces
 
-                    enter_namespaces(holder_pid, ns_flags, regain_ids=False)
+                enter_namespaces(holder_pid, ns_flags, regain_ids=False)
+
+            def _become_guest() -> None:
                 enter_chroot(
                     chroot_config.rootfs,
                     uid=chroot_config.uid,
                     gid=chroot_config.gid,
                     groups=chroot_config.groups,
                     workdir=chroot_config.workdir,
+                    fallback_workdir=chroot_config.fallback_workdir,
                     drop_caps=drop_caps,
                     no_new_privs=no_new_privs,
                     regain_ids=holder_pid > 0,
@@ -1644,6 +1572,8 @@ def _run_detached(
                 stdout_fd=log_fd,
                 stderr_fd=log_fd,
                 keep_fds=extra_fds,
+                enter_namespaces=_join_holder if holder_pid > 0 else None,
+                fork_for_pid=bool(ns_flags & CLONE_NEWPID),
                 setup=_become_guest,
             )
             started = True
@@ -1651,7 +1581,7 @@ def _run_detached(
         if not started:
             _exit_teardown(container_name, container_rootfs(container_name), holder, None)
         if isinstance(exc, OSError):
-            raise ChrootDistroError(f"detached command for '{container_name}': {exc}") from exc
+            raise ChrootDistroError(f"detached command for '{container_name}': {quote_path(str(exc))}") from exc
         raise
 
     from chroot_distro.message import log_info

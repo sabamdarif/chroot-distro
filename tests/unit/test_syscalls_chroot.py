@@ -287,7 +287,8 @@ def test_pty_relay_escalates_only_while_child_is_alive(monkeypatch, master_close
     monkeypatch.setattr(os, "waitpid", fake_waitpid)
     monkeypatch.setattr(os, "killpg", killpg)
     assert chroot._pty_relay(master, 4242, escalate=escalation) == 23
-    killpg.assert_called_once_with(4242, signal.SIGTERM)
+    expected = [call(4242, signal.SIGHUP)] if master_closed else []
+    assert killpg.call_args_list == [*expected, call(4242, signal.SIGTERM)]
     escalation.assert_called_once_with()
 
 
@@ -860,3 +861,92 @@ def test_enter_chroot_preloads_libc_before_chrooting(monkeypatch):
     chroot.enter_chroot("/fake/rootfs")
 
     assert order == ["libc", "chroot"]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_native_workdir_uses_guest_credentials_and_login_fallback(monkeypatch, strict):
+    steps = []
+    monkeypatch.setattr(chroot, "get_libc", lambda: None)
+    monkeypatch.setattr(chroot, "_join_session_keyring", lambda: None)
+    monkeypatch.setattr(chroot, "install_guest_filter", lambda: None)
+    monkeypatch.setattr(os, "chroot", lambda path: steps.append(("chroot", path)))
+    monkeypatch.setattr(os, "setgroups", lambda groups: steps.append(("groups", groups)))
+    monkeypatch.setattr(os, "setgid", lambda gid: steps.append(("gid", gid)))
+    monkeypatch.setattr(os, "setuid", lambda uid: steps.append(("uid", uid)))
+
+    def chdir(path):
+        steps.append(("cwd", path))
+        if path == "/missing":
+            raise FileNotFoundError(path)
+
+    monkeypatch.setattr(os, "chdir", chdir)
+    workdir = dict(workdir="/missing", fallback_workdir=None if strict else "/fallback")
+    if strict:
+        with pytest.raises(FileNotFoundError):
+            chroot.enter_chroot("/guest", uid=1000, gid=1001, groups=[], **workdir)
+    else:
+        chroot.enter_chroot("/guest", uid=1000, gid=1001, groups=[], **workdir)
+    expected_steps = [
+        ("chroot", "/guest"), ("cwd", "/"), ("groups", []),
+        ("gid", 1001), ("uid", 1000), ("cwd", "/missing"),
+    ]
+    if not strict:
+        expected_steps.append(("cwd", "/fallback"))
+    assert steps == expected_steps
+
+
+@pytest.mark.parametrize("pid_namespace", [False, True])
+def test_detached_reports_exec_failure_and_actual_pid(tmp_path, pid_namespace):
+    output = tmp_path / "output"
+    with open(os.devnull, "rb") as stdin, output.open("wb") as log:
+        stdio = dict(stdin_fd=stdin.fileno(), stdout_fd=log.fileno(), stderr_fd=log.fileno())
+        with pytest.raises(OSError, match="unavailable-command"):
+            chroot.spawn_detached(["/unavailable-command"], fork_for_pid=pid_namespace, **stdio)
+
+        target = tmp_path / "guest-pid"
+        command = [sys.executable, "-c", "import os, sys; open(sys.argv[1], 'w').write(str(os.getpid()))", str(target)]
+        pid = chroot.spawn_detached(command, fork_for_pid=pid_namespace, **stdio)
+    if not pid_namespace:
+        os.waitpid(pid, 0)
+    until = time.monotonic() + 3
+    while time.monotonic() < until:
+        if target.exists() and target.read_text() == str(pid):
+            break
+        time.sleep(0.02)
+    assert target.read_text() == str(pid)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Requires Linux PTYs")
+def test_pty_loss_terminates_child_that_ignores_hangup(monkeypatch):
+    monkeypatch.setattr(chroot, "_ESCALATE_GRACE_SECS", 0.05)
+    ready_r, ready_w = os.pipe()
+    master, slave = os.openpty()
+    lifetime_r, lifetime_w = os.pipe()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(ready_r)
+            os.close(lifetime_r)
+            chroot._setup_child_pty(master, slave)
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            for fd in (0, 1, 2):
+                os.close(fd)
+            if os.fork() == 0:
+                os.close(ready_w)
+                time.sleep(3)
+                os._exit(71)
+            os.write(ready_w, b"K")
+            time.sleep(3)
+        finally:
+            os._exit(19)
+    os.close(ready_w)
+    os.close(lifetime_w)
+    os.close(slave)
+    try:
+        assert os.read(ready_r, 1) == b"K"
+        assert chroot._pty_relay(master, pid) == 128 + signal.SIGKILL
+        readable, _, _ = select.select([lifetime_r], [], [], 0.5)
+        assert readable and os.read(lifetime_r, 1) == b""
+    finally:
+        os.close(ready_r)
+        os.close(lifetime_r)

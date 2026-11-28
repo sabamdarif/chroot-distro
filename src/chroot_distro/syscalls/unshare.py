@@ -204,6 +204,7 @@ class ForegroundExec:
     gid: int | None = None
     groups: list[int] | None = None
     workdir: str = "/"
+    fallback_workdir: str | None = None
     drop_caps: bool = False
     no_new_privs: bool = False
 
@@ -473,9 +474,16 @@ def create_holder_process(
                 os._exit(1)
 
     if flags & CLONE_NEWPID:
+        from chroot_distro.syscalls.chroot import _RELAY_SIGNALS, _wait_for_child_with_signals
+
         # Fork again so the grandchild becomes PID 1 in the new PID
         # namespace; sync_r/sync_w carry its readiness signal back here.
         sync_r, sync_w = os.pipe()
+
+        previous_mask = None
+        if foreground is not None:
+            os.setsid()
+            previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _RELAY_SIGNALS)
 
         grandchild_pid = os.fork()
         if grandchild_pid > 0:
@@ -506,6 +514,9 @@ def create_holder_process(
                     os.write(pid_w, str(grandchild_pid).encode())
             os.close(pid_w)
 
+            if previous_mask is not None:
+                os._exit(_wait_for_child_with_signals(grandchild_pid, restore_sigmask=previous_mask))
+
             # A sleeping holder only ever leaves by SIGTERM or SIGKILL; a
             # foreground one exits with the session's own status, and this
             # process is what the parent waits on.
@@ -519,6 +530,8 @@ def create_holder_process(
         # Grandchild - this is the actual holder (PID 1).
         os.close(sync_r)
         os.close(pid_w)
+        if previous_mask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
         _run_holder(sync_w, rootfs, foreground, idmap_r=idmap_r, idmap_tree_fd=idmap_tree_fd)
     else:
         # No PID namespace: the launcher itself is the holder.
@@ -680,6 +693,7 @@ def _exec_foreground(fg: ForegroundExec) -> None:
     """
     from chroot_distro.syscalls.chroot import (
         _close_fds_above,
+        _report_guest_launch_failure,
         _setup_child_pty,
         _try_exec,
         enter_chroot,
@@ -700,6 +714,8 @@ def _exec_foreground(fg: ForegroundExec) -> None:
     try:
         if fg.stdio_fd >= 0:
             _setup_child_pty(fg.stdio_master_fd, fg.stdio_fd)
+        else:
+            os.setsid()
 
         _close_fds_above(())
 
@@ -709,12 +725,14 @@ def _exec_foreground(fg: ForegroundExec) -> None:
             gid=fg.gid,
             groups=fg.groups,
             workdir=fg.workdir,
+            fallback_workdir=fg.fallback_workdir,
             drop_caps=fg.drop_caps,
             no_new_privs=fg.no_new_privs,
         )
 
         _try_exec(fg.command, fg.env if fg.env is not None else dict(os.environ))
-    except BaseException:
+    except BaseException as exc:
+        _report_guest_launch_failure(exc)
         os._exit(127)
 
 

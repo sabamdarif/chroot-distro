@@ -42,8 +42,6 @@ serialize concurrent holder generations in the same directory.
 Work in the holder's view goes through `holder.call` and the `do_*` methods: a
 fork, setns(2), and then ordinary stdlib calls. Nothing execs a tool inside the
 guest, and nothing sets up a mount from the host's view of the tree.
-`nsenter_flags` is the one argv-shaped thing left, and it is only ever printed for
-`--get-chroot-cmd`.
 """
 
 from __future__ import annotations
@@ -73,7 +71,6 @@ from chroot_distro.syscalls._constants import (
     MS_PRIVATE,
     MS_REC,
     MS_SLAVE,
-    bitmask_to_cli_flags,
     cli_flags_to_bitmask,
 )
 from chroot_distro.syscalls._libc import libc_sethostname
@@ -625,11 +622,6 @@ class NamespaceHolder:
     # ForegroundExec). A plain parked holder also has a live launcher_pid,
     # so that alone cannot tell the two apart.
     is_foreground: bool = False
-
-    @property
-    def nsenter_flags(self) -> list[str]:
-        """The namespaces as an nsenter(1) CLI prefix, printed only for --get-chroot-cmd."""
-        return bitmask_to_cli_flags(self.ns_flags)
 
     def _live_ns_flags(self) -> int:
         """Return ns_flags minus any namespace not openable right now."""

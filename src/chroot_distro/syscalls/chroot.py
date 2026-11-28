@@ -14,11 +14,11 @@ and closes the master before the final wait, and relays termination signals
 until it reaps the child. It reports stdout failures after cleanup.
 
 The order of the identity change is coreutils' own and is not negotiable:
-chroot, chdir, then setgroups before setgid before setuid. Each of those can only
+chroot, reset cwd to /, setgroups before setgid before setuid, then enter the workdir. Each of those can only
 be given up once, so a uid dropped early leaves the groups behind for good. A
 capability drop goes before all of them, while the process still has the privilege
 to perform it. A caller that joined a mapped user namespace with setns(2)
-re-asserts its ids between the chdir and the keyring (`regain_ids`): earlier and
+re-asserts its ids between the cwd reset and the keyring (`regain_ids`): earlier and
 the subordinate id cannot traverse the rootfs path, later and the dropped
 bounding set has taken the CAP_SETUID the regain needs.
 
@@ -85,6 +85,7 @@ _FD_MAX = 0xFFFFFFFF
 # How long a child gets to react to a relayed signal before the caller's
 # escalation (the session sweep) runs; matches kill.py's SIGTERM grace.
 _ESCALATE_GRACE_SECS = 1.0
+_RELAY_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 # Idle poll interval for the pty relay and the child waits.
 _COPY_POLL_SECS = 0.2
 
@@ -111,7 +112,7 @@ def _close_fds_above(keep: typing.Iterable[int]) -> None:
     Runs in a forked child, before the guest setup: a descriptor the exec does
     not need still names a host file (the holder's go-pipe, a PTY master), and
     holding it across the exec is the breakout shape CVE-2024-21626 fixed in
-    runc. close_range(2) does it in two calls; below 5.9 the fallbacks are a
+    runc. close_range(2) closes the gaps around kept descriptors. Older kernels use a
     /proc/self/fd walk, and an fstat scan capped at 1024 for a kernel with no
     visible /proc, where the fd table beyond that is host policy, not this
     program's.
@@ -122,14 +123,12 @@ def _close_fds_above(keep: typing.Iterable[int]) -> None:
     if _close_range_available():
         libc = ctypes.CDLL(None, use_errno=True)
         libc.syscall.restype = ctypes.c_long
-        bounds = [(3, _FD_MAX)]
-        if kept:
-            lo, hi = min(kept), max(kept)
-            bounds = [(3, lo - 1), (hi + 1, _FD_MAX)]
-        for first, last in bounds:
-            if first <= last:
+        first = 3
+        for end in [*sorted(kept), _FD_MAX + 1]:
+            if first < end:
                 with contextlib.suppress(OSError):
-                    libc.syscall(__NR_CLOSE_RANGE, first, last, 0)
+                    libc.syscall(__NR_CLOSE_RANGE, first, end - 1, 0)
+            first = end + 1
         return
 
     try:
@@ -214,6 +213,7 @@ def enter_chroot(
     gid: int | None = None,
     groups: list[int] | None = None,
     workdir: str = "/",
+    fallback_workdir: str | None = None,
     drop_caps: bool = False,
     no_new_privs: bool = False,
     regain_ids: bool = False,
@@ -221,9 +221,9 @@ def enter_chroot(
     """Chroot into *rootfs* and take on the target identity, without exec'ing.
 
     The current process is left inside the new root, so the caller is a process
-    that is about to exec or exit. The order is coreutils' own: chroot, chdir,
-    then setgroups before setgid before setuid, because each of those can only
-    be given up once. A capability drop belongs before them, while the process
+    that is about to exec or exit. Reset cwd immediately after chroot, then
+    setgroups before setgid before setuid. Enter the workdir with the final
+    identity. A capability drop belongs before the identity change, while the process
     still has the privilege to make it, and so does the fresh session keyring.
 
     *regain_ids* is for a process that entered a mapped user namespace with
@@ -237,7 +237,7 @@ def enter_chroot(
     # outside the guest root), so the handle must exist before chroot(2).
     get_libc()
     os.chroot(rootfs)
-    os.chdir(workdir)
+    os.chdir("/")
 
     if regain_ids:
         from chroot_distro.syscalls.nsenter import _regain_mapped_root
@@ -262,6 +262,16 @@ def enter_chroot(
     if uid is not None:
         os.setuid(uid)
 
+    if workdir != "/":
+        try:
+            os.chdir(workdir)
+        except OSError:
+            if fallback_workdir is None:
+                raise
+            if fallback_workdir not in ("/", workdir):
+                with contextlib.suppress(OSError):
+                    os.chdir(fallback_workdir)
+
 
 def chroot_and_run(
     rootfs: str,
@@ -272,6 +282,7 @@ def chroot_and_run(
     gid: int | None = None,
     groups: list[int] | None = None,
     workdir: str = "/",
+    fallback_workdir: str | None = None,
     capture_output: bool = False,
     text: bool = False,
     timeout: int | None = None,
@@ -327,11 +338,19 @@ def chroot_and_run(
         master_fd, slave_fd = os.openpty()
         _copy_terminal_size(0, master_fd)
 
-    child_pid = os.fork()
+    try:
+        child_pid = os.fork()
+    except BaseException:
+        for fd in (stdout_r, stdout_w, stderr_r, stderr_w, master_fd, slave_fd):
+            if fd >= 0:
+                os.close(fd)
+        raise
 
     if child_pid == 0:
         # --- Child process ---
         try:
+            if not use_pty:
+                os.setsid()
             if capture_output:
                 os.close(stdout_r)
                 os.close(stderr_r)
@@ -352,6 +371,7 @@ def chroot_and_run(
                 gid=gid,
                 groups=groups,
                 workdir=workdir,
+                fallback_workdir=fallback_workdir,
                 drop_caps=drop_caps,
                 no_new_privs=no_new_privs,
             )
@@ -365,11 +385,7 @@ def chroot_and_run(
 
             _try_exec(command, dict(os.environ))
         except Exception as exc:
-            try:
-                sys.stderr.write(f"chroot_and_run: {exc}\n")
-                sys.stderr.flush()
-            except Exception as stderr_exc:
-                log.debug("Failed to write chroot_and_run failure to stderr: %s", stderr_exc)
+            _report_guest_launch_failure(exc)
             os._exit(127)
 
     # --- Parent process ---
@@ -413,40 +429,82 @@ def spawn_detached(
     stdout_fd: int,
     stderr_fd: int,
     keep_fds: tuple[int, ...] = (),
+    enter_namespaces: typing.Callable[[], None] | None = None,
+    fork_for_pid: bool = False,
     setup: typing.Callable[[], None] | None = None,
 ) -> int:
-    """Fork and exec *command* in its own session, returning the child's PID.
+    """Start a command in its own session and return its host-visible PID.
 
-    The parent does not wait: the child is meant to outlive this process. Its
-    three standard descriptors are the ones given, *keep_fds* are handed over
-    as well (their close-on-exec is cleared, which is what a caller passing a
-    lock descriptor is after: the flock has to survive the exec to keep
-    signalling that the session is alive), and *setup* runs last, between the
-    fork and the exec, for whatever the child has to become first.
-
-    Raises:
-        OSError: if the fork fails. A failure after it is the child's, and
-            surfaces as its exit status.
+    The launcher enters namespaces before a PID fork, since setns only moves
+    children into a PID namespace. The command retains the chosen descriptors.
+    A close-on-exec pipe reports ordinary failures in setup or exec.
     """
-    child_pid = os.fork()
-
-    if child_pid == 0:
-        # --- Child ---
+    with contextlib.ExitStack() as stack:
+        status_r, status_w = os.pipe()
+        stack.callback(os.close, status_r)
+        pid_r, pid_w = -1, -1
         try:
-            os.setsid()
-            os.dup2(stdin_fd, 0)
-            os.dup2(stdout_fd, 1)
-            os.dup2(stderr_fd, 2)
-            _close_fds_above(keep_fds)
-            for fd in keep_fds:
-                os.set_inheritable(fd, True)
-            if setup is not None:
-                setup()
-            _try_exec(command, env if env is not None else dict(os.environ))
+            if fork_for_pid:
+                pid_r, pid_w = os.pipe()
+                stack.callback(os.close, pid_r)
+            launcher_pid = os.fork()
         except BaseException:
-            os._exit(127)
+            os.close(status_w)
+            if pid_w >= 0:
+                os.close(pid_w)
+            raise
 
-    return child_pid
+        if launcher_pid == 0:
+            try:
+                os.close(status_r)
+                if pid_r >= 0:
+                    os.close(pid_r)
+                if status_w <= 2:
+                    status_w = fcntl.fcntl(status_w, fcntl.F_DUPFD_CLOEXEC, 3)
+                if 0 <= pid_w <= 2:
+                    pid_w = fcntl.fcntl(pid_w, fcntl.F_DUPFD_CLOEXEC, 3)
+                stdio: tuple[int, ...] = (stdin_fd, stdout_fd, stderr_fd)
+                if any(fd <= 2 for fd in stdio):
+                    stdio = tuple(fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3) for fd in stdio)
+                for target, fd in enumerate(stdio):
+                    os.dup2(fd, target)
+                _close_fds_above((*keep_fds, status_w, pid_w) if fork_for_pid else (*keep_fds, status_w))
+                if enter_namespaces is not None:
+                    enter_namespaces()
+                if fork_for_pid:
+                    guest_pid = os.fork()
+                    if guest_pid:
+                        os.write(pid_w, str(guest_pid).encode("ascii"))
+                        os._exit(0)
+                    os.close(pid_w)
+                os.setsid()
+                for fd in keep_fds:
+                    os.set_inheritable(fd, True)
+                if setup is not None:
+                    setup()
+                _try_exec(command, env if env is not None else dict(os.environ))
+            except BaseException as exc:
+                detail = (str(exc) or type(exc).__name__).encode("utf-8", errors="backslashreplace")[:1024]
+                with contextlib.suppress(OSError):
+                    os.write(status_w, detail)
+                _report_guest_launch_failure(exc)
+                os._exit(127)
+
+        os.close(status_w)
+        if fork_for_pid:
+            os.close(pid_w)
+            pid_bytes = _read_all(pid_r)
+            _, launcher_status = os.waitpid(launcher_pid, 0)
+            guest_pid = int(pid_bytes) if launcher_status == 0 and pid_bytes.isdigit() else 0
+        else:
+            guest_pid = launcher_pid
+
+        error = _read_all(status_r)
+        if error or not guest_pid:
+            if not fork_for_pid:
+                os.waitpid(launcher_pid, 0)
+            raise OSError(errno.EIO, error.decode("utf-8", errors="replace") or "namespace launcher failed")
+        return guest_pid
 
 
 def _copy_terminal_size(src_fd: int, dst_fd: int) -> None:
@@ -480,11 +538,8 @@ def _setup_child_pty(master_fd: int, slave_fd: int) -> None:
 class _StuckSignalEscalation:
     """Force a wait to end when the child outlives a relayed signal.
 
-    killpg gives the child and its group their chance to die, but an
-    interactive shell ignores SIGTERM and a GUI it launched may sit in a
-    session of its own, out of the group, so the relayed signal alone cannot
-    end the wait. Once the first signal's grace expires, *callback* (the
-    caller's rootfs sweep) runs once, the child dies, and the wait returns.
+    A child may ignore a relayed signal. Once the first signal's grace expires,
+    *callback* runs once while the child is still waitable.
     """
 
     def __init__(self, signals: list[float], callback: typing.Callable[[], None]) -> None:
@@ -527,6 +582,7 @@ def _pty_relay(
     *,
     timeout: int | None = None,
     escalate: typing.Callable[[], None] | None = None,
+    supervised: bool = False,
 ) -> int:
     """Relay data between the original terminal and the PTY master.
 
@@ -548,6 +604,8 @@ def _pty_relay(
     deferred_signals: list[int] = []
     terminal_active = True
     signal_times: list[float] = []
+    if escalate is None and not supervised:
+        escalate = functools.partial(_signal_child, child_pid, signal.SIGKILL)
     escalation = _StuckSignalEscalation(signal_times, escalate) if escalate is not None else None
 
     def _on_winsize(_signum: int, _frame: object) -> None:
@@ -566,8 +624,7 @@ def _pty_relay(
                 os.kill(os.getpid(), signum)
         elif exit_code is None:
             signal_times.append(time.monotonic())
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(child_pid, signum)
+            _signal_child(child_pid, signum)
 
     # A Python signal handler can run after waitpid reaps but before we record it.
     def _poll_child() -> bool:
@@ -612,6 +669,8 @@ def _pty_relay(
             with contextlib.suppress(OSError):
                 os.close(master_fd)
 
+        if exit_code is None and not signal_times:
+            _relay_sig(signal.SIGHUP, None)
         while exit_code is None:
             if not _poll_child():
                 time.sleep(0.05)
@@ -699,6 +758,8 @@ def _wait_for_child_with_signals(
     *,
     timeout: int | None = None,
     escalate: typing.Callable[[], None] | None = None,
+    supervised: bool = False,
+    restore_sigmask: set[int | signal.Signals] | None = None,
 ) -> int:
     """Wait for *pid* while forwarding terminal signals to the child.
 
@@ -713,26 +774,54 @@ def _wait_for_child_with_signals(
     never gets orphaned.
     """
     signal_times: list[float] = []
+    deferred: list[int] = []
+    waiting = False
+    reaped = False
 
     def _relay(signum: int, _frame: object) -> None:
-        signal_times.append(time.monotonic())
-        # Signal the process group so a foreground GUI session the child
-        # launched (xfce4-session et al.) is interrupted along with the child;
-        # signalling only the child leaves it waiting on that session forever.
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(pid, signum)
+        if waiting:
+            deferred.append(signum)
+        elif not reaped:
+            signal_times.append(time.monotonic())
+            _signal_child(pid, signum)
+
+    def _poll() -> tuple[int, int]:
+        nonlocal waiting, reaped
+        waiting = True
+        try:
+            waited, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            reaped = True
+            raise
+        else:
+            reaped = waited == pid
+        finally:
+            waiting = False
+        for signum in deferred:
+            _relay(signum, None)
+        deferred.clear()
+        return waited, status
 
     prev_handlers: dict[signal.Signals, signal._HANDLER] = {}
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for sig in _RELAY_SIGNALS:
         with contextlib.suppress(OSError, ValueError):
             prev_handlers[sig] = signal.signal(sig, _relay)
 
+    if escalate is None and not supervised:
+        escalate = functools.partial(_signal_child, pid, signal.SIGKILL)
     escalation = _StuckSignalEscalation(signal_times, escalate) if escalate is not None else None
     try:
-        returncode = _wait_for_child(pid, timeout=timeout, escalation=escalation)
+        if restore_sigmask is not None:
+            signal.pthread_sigmask(signal.SIG_SETMASK, restore_sigmask)
+        returncode = _wait_for_child(pid, timeout=timeout, escalation=escalation, poll=_poll)
     except BaseException:
-        # The parent is being torn down, so the child must not survive it.
-        _kill_child(pid)
+        if not reaped:
+            if supervised:
+                # A launcher must stay alive to reap and stop its guest.
+                _signal_child(pid, signal.SIGTERM)
+                _wait_for_child(pid, poll=_poll)
+            else:
+                _kill_child(pid)
         raise
     finally:
         for sig, handler in prev_handlers.items():
@@ -744,8 +833,12 @@ def _wait_for_child_with_signals(
 
 def _kill_child(pid: int) -> None:
     """Best-effort SIGTERM → wait → SIGKILL for *pid*."""
-    with contextlib.suppress(ProcessLookupError):
-        os.kill(pid, signal.SIGTERM)
+    try:
+        if os.waitpid(pid, os.WNOHANG)[0]:
+            return
+    except ChildProcessError:
+        return
+    _signal_child(pid, signal.SIGTERM)
     deadline = time.monotonic() + 1.0
     while time.monotonic() < deadline:
         try:
@@ -755,8 +848,7 @@ def _kill_child(pid: int) -> None:
         except ChildProcessError:
             return
         time.sleep(0.05)
-    with contextlib.suppress(ProcessLookupError):
-        os.kill(pid, signal.SIGKILL)
+    _signal_child(pid, signal.SIGKILL)
     with contextlib.suppress(ChildProcessError):
         os.waitpid(pid, 0)
 
@@ -766,6 +858,7 @@ def _wait_for_child(
     *,
     timeout: int | None = None,
     escalation: _StuckSignalEscalation | None = None,
+    poll: typing.Callable[[], tuple[int, int]] | None = None,
 ) -> int:
     """Wait for *pid* to exit, returning its exit code.
 
@@ -777,17 +870,21 @@ def _wait_for_child(
     """
     deadline = None if timeout is None else time.monotonic() + timeout
     while True:
-        wpid, status = os.waitpid(pid, os.WNOHANG)
+        wpid, status = poll() if poll is not None else os.waitpid(pid, os.WNOHANG)
         if wpid != 0:
             return _decode_status(status)
         if escalation is not None:
             escalation.check()
         now = time.monotonic()
         if deadline is not None and now >= deadline:
-            os.kill(pid, signal.SIGKILL)
-            _, status = os.waitpid(pid, 0)
-            return _decode_status(status)
+            _signal_child(pid, signal.SIGKILL)
+            deadline = None
         time.sleep(0.01 if deadline is not None else 0.05)
+
+
+def _report_guest_launch_failure(exc: BaseException) -> None:
+    with contextlib.suppress(OSError):
+        os.write(2, f"chroot-distro: {exc!a}\n".encode("ascii"))
 
 
 def _decode_status(status: int) -> int:

@@ -56,3 +56,36 @@ def test_enter_namespaces_defers_user_ns():
     # Mount ns entered first (pass 1), user ns last (pass 2).
     assert order[-1] == CLONE_NEWUSER
     assert CLONE_NEWNS in order
+
+
+def test_namespace_launcher_relays_term_to_the_guest_and_returns_its_status():
+    import select
+    import signal
+    import sys
+
+    worker = """
+import signal, time
+signal.signal(signal.SIGTERM, lambda *_: exit(42))
+print('ready', flush=True)
+time.sleep(3)
+raise SystemExit(35)
+"""
+    wrapper = f"""
+import sys
+from chroot_distro.syscalls import nsenter, seccomp
+nsenter.enter_namespaces = lambda *args, **kwargs: None
+seccomp.install_guest_filter = lambda: None
+raise SystemExit(nsenter.enter_and_run_with_pty(1, {nsenter.CLONE_NEWPID}, [sys.executable, '-c', {worker!r}]))
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", wrapper], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+        start_new_session=True,
+    ) as launcher:
+        try:
+            ready, _, _ = select.select([launcher.stdout], [], [], 3)
+            assert ready and launcher.stdout.readline().strip() == b"ready"
+            launcher.send_signal(signal.SIGTERM)
+            assert launcher.wait(timeout=4) == 42
+        finally:
+            if launcher.poll() is None:
+                launcher.kill()

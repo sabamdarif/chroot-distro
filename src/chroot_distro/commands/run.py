@@ -9,7 +9,7 @@ sets `args._run_inner` and calls
 
 Docker's Entrypoint/Cmd rules are the contract: `--entrypoint` replaces the
 Entrypoint and clears Cmd, trailing args after `--` replace Cmd and keep the
-Entrypoint, a shell-form Entrypoint embeds the whole command and ignores Cmd, and
+Entrypoint, a shell-form Entrypoint ignores Cmd and trailing arguments, and
 precedence for the user and the workdir is CLI flag, then `CD_*`, then the image.
 
 `manifest.json` contains image-supplied configuration, so every field is held to
@@ -18,31 +18,25 @@ Coercing would be worse than refusing: these four fields decide what runs, where
 and as whom.
 """
 
-import json
 import sys
 import typing
 
 from chroot_distro.commands.login import command_login
+from chroot_distro.commands.login.env import read_runtime_manifest, valid_exec_string
 from chroot_distro.commands.login.env import resolve_override as _resolve_override
+from chroot_distro.exceptions import ChrootDistroError
 from chroot_distro.locking import ContainerLock
 from chroot_distro.message import crit_error
 from chroot_distro.names import require_valid_name
-from chroot_distro.paths import container_is_installed, container_manifest
+from chroot_distro.paths import container_is_installed
 
 
-def _read_image_config(container_name: str) -> dict:
-    """Return the image_config.config dict from manifest.json, or {}."""
-    manifest_path = container_manifest(container_name)
+def _read_image_config(container_name: str) -> tuple[dict, dict]:
     try:
-        with open(manifest_path) as fh:
-            data = json.load(fh)
-    except FileNotFoundError:
-        crit_error(f"no image manifest found for container '{container_name}' which is required for command 'run'.")
+        return read_runtime_manifest(container_name, required=True)
+    except ChrootDistroError as exc:
+        crit_error(str(exc))
         sys.exit(1)
-    except (OSError, json.JSONDecodeError) as exc:
-        crit_error(f"cannot read manifest.json for '{container_name}': {exc}")
-        sys.exit(1)
-    return data.get("image_config", {}).get("config") or {}
 
 
 def _malformed(container_name: str, what: str) -> typing.NoReturn:
@@ -68,9 +62,11 @@ def _normalize_argv(val, key: str, container_name: str) -> tuple[list[str], bool
     if val is None or val == "":
         return [], False
     if isinstance(val, str):
+        if not valid_exec_string(val):
+            _malformed(container_name, f"{key} with an invalid string")
         return ["/bin/sh", "-c", val], True
-    if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
-        _malformed(container_name, f"{key} that is neither a list of strings nor a string")
+    if not isinstance(val, list) or not all(valid_exec_string(item) for item in val):
+        _malformed(container_name, f"{key} that must be a string or a list of strings usable by the guest")
     return list(val), False
 
 
@@ -84,8 +80,8 @@ def _string_field(img_cfg: dict, key: str, container_name: str) -> str:
     value = img_cfg.get(key)
     if value is None:
         return ""
-    if not isinstance(value, str):
-        _malformed(container_name, f"{key} that is not a string")
+    if not valid_exec_string(value):
+        _malformed(container_name, f"{key} that must be a string usable by the guest")
     return value
 
 
@@ -108,7 +104,7 @@ def command_run(args) -> None:
         args.work_dir = _resolve_override(getattr(args, "work_dir", None), "CD_WORKDIR")
         entrypoint_override = _resolve_override(getattr(args, "entrypoint", None), "CD_ENTRYPOINT")
 
-        img_cfg = _read_image_config(container_name)
+        manifest, img_cfg = _read_image_config(container_name)
 
         image_ep, ep_is_shell = _normalize_argv(img_cfg.get("Entrypoint"), "Entrypoint", container_name)
         image_cmd, _ = _normalize_argv(img_cfg.get("Cmd"), "Cmd", container_name)
@@ -117,12 +113,10 @@ def command_run(args) -> None:
             # An explicit entrypoint replaces the image Entrypoint entirely and
             # clears Cmd (Docker semantics); trailing run args become its args.
             inner = [entrypoint_override, *run_args]
-        elif run_args:
-            # Trailing args replace Cmd, leaving the image Entrypoint intact.
-            inner = image_ep + run_args
         elif ep_is_shell:
-            # A shell-form Entrypoint embeds the whole command and ignores Cmd.
             inner = image_ep
+        elif run_args:
+            inner = image_ep + run_args
         elif image_ep or image_cmd:
             inner = image_ep + image_cmd
         else:
@@ -133,7 +127,7 @@ def command_run(args) -> None:
             )
             sys.exit(1)
 
-        if not inner:
+        if not inner or not inner[0]:
             crit_error(f"resolved command is empty for container '{container_name}'.")
             sys.exit(1)
 
@@ -147,5 +141,6 @@ def command_run(args) -> None:
                 args.user = img_user
 
         args._run_inner = inner
+        args._run_manifest = (manifest, img_cfg)
         args.login_cmd = []
         command_login(args)

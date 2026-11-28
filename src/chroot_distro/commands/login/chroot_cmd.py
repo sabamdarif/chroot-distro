@@ -2,30 +2,19 @@
 # Copyright (C) 2025-2026 Md Arif
 """Describe a chroot as data: who, where, and what to run.
 
-A session hands `syscalls/chroot.py` a `ChrootConfig` rather than a command line,
-so nothing here execs anything. `chroot_display_argv` and `format_get_chroot_cmd`
-render the equivalent GNU `chroot` invocation, and both exist only for
-`--get-chroot-cmd`: they are printed, never run.
-
-`build_chroot_config` is where the one piece of real behaviour lives. A workdir is
-applied by wrapping the command in `sh -c 'cd <dir>; exec ...'` instead of being
-passed as a chdir, because the path has to mean what it means inside the chroot.
-That needs a shell that the chroot can actually exec, so `_find_rootfs_shell`
-resolves candidates within the rootfs and refuses one that is only visible through
-a bind-mounted host `$PREFIX`. An image with no usable shell, and a `run` command
-(the image's own Entrypoint/Cmd, which may have no shell at all), start from `/`
-instead.
+The login and run commands pass their guest argv and working directory to the
+native chroot helpers. Login supplies a fallback working directory. Dockerfile
+RUN steps still use the existing shell wrapper for their workdir handling.
 """
 
 import contextlib
 import logging
 import os
 import shlex
-import shutil
 from dataclasses import dataclass, field
 
 from chroot_distro.commands.login.passwd import resolve_rootfs_path
-from chroot_distro.constants import IS_TERMUX, TERMUX_PREFIX
+from chroot_distro.constants import TERMUX_PREFIX
 
 log = logging.getLogger(__name__)
 
@@ -41,6 +30,7 @@ class ChrootConfig:
     gid: int | None = None
     groups: list[int] | None = None
     workdir: str = "/"
+    fallback_workdir: str | None = None
     env: dict[str, str] | None = None
 
 
@@ -67,43 +57,6 @@ def _find_rootfs_shell(rootfs: str) -> str | None:
     return None
 
 
-def chroot_display_argv(config: ChrootConfig, ns_prefix: list[str] | None = None) -> list[str]:
-    """Render *config* as the GNU ``chroot`` command line it is equivalent to.
-
-    Only ever printed, for ``--get-chroot-cmd``: the session itself never execs
-    a binary to enter the chroot. *ns_prefix* is what a shell would need in
-    front of it to be in the session's namespaces first.
-    """
-    argv = list(ns_prefix) if ns_prefix else []
-    argv.append("chroot")
-    if config.uid is not None:
-        userspec = str(config.uid)
-        if config.gid is not None:
-            userspec += f":{config.gid}"
-        argv.append(f"--userspec={userspec}")
-    if config.groups:
-        argv.append("--groups=" + ",".join(str(g) for g in config.groups))
-    argv.append(config.rootfs)
-    argv.extend(config.command)
-    return argv
-
-
-def format_get_chroot_cmd(child_env: dict, exec_argv: list[str]) -> str:
-    """Format the argv for --get-chroot-cmd as a copy-pasteable command.
-
-    Uses ``sudo`` where it exists and the selected ``su`` syntax on Termux.
-    """
-    parts = ["env", "-i"]
-    parts.extend(f"{k}={shlex.quote(v)}" for k, v in child_env.items())
-    parts.extend(shlex.quote(a) for a in exec_argv)
-    body = " \\\n  ".join(parts)
-    if IS_TERMUX and not shutil.which("sudo"):
-        from chroot_distro.elevate import _find_termux_su, _termux_su_argv
-
-        return shlex.join(_termux_su_argv(_find_termux_su() or ("su", ""), body))
-    return f"sudo {body}"
-
-
 def build_chroot_config(
     rootfs: str,
     login_uid: str | None = None,
@@ -112,6 +65,7 @@ def build_chroot_config(
     workdir: str = "",
     inner_cmd: list[str] | None = None,
     is_run: bool = False,
+    fallback_workdir: str | None = None,
 ) -> ChrootConfig:
     """Build a :class:`ChrootConfig` for native chroot execution.
 
@@ -133,7 +87,7 @@ def build_chroot_config(
         with contextlib.suppress(ValueError, TypeError):
             gid = int(login_gid)
 
-    if groups:
+    if groups is not None:
         parsed_groups = []
         for g in groups:
             with contextlib.suppress(ValueError, TypeError):
@@ -142,7 +96,7 @@ def build_chroot_config(
     cmd = list(inner_cmd) if inner_cmd else []
     effective_wd = workdir if workdir else "/"
 
-    if workdir and workdir != "/" and not is_run:
+    if workdir and workdir != "/" and not is_run and fallback_workdir is None:
         shell_path = _find_rootfs_shell(rootfs)
         if shell_path:
             quoted_workdir = shlex.quote(workdir)
@@ -168,4 +122,5 @@ def build_chroot_config(
         gid=gid,
         groups=parsed_groups,
         workdir=effective_wd,
+        fallback_workdir=fallback_workdir,
     )

@@ -264,9 +264,8 @@ a chroot is described by a `ChrootConfig`
 (`commands/login/chroot_cmd.build_chroot_config`) and entered by
 `syscalls.chroot.enter_chroot` / `chroot_and_run` in the child itself, after
 setns(2) and the capability drop: the holder is handed a config rather than a
-command line, and `build_engine/run_step.py` forks a step the same way. The argv
-forms that remain (`chroot_display_argv`, `NamespaceHolder.nsenter_flags`) are only
-ever printed, for `--get-chroot-cmd`.
+command line, and `build_engine/run_step.py` forks a step the same way. The CLI
+prints a replay of the parsed options and guest argv for `--get-chroot-cmd`.
 
 ### Entry point and dispatch
 

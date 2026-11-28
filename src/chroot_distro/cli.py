@@ -10,7 +10,7 @@ checked here (including empty lists from `nargs="*"`).
 For `login` and `run`, the sub-parser hands the guest arguments straight to the
 handler and checks only the host arguments.
 
-`help` and `search` never elevate.
+`help`, `search` and command replay output never elevate.
 On Termux `list` and `ps` read only /proc and container metadata so they stay
 unprivileged.
 Everything else elevates, `info` included: its kernel answers come from probes that
@@ -146,6 +146,30 @@ def _flush_stdout() -> None:
             stream.flush()
 
 
+def _print_session_replay(command: str, args: Namespace) -> None:
+    from shlex import join
+
+    from chroot_distro.elevate import get_reexec_argv
+
+    launcher = get_reexec_argv()
+    argv = [*launcher[:len(launcher) - len(sys.argv) + 1], command]
+    for option in ("isolated", "minimal", "shared_home", "shared_tmp", "shared_display", "no_new_privs", "detach"):
+        if getattr(args, option, False):
+            argv.append("--" + option.replace("_", "-"))
+    for option in ("user", "work_dir", "entrypoint"):
+        value = getattr(args, option, None)
+        if value is not None:
+            argv.append(f"--{option.replace('_', '-')}={value}")
+    for option in ("bind", "env"):
+        argv.extend(f"--{option}={value}" for value in getattr(args, option, None) or ())
+    argv.append(args.container_name)
+    guest = getattr(args, "login_cmd" if command == "login" else "run_args", None)
+    if guest:
+        argv.extend(("--", *guest))
+    with stdout_output() as stream:
+        print(join(argv), file=stream)
+
+
 def main() -> None:
     """Run the CLI and handle stdout failures before Python's shutdown flush."""
     try:
@@ -242,6 +266,17 @@ def _run() -> None:
             if canonical in HELP_COMMANDS:
                 HELP_COMMANDS[canonical]()
             sys.exit(1)
+
+    if canonical in ("login", "run") and args.get_chroot_cmd:
+        from chroot_distro.names import require_valid_name
+
+        try:
+            require_valid_name(args.container_name)
+        except ChrootDistroError as exc:
+            report_error(str(exc))
+            sys.exit(1)
+        _print_session_replay(canonical, args)
+        return
 
     if canonical != "list" and getattr(args, "quiet", False):
         set_quiet(True)

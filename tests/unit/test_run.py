@@ -86,7 +86,6 @@ def captured_run(tmp_path, monkeypatch):
         name, container = _write_manifest(tmp_path, config)
         monkeypatch.setattr("chroot_distro.paths.CONTAINERS_DIR", str(tmp_path / "containers"))
         monkeypatch.setattr("chroot_distro.locking.RUNTIME_DIR", str(tmp_path))
-        monkeypatch.setattr(run_mod, "container_manifest", lambda n: os.path.join(container, "manifest.json"))
         args = SimpleNamespace(
             container_name=name,
             run_args=[],
@@ -218,3 +217,33 @@ def test_a_malformed_field_is_refused_rather_than_dropped(captured_run, config, 
         captured_run(config)
     assert exc.value.code == 1
     assert "malformed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("manifest", [
+    [], None, {"image_config": []}, {"image_config": 0}, {"image_config": {"config": False}},
+])
+def test_run_refuses_malformed_manifest_objects(tmp_path, monkeypatch, capsys, manifest):
+    from chroot_distro import paths
+
+    store = tmp_path / "containers"
+    root = store / "t" / "rootfs"
+    root.mkdir(parents=True)
+    (root.parent / "manifest.json").write_text(json.dumps(manifest))
+    monkeypatch.setattr(paths, "CONTAINERS_DIR", str(store))
+    monkeypatch.setattr("chroot_distro.locking.RUNTIME_DIR", str(tmp_path))
+
+    with pytest.raises(SystemExit):
+        command_run(SimpleNamespace(container_name="t"))
+
+    assert "must be an object" in capsys.readouterr().err
+
+
+def test_legacy_shell_entrypoint_ignores_trailing_args(captured_run):
+    args = captured_run({"Entrypoint": "echo hi", "Cmd": ["ignored"]}, run_args=["also ignored"])
+    assert args._run_inner == ["/bin/sh", "-c", "echo hi"]
+
+
+@pytest.mark.parametrize("command", [[""], ["/bin/sh", "embedded\x00nul"], ["/bin/sh", "\ud800"]])
+def test_run_refuses_invalid_exec_input(captured_run, command):
+    with pytest.raises(SystemExit):
+        captured_run({"Cmd": command})
