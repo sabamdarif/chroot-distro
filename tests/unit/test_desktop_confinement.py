@@ -37,19 +37,27 @@ def desktop(tmp_path, monkeypatch):
 
 
 def provision(desktop, *, root=None, source=None):
-    return x11.provision_guest_xauthority(
-        str(root if root is not None else desktop.root),
-        host_xauthority=str(source if source is not None else desktop.source),
-        display=":1",
-        guest_uid=1001,
-        guest_gid=1002,
-    )
+    root_fd = os.open(root if root is not None else desktop.root, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        return x11.provision_guest_xauthority(
+            root_fd,
+            host_xauthority=str(source if source is not None else desktop.source),
+            display=":1",
+            guest_uid=1001,
+            guest_gid=1002,
+        )
+    finally:
+        os.close(root_fd)
 
 
 def setup(kind, desktop):
     if kind == "x11":
         return provision(desktop)
-    return nvidia.setup_ldconfig_for_wsl(str(desktop.root))
+    root_fd = os.open(desktop.root, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        return nvidia.setup_ldconfig_for_wsl(root_fd)
+    finally:
+        os.close(root_fd)
 
 
 def leaf(kind, root):
@@ -401,7 +409,7 @@ def test_wsl_config_race_preserves_new_entry(desktop, monkeypatch):
         real_link(src, dst, **kwargs)
 
     monkeypatch.setattr(os, "link", link)
-    nvidia.setup_ldconfig_for_wsl(str(desktop.root))
+    setup("wsl", desktop)
 
     assert dest.read_text() == "existing configuration\n"
     assert list(dest.parent.iterdir()) == [dest]
@@ -455,4 +463,15 @@ def test_wsl_integration_keeps_driver_bindings(desktop, tmp_path, monkeypatch):
 
     assert binds == [(str(host), "/usr/lib/wsl")]
     assert env["GALLIUM_DRIVER"] == "d3d12"
+    setup("wsl", desktop)
     assert leaf("wsl", desktop.root).read_text() == "/usr/lib/wsl/lib\n"
+
+
+@pytest.mark.parametrize(("kind", "cover"), [("x11", "var"), ("wsl", "etc")])
+def test_desktop_setup_does_not_write_through_a_mount(desktop, monkeypatch, kind, cover):
+    from chroot_distro import dirfd
+
+    overlaid = (desktop.root / cover).stat()
+    monkeypatch.setattr(dirfd, "_mount_id", lambda fd: 2 if os.path.samestat(os.fstat(fd), overlaid) else 1)
+    setup(kind, desktop)
+    assert not leaf(kind, desktop.root).exists()

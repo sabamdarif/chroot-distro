@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2025-2026 Md Arif
-# Login on a shell-less image: refused, and told the way in.
+# Login on a shell-less image reports the missing shell and image command.
 # Needs: 00-build.sh (scratch-test).
 
 set -e
@@ -11,5 +11,6 @@ if sudo sh -c 'chroot-distro login scratch-test >/tmp/scratch-login.out 2>/tmp/s
 	exit 1
 fi
 cat /tmp/scratch-login.err
-grep -q "has no Entrypoint or Cmd defined" /tmp/scratch-login.err
+grep -Fq "shell '/bin/sh' is not available" /tmp/scratch-login.err
+grep -Fq "has no Entrypoint or Cmd" /tmp/scratch-login.err
 echo "PASS: login refuses a shell-less image and names the reason"

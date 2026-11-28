@@ -233,7 +233,7 @@ def _display_names(display: str) -> list[str]:
 
 
 def provision_guest_xauthority(
-    rootfs: str,
+    root_fd: int,
     *,
     host_xauthority: str,
     display: str,
@@ -267,13 +267,11 @@ def provision_guest_xauthority(
                     break
             else:
                 return None
-            root_fd = dirfd.opendir(rootfs)
-            stack.callback(os.close, root_fd)
             guest_parts = GUEST_XAUTHORITY_PATH.split("/")
             parent_parts = safe_resolve_parts_at(root_fd, guest_parts[:-1])
             if parent_parts is None:
                 return None
-            parent_fd = dirfd.descend_at(root_fd, parent_parts, create=True)
+            parent_fd = dirfd.descend_at(root_fd, parent_parts, create=True, same_mount=True)
             stack.callback(os.close, parent_fd)
             write_xauthority(guest_parts[-1], matched, dir_fd=parent_fd, owner=(guest_uid, guest_gid))
     except (OSError, ValueError):

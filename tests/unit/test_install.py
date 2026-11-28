@@ -29,7 +29,7 @@ def _installed_tree(tmp_path, *, shell: bool, entrypoint=None, cmd=None):
     rootfs.mkdir(parents=True)
     if shell:
         (rootfs / "bin").mkdir()
-        (rootfs / "bin" / "sh").write_text("")
+        (rootfs / "bin" / "sh").touch(mode=0o755)
     config = {}
     if entrypoint is not None:
         config["Entrypoint"] = entrypoint

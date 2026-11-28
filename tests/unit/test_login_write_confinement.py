@@ -50,7 +50,7 @@ def test_shared_home_passwd_refuses_unverified_mounts(container_store, account_f
         return 2 if os.path.samestat(os.fstat(fd), target.stat()) else 1
 
     monkeypatch.setattr(dirfd, "_mount_id", mount_id)
-    user = login._resolve_login_user(str(container_store), "box", "demo")
+    user = login._resolve_login_user("box", "demo")
     assert login._align_login_account("box", "demo", user, owner_ids=(1550, 1550), shared_home=True) is user
     assert "cannot align guest account" in capsys.readouterr().err
     assert snapshot(account_files) == before
@@ -59,7 +59,7 @@ def test_shared_home_passwd_refuses_unverified_mounts(container_store, account_f
 def test_passwd_alignment_refuses_hardlinks_and_rootfs_replacement(
     container_store, account_files, tmp_path, capsys
 ):
-    user = login._resolve_login_user(str(container_store), "box", "demo")
+    user = login._resolve_login_user("box", "demo")
     host = tmp_path / "host"
     (host / "etc").mkdir(parents=True)
     sentinel = host / "etc/passwd"
@@ -77,7 +77,7 @@ def test_passwd_alignment_refuses_hardlinks_and_rootfs_replacement(
 
 
 def test_passwd_alignment_refuses_parent_swap(container_store, account_files, tmp_path, monkeypatch):
-    user = login._resolve_login_user(str(container_store), "box", "demo")
+    user = login._resolve_login_user("box", "demo")
     host = tmp_path / "host"
     host.mkdir()
     sentinel = host / "passwd"
@@ -108,7 +108,7 @@ def test_passwd_conflicts_commit_with_selected_account(container_store, account_
     account_files.rename(alias)
     account_files.symlink_to("/etc/accounts")
     alias.chmod(0o640)
-    user = login._resolve_login_user(str(container_store), "box", "demo")
+    user = login._resolve_login_user("box", "demo")
     before = snapshot(alias)
     write = rootfs.atomic_write
 
@@ -158,7 +158,7 @@ def test_passwd_alignment_requires_a_named_record(account_files, user_spec):
 
 def test_root_account_repair_and_identity_refresh_hold_session_lock(container_store, account_files, monkeypatch):
     account_files.write_text("root:x:10328:10328::/root:/bin/sh\n")
-    user = login._resolve_login_user(str(container_store), "box", "root")
+    user = login._resolve_login_user("box", "root")
     update = login.set_passwd_uid_gid
     resolve = login._resolve_login_user
 
@@ -181,7 +181,7 @@ def test_root_account_repair_and_identity_refresh_hold_session_lock(container_st
 def test_automatic_alignment_does_not_map_named_user_to_uid_zero(container_store, account_files):
     from chroot_distro.exceptions import ChrootDistroError
 
-    user = login._resolve_login_user(str(container_store), "box", "demo")
+    user = login._resolve_login_user("box", "demo")
     before = snapshot(account_files)
     assert login._align_login_account("box", "demo", user, owner_ids=(0, 0)) is user
     with pytest.raises(ChrootDistroError, match="refusing to map guest account .* to UID 0"):
@@ -194,19 +194,16 @@ def test_image_volumes_create_missing_leaves_and_keep_existing_entries(container
     (root / "state/keep").mkdir(parents=True)
     (root / "alias").symlink_to("/state")
     (root / "state/link").symlink_to("keep")
-    chowns = []
-    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: chowns.append((os.fstat(fd), uid, gid)))
-    declarations = ["/", "/bad/../other", "bad\0name", "/\ud800", "/state/keep", "/state/link", "alias//./new"]
+    declarations = ["/", "/bad/../other", "bad\0name", "/\ud800", "/state/keep", "/state/link", "/alias//./new"]
 
-    login._prepare_image_volumes("box", declarations, 123, 456)
-    login._prepare_image_volumes("box", declarations, 123, 456)
+    ids = os.geteuid(), os.getegid()
+    login._prepare_guest_directories("box", declarations, *ids)
+    login._prepare_guest_directories("box", declarations, *ids)
 
     assert {p.name for p in root.iterdir()} == {"alias", "state"}
     assert {p.name for p in (root / "state").iterdir()} == {"keep", "link", "new"}
     assert (root / "state/link").is_symlink()
-    [(opened, uid, gid)] = chowns
-    assert os.path.samestat(opened, (root / "state/new").stat())
-    assert (uid, gid) == (123, 456)
+    assert stat.S_IMODE((root / "state/new").stat().st_mode) == 0o755
 
 
 @pytest.mark.parametrize("boundary", ["root", "parent", "leaf", "unknown"])
@@ -226,7 +223,7 @@ def test_image_volumes_require_the_rootfs_mount_for_each_write(container_store, 
     monkeypatch.setattr(dirfd, "_mount_id", mount_id)
     monkeypatch.setattr(os, "fchown", chown)
 
-    login._prepare_image_volumes("box", ["/state/volume"], 123, 456)
+    login._prepare_guest_directories("box", ["/state/volume"], os.geteuid(), os.getegid())
 
     assert (root / "state/volume").exists() == (boundary == "leaf")
 
@@ -246,7 +243,7 @@ def test_image_volumes_refuse_replaced_parent(container_store, tmp_path, monkeyp
 
     monkeypatch.setattr(login, "safe_resolve_parts_at", swap)
 
-    login._prepare_image_volumes("box", ["/state/volume"], 123, 456)
+    login._prepare_guest_directories("box", ["/state/volume"], os.geteuid(), os.getegid())
 
     assert list(outside.iterdir()) == []
     assert list((root / "saved").iterdir()) == []
@@ -256,24 +253,18 @@ def test_image_volumes_refuse_replaced_leaf(container_store, tmp_path, monkeypat
     root = container_store
     outside = tmp_path / "outside"
     outside.mkdir()
-    opendir = dirfd.opendir_at
+    original_mkdir = os.mkdir
 
-    def swap(fd, name):
-        if name == "volume":
-            (root / "volume").rename(root / "saved")
-            (root / "volume").symlink_to(outside)
-        return opendir(fd, name)
+    def competing_creator(name, mode, *, dir_fd):
+        (root / "volume").symlink_to(outside)
+        return original_mkdir(name, mode, dir_fd=dir_fd)
 
-    def chown(fd, uid, gid):
-        pytest.fail("ownership changed through a substituted link")
+    monkeypatch.setattr(os, "mkdir", competing_creator)
+    before = outside.stat()
+    login._prepare_guest_directories("box", ["/volume"], os.geteuid(), os.getegid())
 
-    monkeypatch.setattr(dirfd, "opendir_at", swap)
-    monkeypatch.setattr(os, "fchown", chown)
-
-    login._prepare_image_volumes("box", ["/volume"], 123, 456)
-
-    assert (root / "saved").is_dir()
     assert (root / "volume").is_symlink()
+    assert outside.stat() == before
 
 
 def test_image_volumes_refuse_symlinked_rootfs(container_store, tmp_path):
@@ -283,7 +274,7 @@ def test_image_volumes_refuse_symlinked_rootfs(container_store, tmp_path):
     root.rmdir()
     root.symlink_to(outside)
 
-    login._prepare_image_volumes("box", ["/vol"], 123, 456)
+    login._prepare_guest_directories("box", ["/vol"], 123, 456)
 
     assert list(outside.iterdir()) == []
 
@@ -689,3 +680,55 @@ def test_profile_directory_alias_to_guest_root(guest):
     update(guest, "profile")
 
     assert (guest / "chroot-profile.sh").read_text() == "export FOO='value'\n"
+
+
+def test_login_resolves_numeric_membership_and_explicit_groups(container_store, account_files):
+    (account_files.parent / "group").write_text("video:x:44:demo\n")
+    named = login._resolve_login_user("box", "demo")
+    numeric = login._resolve_login_user("box", "001500")
+    assert named["groups"] == numeric["groups"] == ["1500", "44"]
+    assert numeric["name"] == "001500"
+    explicit = login._resolve_login_user("box", "demo:video")
+    assert explicit["gid"] == "44"
+    assert explicit["groups"] == []
+    account_files.unlink()
+    assert login._resolve_login_user("box", "1500:video")["gid"] == "44"
+
+
+@pytest.mark.parametrize("uid", ["abc", "+1", "-1", "١", "4294967295", "9" * 5000])
+def test_login_refuses_invalid_passwd_uid(container_store, account_files, uid):
+    from chroot_distro.exceptions import ChrootDistroError
+
+    account_files.write_text(f"demo:x:{uid}:1500::/home/demo:/bin/sh\n")
+    with pytest.raises(ChrootDistroError, match="invalid guest identity"):
+        login._resolve_login_user("box", "demo")
+
+
+def test_home_creation_checks_owner_and_follows_guest_alias(container_store, monkeypatch):
+    root = container_store
+    (root / "homes").mkdir()
+    (root / "home").symlink_to("/homes")
+    uid, gid = os.geteuid(), os.getegid()
+    login._prepare_guest_directories("box", ["/home/other", "/missing/leaf"], uid + 1, gid, home=True)
+    assert not (root / "homes/other").exists()
+    assert not (root / "missing").exists()
+    login._prepare_guest_directories("box", ["/home/demo"], uid, gid, home=True)
+    info = (root / "homes/demo").stat()
+    assert stat.S_IMODE(info.st_mode) == 0o700
+    assert (info.st_uid, info.st_gid) == (uid, gid)
+
+
+def test_termux_owner_uses_pinned_guest_home_or_host_app_owner(container_store, monkeypatch):
+    home = container_store / "data/guest/home"
+    home.mkdir(parents=True)
+    monkeypatch.setattr(login, "TERMUX_HOME", "/data/guest/home")
+    monkeypatch.setattr(login, "IS_TERMUX", True)
+    monkeypatch.setattr(login, "resolve_invoking_uid", lambda: home.stat().st_uid + 1)
+    host_owner = (1500, 1600)
+    monkeypatch.setattr(login, "termux_home_owner_ids", lambda: host_owner)
+
+    info = home.stat()
+    assert login._termux_guest_identity("box") == (str(info.st_uid), str(info.st_gid), [])
+
+    monkeypatch.setattr(dirfd, "_mount_id", lambda fd: 2 if os.path.samestat(os.fstat(fd), info) else 1)
+    assert login._termux_guest_identity("box") == ("1500", "1600", [])

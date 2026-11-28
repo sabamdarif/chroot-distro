@@ -32,6 +32,7 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import signal
 import typing
 
 from chroot_distro.syscalls._constants import (
@@ -341,30 +342,38 @@ def enter_and_run_with_pty(
     Returns the child's exit code (0-255).
     """
     from chroot_distro.syscalls.chroot import (
+        _RELAY_SIGNALS,
         _close_fds_above,
         _copy_terminal_size,
         _pty_relay,
+        _report_guest_launch_failure,
         _setup_child_pty,
         _try_exec,
         _wait_for_child_with_signals,
     )
 
     use_pty = os.isatty(0)
+    supervise = fork_for_pid and bool(namespaces & CLONE_NEWPID)
     master_fd = slave_fd = -1
 
     if use_pty:
         master_fd, slave_fd = os.openpty()
         _copy_terminal_size(0, master_fd)
 
-    child_pid = os.fork()
+    try:
+        child_pid = os.fork()
+    except BaseException:
+        if use_pty:
+            os.close(master_fd)
+            os.close(slave_fd)
+        raise
 
     if child_pid == 0:
         # --- Child ---
         try:
-            if use_pty:
-                _setup_child_pty(master_fd, slave_fd)
-
-            _close_fds_above(())
+            if supervise:
+                os.setsid()
+            _close_fds_above((master_fd, slave_fd) if use_pty else ())
 
             # Regaining the mapped id is the setup's job (enter_chroot does it
             # after the chroot): doing it here would re-assert a subordinate
@@ -372,11 +381,20 @@ def enter_and_run_with_pty(
             # traverse.
             enter_namespaces(target_pid, namespaces, regain_ids=False)
 
-            if fork_for_pid and (namespaces & CLONE_NEWPID):
+            if supervise:
+                previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _RELAY_SIGNALS)
                 inner_pid = os.fork()
                 if inner_pid != 0:
-                    _, status = os.waitpid(inner_pid, 0)
-                    os._exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 128 + os.WTERMSIG(status))
+                    if use_pty:
+                        os.close(master_fd)
+                        os.close(slave_fd)
+                    os._exit(_wait_for_child_with_signals(inner_pid, restore_sigmask=previous_mask))
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+
+            if use_pty:
+                _setup_child_pty(master_fd, slave_fd)
+            else:
+                os.setsid()
 
             # Drop dangerous capabilities when no user namespace is
             # providing capability scoping. The no-new-privs prctl is
@@ -397,11 +415,12 @@ def enter_and_run_with_pty(
                 setup()
 
             _try_exec(command, env if env is not None else dict(os.environ))
-        except BaseException:
+        except BaseException as exc:
+            _report_guest_launch_failure(exc)
             os._exit(127)
 
     # --- Parent ---
     if use_pty:
         os.close(slave_fd)
-        return _pty_relay(master_fd, child_pid, escalate=escalate)
-    return _wait_for_child_with_signals(child_pid, escalate=escalate)
+        return _pty_relay(master_fd, child_pid, escalate=escalate, supervised=supervise)
+    return _wait_for_child_with_signals(child_pid, escalate=escalate, supervised=supervise)

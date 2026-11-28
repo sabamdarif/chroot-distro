@@ -27,8 +27,8 @@ snippet is therefore the only place a value can be made to stick.
 out of a file that outlives the session, `force_keys` re-admits the ones the caller
 asked for by name, and `is_sensitive_env_key` keeps a secret out of it entirely:
 the snippet is a mode 0600 file in the guest, not a variable that dies with the
-process. Normal Termux sessions also write the snippet to retain the host
-Termux bin directory in PATH, including when entering through `run`.
+process. Normal Termux logins also write a PATH append for the host bin directory when
+the user supplied no PATH. The `run` command applies overrides to its process.
 
 Profile parents resolve inside the caller's pinned rootfs and are re-walked
 without following links or crossing mounts. Cleanup and atomic replacement use
@@ -42,12 +42,15 @@ import json
 import logging
 import os
 import re
+from typing import TypeGuard
 
 from chroot_distro import dirfd
 from chroot_distro.atomic import atomic_write
 from chroot_distro.constants import ANDROID_HOST_ENV_VARS, TERMUX_PREFIX
+from chroot_distro.exceptions import ChrootDistroError
 from chroot_distro.helpers.tar_extract import safe_resolve_parts_at
-from chroot_distro.message import warn
+from chroot_distro.message import quote_path, warn
+from chroot_distro.paths import container_manifest, open_container_dir
 
 log = logging.getLogger(__name__)
 
@@ -134,15 +137,74 @@ def is_sensitive_env_key(key: str) -> bool:
     return bool(_SENSITIVE_ENV_KEY_RE.search(key))
 
 
-def _read_manifest_config(container_dir: str) -> dict:
-    """Return the image_config.config dict from manifest.json, or {}."""
-    manifest_path = os.path.join(container_dir, "manifest.json")
+def _image_config(data: object) -> dict:
+    if not isinstance(data, dict):
+        raise ValueError("manifest must be an object")
+    image = data.get("image_config")
+    if image is None:
+        return {}
+    if not isinstance(image, dict):
+        raise ValueError("image_config must be an object")
+    config = image.get("config")
+    if config is None:
+        return {}
+    if not isinstance(config, dict):
+        raise ValueError("image_config.config must be an object")
+    return config
+
+
+def read_runtime_manifest(container_name: str, *, required: bool = False) -> tuple[dict, dict]:
+    """Read the installed execution settings before any guest setup runs."""
     try:
-        with open(manifest_path) as fh:
+        parent_fd = open_container_dir(container_name)
+        try:
+            leaf = os.path.basename(container_manifest(container_name))
+            fd, _ = dirfd.open_regular_at(parent_fd, leaf, os.O_RDONLY)
+        finally:
+            os.close(parent_fd)
+        with os.fdopen(fd, encoding="utf-8") as fh:
             data = json.load(fh)
-        return (data.get("image_config") or {}).get("config") or {}
+        return data, _image_config(data)
+    except FileNotFoundError:
+        if required:
+            raise ChrootDistroError(f"no image manifest found for container '{container_name}', required by 'run'.") from None
+        return {}, {}
+    except (OSError, ValueError) as exc:
+        raise ChrootDistroError(f"cannot read image manifest for '{container_name}': {quote_path(str(exc))}") from None
+
+
+def _read_manifest_config(container_dir: str) -> dict:
+    try:
+        with open(os.path.join(container_dir, "manifest.json"), encoding="utf-8") as fh:
+            return _image_config(json.load(fh))
     except (OSError, ValueError):
         return {}
+
+
+def valid_exec_string(value: object) -> TypeGuard[str]:
+    if not isinstance(value, str) or "\0" in value:
+        return False
+    try:
+        value.encode("utf-8")
+    except UnicodeError:
+        return False
+    return True
+
+
+def runtime_string(config: dict, key: str) -> str | None:
+    value = config.get(key)
+    if value is not None and not valid_exec_string(value):
+        raise ChrootDistroError(f"malformed image manifest: {key} must be a string usable by the guest process.")
+    return value
+
+
+def runtime_string_list(config: dict, key: str) -> list[str]:
+    value = config.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(valid_exec_string(item) for item in value):
+        raise ChrootDistroError(f"malformed image manifest: {key} must contain strings usable by the guest process.")
+    return value
 
 
 def resolve_override(flag_value: str | None, env_var_name: str) -> str | None:
@@ -186,7 +248,7 @@ def persistable_env(entries: list[str]) -> dict[str, str]:
     persistable: dict[str, str] = {}
     for entry in entries:
         key, sep, val = entry.partition("=")
-        if not sep or not _VALID_ENV_KEY_RE.match(key) or is_sensitive_env_key(key):
+        if not sep or not _VALID_ENV_KEY_RE.fullmatch(key) or is_sensitive_env_key(key):
             continue
         persistable[key] = val
     return persistable
@@ -203,7 +265,7 @@ def inherited_env_entries(stored: object) -> list[str]:
     return [
         f"{key}={val}"
         for key, val in stored.items()
-        if isinstance(key, str) and isinstance(val, str) and _VALID_ENV_KEY_RE.match(key)
+        if isinstance(key, str) and isinstance(val, str) and _VALID_ENV_KEY_RE.fullmatch(key)
     ]
 
 
@@ -216,8 +278,6 @@ def read_manifest_arch(container_dir: str) -> str:
     this program's spelling, and a manifest that is not an object or holds a
     field of another type reads as no claim at all rather than raising.
     """
-    from chroot_distro.arch import normalize_arch
-
     try:
         with open(os.path.join(container_dir, "manifest.json")) as fh:
             data = json.load(fh)
@@ -226,29 +286,24 @@ def read_manifest_arch(container_dir: str) -> str:
         return ""
     if not isinstance(data, dict):
         return ""
-    raw = data.get("arch") or (data.get("image_config") or {}).get("architecture", "")
+    return manifest_arch(data)
+
+
+def manifest_arch(data: dict) -> str:
+    from chroot_distro.arch import normalize_arch
+
+    image = data.get("image_config")
+    raw = data.get("arch") or (image.get("architecture", "") if isinstance(image, dict) else "")
     if not isinstance(raw, str) or not raw:
         return ""
     return normalize_arch(raw) or raw
 
 
-def read_manifest_env(container_dir: str) -> list:
-    """Return image Env entries from manifest.json, or [] if absent/invalid."""
-    cfg = _read_manifest_config(container_dir)
-    env = cfg.get("Env") or []
-    return [e for e in env if isinstance(e, str) and "=" in e]
-
-
-def read_manifest_user(container_dir: str) -> str | None:
-    """Return the image's default User (e.g. ``"65532:65532"``), or None."""
-    user = _read_manifest_config(container_dir).get("User")
-    return user if user and isinstance(user, str) else None
-
-
-def read_manifest_workdir(container_dir: str) -> str | None:
-    """Return the image's WorkingDir (e.g. ``"/app"``), or None."""
-    wd = _read_manifest_config(container_dir).get("WorkingDir")
-    return wd if wd and isinstance(wd, str) else None
+def runtime_env(config: dict) -> list[str]:
+    values = runtime_string_list(config, "Env")
+    if any("=" not in value or value.startswith("=") for value in values):
+        raise ChrootDistroError("malformed image manifest: Env entries must use NAME=VALUE.")
+    return values
 
 
 def read_manifest_shell(container_dir: str) -> str | None:
@@ -266,30 +321,26 @@ def read_manifest_has_command(container_dir: str) -> bool:
     of strings, so a declared field of any other type reads as absent rather
     than promising a command `run` would refuse.
     """
-    config = _read_manifest_config(container_dir)
+    return manifest_has_command(_read_manifest_config(container_dir))
+
+
+def manifest_has_command(config: dict) -> bool:
     for key in ("Entrypoint", "Cmd"):
         value = config.get(key)
-        if isinstance(value, str) and value:
+        if isinstance(value, str) and value and valid_exec_string(value):
             return True
-        if isinstance(value, list) and value and all(isinstance(item, str) for item in value):
+        if isinstance(value, list) and value and value[0] and all(valid_exec_string(item) for item in value):
             return True
     return False
 
 
-def read_manifest_exposed_ports(container_dir: str) -> list[str]:
-    """Return declared ExposedPorts (e.g. ``["8080/tcp", "443/tcp"]``), or []."""
-    ports = _read_manifest_config(container_dir).get("ExposedPorts")
-    if isinstance(ports, dict):
-        return sorted(ports.keys())
-    return []
-
-
-def read_manifest_volumes(container_dir: str) -> list[str]:
-    """Return declared Volume paths (e.g. ``["/data", "/var/log"]``), or []."""
-    volumes = _read_manifest_config(container_dir).get("Volumes")
-    if isinstance(volumes, dict):
-        return sorted(volumes.keys())
-    return []
+def runtime_keys(config: dict, key: str) -> list[str]:
+    value = config.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, dict) or not all(valid_exec_string(item) for item in value):
+        raise ChrootDistroError(f"malformed image manifest: {key} must be an object with valid names.")
+    return sorted(value)
 
 
 def inject_env_profile(
@@ -332,7 +383,7 @@ def inject_env_profile(
             continue
         if is_sensitive_env_key(key):
             continue
-        if not _VALID_ENV_KEY_RE.match(key):
+        if not _VALID_ENV_KEY_RE.fullmatch(key):
             continue
         val = env[key]
         escaped = str(val).replace("'", "'\\''")

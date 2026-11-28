@@ -212,7 +212,7 @@ def test_run_lock_spans_metadata_and_login(store, monkeypatch):
     def metadata(name):
         check_lock()
         calls.append("metadata")
-        return {"Cmd": ["/bin/sh"]}
+        return {}, {"Cmd": ["/bin/sh"]}
 
     def handoff(args):
         check_lock()

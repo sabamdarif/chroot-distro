@@ -18,7 +18,7 @@ from chroot_distro.commands.login import (
     _MaxIsolationFallback,
     _safe_hostname,
 )
-from chroot_distro.commands.login.chroot_cmd import build_chroot_config, chroot_display_argv
+from chroot_distro.commands.login.chroot_cmd import build_chroot_config
 from chroot_distro.commands.login.env import (
     read_cd_env,
     read_manifest_arch,
@@ -30,14 +30,14 @@ from chroot_distro.syscalls.chroot import PtyOutputError
 
 
 @pytest.fixture
-def command_display(tmp_path, monkeypatch):
+def session_setup(tmp_path, monkeypatch):
     from chroot_distro import paths
     from chroot_distro.commands import login
     from chroot_distro.parser import build_parser
 
     rootfs = tmp_path / "containers" / "demo" / "rootfs"
     (rootfs / "bin").mkdir(parents=True)
-    (rootfs / "bin" / "sh").touch()
+    (rootfs / "bin" / "sh").touch(mode=0o755)
     monkeypatch.setattr(paths, "CONTAINERS_DIR", str(rootfs.parent.parent))
     monkeypatch.setattr(paths, "RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(paths, "IS_TERMUX", False)
@@ -57,14 +57,17 @@ def command_display(tmp_path, monkeypatch):
     monkeypatch.setattr(login.mount_manager, "unmount_all", Mock())
     monkeypatch.setattr(login.session, "get_active_chroot_pids", Mock(return_value=[]))
     monkeypatch.setattr(login, "_ensure_guest_arch_runnable", Mock())
-    monkeypatch.setattr(login, "_reap_session_processes", Mock())
-    args, unknown = build_parser().parse_known_args(["login", "demo", "--get-chroot-cmd", "--", "/bin/sh"])
+    monkeypatch.setattr(login, "_reap_session_processes", Mock(return_value=[]))
+    monkeypatch.setattr(login, "register_session", Mock(return_value=None))
+    monkeypatch.setattr(login, "chroot_and_run", Mock(return_value=SimpleNamespace(returncode=0)))
+    monkeypatch.setattr(login, "enter_and_run_with_pty", Mock(return_value=0))
+    args, unknown = build_parser().parse_known_args(["login", "demo", "--", "/bin/sh"])
     assert not unknown
     return login, args, tmp_path / "data" / "demo"
 
 
-def test_command_display_reuses_session_directory_pin(command_display, monkeypatch):
-    login, args, data = command_display
+def test_login_setup_and_teardown_pin_session_directory(session_setup, monkeypatch):
+    login, args, data = session_setup
     calls = []
 
     def guard(operation):
@@ -81,24 +84,26 @@ def test_command_display_reuses_session_directory_pin(command_display, monkeypat
 
     for operation in ("increment", "decrement", "save_mount_options", "clear_mount_options"):
         guard(operation)
-    with pytest.raises(SystemExit) as exc:
-        login._command_login_inner_once("demo", args)
-    assert exc.value.code == 0
+    login._command_login_inner_once("demo", args)
     assert [operation for operation, _ in calls] == ["increment", "save_mount_options", "decrement", "clear_mount_options"]
-    assert len({fd for _, fd in calls}) == 1
+    assert calls[0][1] == calls[1][1]
+    assert calls[2][1] == calls[3][1]
 
 
 @pytest.mark.parametrize("namespaced", [False, True])
 @pytest.mark.parametrize("is_run", [False, True])
-def test_first_session_prepares_image_volume_before_mounts(command_display, monkeypatch, namespaced, is_run):
+def test_first_session_prepares_image_volume_before_mounts(session_setup, monkeypatch, namespaced, is_run):
     from pathlib import Path
 
-    login, args, data = command_display
+    login, args, data = session_setup
     root = Path(login.container_rootfs("demo"))
     volume = root / "image" / "volume"
+    volume.parent.mkdir()
+    args.user = f"{os.geteuid()}:{os.getegid()}"
     manifest = {"image_config": {"config": {"Volumes": {"/image/volume": {}}}}}
     (root.parent / "manifest.json").write_text(json.dumps(manifest))
-    holder = SimpleNamespace(pid=1234, nsenter_flags=["--mount"]) if namespaced else None
+    holder = (SimpleNamespace(pid=1234, launcher_pid=1234, is_foreground=False, _live_ns_flags=lambda: 0)
+              if namespaced else None)
     login.namespace.should_use_namespaces.return_value = namespaced
     monkeypatch.setattr(login.namespace, "acquire_holder", Mock(return_value=holder))
     monkeypatch.setattr(login.namespace, "release_holder", Mock())
@@ -120,10 +125,8 @@ def test_first_session_prepares_image_volume_before_mounts(command_display, monk
     login.mount_manager.ensure_rootfs_exec.side_effect = mounted
     login.isolation.apply_bind_mounts.side_effect = mounted
     login.isolation.apply_special_mounts.side_effect = mounted
-    with pytest.raises(SystemExit) as exc:
-        login._command_login_inner_once("demo", args)
+    login._command_login_inner_once("demo", args)
 
-    assert exc.value.code == 0
     assert cleanup_state[0] == (False, "1", holder)
     assert volume.is_dir()
     login.isolation.apply_bind_mounts.assert_called_once()
@@ -142,14 +145,15 @@ def test_first_session_prepares_image_volume_before_mounts(command_display, monk
         (False, "termux", "default", False, False),
     ],
 )
-def test_login_termux_cache_setup(command_display, monkeypatch, termux_host, dist_type, mode, is_run, prepare_cache):
+def test_login_termux_cache_setup(session_setup, monkeypatch, termux_host, dist_type, mode, is_run, prepare_cache):
     from pathlib import Path
 
-    login, args, _data = command_display
+    login, args, _data = session_setup
     monkeypatch.setattr(login, "IS_TERMUX", termux_host)
     monkeypatch.setattr(login, "TERMUX_APP_PACKAGE", "com.example.termux")
     monkeypatch.setattr(login, "_detect_dist_type", Mock(return_value=dist_type))
     monkeypatch.setattr(login.dirfd, "_mount_id", lambda fd: 1)
+    args.user = str(os.geteuid())
     args.minimal = mode == "minimal"
     args.isolated = mode == "isolated"
     if is_run:
@@ -160,19 +164,17 @@ def test_login_termux_cache_setup(command_display, monkeypatch, termux_host, dis
         assert cache.is_dir() == prepare_cache
 
     login.isolation.apply_bind_mounts.side_effect = mount
-    with pytest.raises(SystemExit) as exc:
-        login._command_login_inner_once("demo", args)
+    login._command_login_inner_once("demo", args)
 
-    assert exc.value.code == 0
     assert cache.is_dir() == prepare_cache
     login.isolation.apply_bind_mounts.assert_called_once()
 
 
 @pytest.mark.parametrize("is_run", [False, True])
-def test_login_setup_does_not_write_through_profile_or_hosts_links(command_display, tmp_path, monkeypatch, is_run):
+def test_login_setup_does_not_write_through_profile_or_hosts_links(session_setup, tmp_path, monkeypatch, is_run):
     from chroot_distro.paths import container_rootfs
 
-    login, args, _ = command_display
+    login, args, _ = session_setup
     monkeypatch.setattr(dirfd, "_mount_id", lambda fd: 1)
     monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: None)
     root = container_rootfs("demo")
@@ -191,10 +193,8 @@ def test_login_setup_does_not_write_through_profile_or_hosts_links(command_displ
     if is_run:
         args._run_inner = ["/bin/sh"]
 
-    with pytest.raises(SystemExit) as exc:
-        login._command_login_inner_once("demo", args)
+    login._command_login_inner_once("demo", args)
 
-    assert exc.value.code == 0
     assert [target.read_text() for target in targets] == ["KEEP\n", "KEEP\n"]
     if not is_run:
         with open(os.path.join(profile, "chroot-profile.sh")) as fh:
@@ -203,11 +203,11 @@ def test_login_setup_does_not_write_through_profile_or_hosts_links(command_displ
 
 @pytest.mark.parametrize("is_run", [False, True], ids=["linux-login", "termux-run"])
 @pytest.mark.parametrize("mount_boundary", ["rootfs", "etc", "hosts", "profile.d", "unavailable", None])
-def test_login_setup_checks_mounts_for_hosts_profile_and_dns(command_display, monkeypatch, is_run, mount_boundary):
+def test_login_setup_checks_mounts_for_hosts_profile_and_dns(session_setup, monkeypatch, is_run, mount_boundary):
     from chroot_distro import paths
     from chroot_distro.helpers import rootfs
 
-    login, args, _ = command_display
+    login, args, _ = session_setup
     root = Path(login.container_rootfs("demo"))
     etc = root / "etc"
     profile = etc / "profile.d"
@@ -235,10 +235,8 @@ def test_login_setup_checks_mounts_for_hosts_profile_and_dns(command_display, mo
         monkeypatch.setattr(paths, "TERMUX_PREFIX", str(root.parents[2]))
         args._run_inner = ["/bin/sh"]
 
-    with pytest.raises(SystemExit) as exc:
-        login._command_login_inner_once("demo", args)
+    login._command_login_inner_once("demo", args)
 
-    assert exc.value.code == 0
     blocked = mount_boundary in ("rootfs", "etc", "unavailable")
     for path, text in files.items():
         if blocked or (mount_boundary == "hosts" and path.name == "hosts") or (
@@ -250,14 +248,16 @@ def test_login_setup_checks_mounts_for_hosts_profile_and_dns(command_display, mo
         elif path.name == "resolv.conf":
             assert path.read_text() == "nameserver 192.0.2.2\n"
         elif path.name == "chroot-profile.sh":
-            assert "export FOO='value'\n" in path.read_text()
+            assert path.read_text() == text if is_run else "export FOO='value'\n" in path.read_text()
+        elif is_run:
+            assert path.read_text() == text
         else:
             assert not path.exists()
 
 
 @pytest.mark.parametrize("interrupt", [False, True])
-def test_first_session_refreshes_dns_after_stale_mount_cleanup(command_display, monkeypatch, interrupt):
-    login, args, data = command_display
+def test_first_session_refreshes_dns_after_stale_mount_cleanup(session_setup, monkeypatch, interrupt):
+    login, args, data = session_setup
     args.minimal = True
     root = Path(login.container_rootfs("demo"))
     fd_seen = []
@@ -279,9 +279,7 @@ def test_first_session_refreshes_dns_after_stale_mount_cleanup(command_display, 
             login._command_login_inner_once("demo", args)
         login.isolation.apply_bind_mounts.assert_not_called()
     else:
-        with pytest.raises(SystemExit) as exc:
-            login._command_login_inner_once("demo", args)
-        assert exc.value.code == 0
+        login._command_login_inner_once("demo", args)
     assert (data / "sessions").read_text() == "0"
     assert not (data / "isolation.mode").exists()
     assert len(fd_seen) == 1
@@ -289,94 +287,33 @@ def test_first_session_refreshes_dns_after_stale_mount_cleanup(command_display, 
         os.fstat(fd_seen[0])
 
 
-@pytest.mark.parametrize("failure", ["format", "write", "absent"])
-def test_command_display_cleans_up_before_output(command_display, monkeypatch, failure):
-    login, args, data = command_display
-
-    class BrokenOutput(io.StringIO):
-        def write(self, text):
-            assert (data / "sessions").read_text() == "0"
-            assert not (data / "mount_opts.json").exists()
-            raise BrokenPipeError
-
-    if failure == "format":
-        monkeypatch.setattr(login, "format_get_chroot_cmd", Mock(side_effect=ValueError("format failed")))
-    stream = None if failure == "absent" else BrokenOutput()
-    with patch("sys.stdout", stream), pytest.raises(ValueError if failure == "format" else StdoutError):
-        login._command_login_inner_once("demo", args)
-    assert (data / "sessions").read_text() == "0"
-    assert not (data / "mount_opts.json").exists()
-    assert not (data / "isolation.mode").exists()
-    assert login.mount_manager.unmount_all.call_count == 2
-    login._reap_session_processes.assert_not_called()
-
-
-@pytest.mark.parametrize("namespaced", [False, True])
-def test_command_display_unmount_failure(command_display, monkeypatch, namespaced):
-    from chroot_distro.exceptions import MountError
-
-    login, args, data = command_display
-    args._run_inner = ["/bin/sh"]
-    holder = SimpleNamespace(pid=1234, nsenter_flags=["--mount"])
-    acquire = Mock(return_value=holder)
-    release = Mock()
-    monkeypatch.setattr(login.namespace, "acquire_holder", acquire)
-    monkeypatch.setattr(login.namespace, "release_holder", release)
-    def finalize(*_args, **_kwargs):
-        login.namespace.write_isolation_mode("demo", login.namespace.ISOLATION_MODE_NAMESPACE)
-
-    monkeypatch.setattr(login.isolation, "finalize_holder", finalize)
-    login.namespace.should_use_namespaces.return_value = namespaced
-    error = MountError("unmount failed")
-    login.mount_manager.unmount_all.side_effect = [None, error]
-    with (
-        patch.object(login.os, "pipe", side_effect=AssertionError("foreground pipe")),
-        patch.object(login.os, "openpty", side_effect=AssertionError("foreground PTY")),
-        pytest.raises(MountError) as exc,
-    ):
-        login._command_login_inner_once("demo", args)
-    assert exc.value is error
-    assert (data / "sessions").read_text() == "0"
-    if namespaced:
-        acquire.assert_called_once_with("demo", rootfs=None, state_fd=ANY)
-        release.assert_called_once_with("demo", state_fd=ANY)
-        assert not (data / "isolation.mode").exists()
-    else:
-        acquire.assert_not_called()
-        release.assert_not_called()
-        assert (data / "isolation.mode").read_text() == login.namespace.ISOLATION_MODE_HOST
-
-
-def test_command_display_preserves_live_session(command_display, monkeypatch, capsys):
-    login, args, data = command_display
+def test_joining_session_preserves_live_session(session_setup, monkeypatch):
+    login, args, data = session_setup
     data.mkdir(parents=True)
     (data / "sessions").write_text("1")
     login.session.get_active_chroot_pids.return_value = [1234]
     login.namespace.should_use_namespaces.return_value = True
-    monkeypatch.setattr(
-        login.namespace, "get_live_holder", Mock(return_value=SimpleNamespace(pid=1234, nsenter_flags=["--mount"]))
-    )
+    holder = SimpleNamespace(pid=1234, is_foreground=False, _live_ns_flags=lambda: 0)
+    monkeypatch.setattr(login.namespace, "get_live_holder", Mock(return_value=holder))
     monkeypatch.setattr(login.namespace, "release_holder", Mock())
-    monkeypatch.setattr(login, "_prepare_image_volumes", Mock())
-    with pytest.raises(SystemExit) as exc:
-        login._command_login_inner_once("demo", args)
-    assert exc.value.code == 0
+    monkeypatch.setattr(login, "_prepare_guest_directories", Mock())
+    login._command_login_inner_once("demo", args)
     assert (data / "sessions").read_text() == "1"
     assert (data / "mount_opts.json").exists()
-    assert "nsenter" in capsys.readouterr().out
+    login.enter_and_run_with_pty.assert_called_once()
     login.mount_manager.unmount_all.assert_not_called()
     login.namespace.release_holder.assert_not_called()
-    login._prepare_image_volumes.assert_not_called()
+    login._prepare_guest_directories.assert_not_called()
 
 
 @pytest.mark.parametrize("namespaced", [False, True])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_state_publication_failure_cleans_session_without_fallback(
-    command_display, monkeypatch, namespaced, interrupted
+    session_setup, monkeypatch, namespaced, interrupted
 ):
     from chroot_distro.exceptions import ChrootDistroError
 
-    login, args, data = command_display
+    login, args, data = session_setup
     error = KeyboardInterrupt() if interrupted else ChrootDistroError("unsafe state")
     login.namespace.should_use_namespaces.return_value = namespaced
     holder = SimpleNamespace(pid=1234)
@@ -404,10 +341,10 @@ def test_state_publication_failure_cleans_session_without_fallback(
     fallback.assert_not_called()
 
 
-def test_unsafe_holder_join_undoes_only_new_session(command_display, monkeypatch):
+def test_unsafe_holder_join_undoes_only_new_session(session_setup, monkeypatch):
     from chroot_distro.exceptions import ChrootDistroError
 
-    login, args, data = command_display
+    login, args, data = session_setup
     data.mkdir(parents=True)
     (data / "sessions").write_text("1")
     login.session.get_active_chroot_pids.return_value = [1234]
@@ -423,11 +360,11 @@ def test_unsafe_holder_join_undoes_only_new_session(command_display, monkeypatch
 
 @pytest.mark.parametrize(("command", "joining"), [("login", False), ("login", True), ("run", True)])
 @pytest.mark.parametrize("requested", [False, True])
-def test_parked_holder_forwards_no_new_privs(command_display, monkeypatch, command, joining, requested):
+def test_parked_holder_forwards_no_new_privs(session_setup, monkeypatch, command, joining, requested):
     from chroot_distro import cli, paths
     from chroot_distro.commands import run
 
-    login, _, data = command_display
+    login, _, data = session_setup
     holder = SimpleNamespace(pid=1234, is_foreground=False, _live_ns_flags=Mock(return_value=0))
     acquire = Mock(return_value=holder)
     reuse = Mock(return_value=holder)
@@ -476,10 +413,10 @@ def test_parked_holder_forwards_no_new_privs(command_display, monkeypatch, comma
 
 @pytest.mark.parametrize("command", ["login", "run"])
 @pytest.mark.parametrize("error", [errno.EPIPE, errno.EBADF, errno.ENOSPC])
-def test_cli_reports_pty_stdout_failure_after_session_teardown(command_display, monkeypatch, capsys, command, error):
+def test_cli_reports_pty_stdout_failure_after_session_teardown(session_setup, monkeypatch, capsys, command, error):
     from chroot_distro import cli, paths
 
-    login, _, data = command_display
+    login, _, data = session_setup
     manifest = paths.container_manifest("demo")
     with open(manifest, "w") as fh:
         json.dump({"image_config": {"config": {"Cmd": ["/bin/sh"]}}}, fh)
@@ -661,7 +598,7 @@ def test_build_chroot_config_fault_tolerant_cd(tmp_path):
     # A workdir with /bin/sh present wraps the command in a fault-tolerant cd.
     rootfs = tmp_path / "rootfs"
     (rootfs / "bin").mkdir(parents=True)
-    (rootfs / "bin" / "sh").touch()
+    (rootfs / "bin" / "sh").touch(mode=0o755)
     (rootfs / "bin" / "sh").chmod(0o755)
 
     config = build_chroot_config(
@@ -682,23 +619,6 @@ def test_build_chroot_config_fault_tolerant_cd(tmp_path):
     assert "exec /bin/bash -l" in config.command[2]
     # The cd happens inside the wrapper, so the chroot itself starts at /.
     assert config.workdir == "/"
-
-
-def test_chroot_display_argv_renders_userspec_and_groups(tmp_path):
-    config = build_chroot_config(
-        rootfs=str(tmp_path),
-        login_uid="1000",
-        login_gid="1000",
-        groups=["1000", "4"],
-        inner_cmd=["/bin/bash", "-l"],
-    )
-    argv = chroot_display_argv(config, ["nsenter", "--target", "42", "--mount"])
-
-    assert argv[:4] == ["nsenter", "--target", "42", "--mount"]
-    assert argv[4] == "chroot"
-    assert "--userspec=1000:1000" in argv
-    assert "--groups=1000,4" in argv
-    assert argv[-3:] == [str(tmp_path), "/bin/bash", "-l"]
 
 
 def test_build_chroot_config_no_workdir():
@@ -761,7 +681,7 @@ def test_build_chroot_config_run_skips_workdir_wrapper(tmp_path):
     be the host $PREFIX shell exposed via a bind-mounted /data)."""
     rootfs = tmp_path / "rootfs"
     (rootfs / "bin").mkdir(parents=True)
-    (rootfs / "bin" / "sh").touch()
+    (rootfs / "bin" / "sh").touch(mode=0o755)
     (rootfs / "bin" / "sh").chmod(0o755)
 
     config = build_chroot_config(
@@ -858,7 +778,7 @@ def test_build_termux_env_scrubs_linker_preloads():
 
     env = _build_termux_env(
         "/fake/rootfs",
-        "/fake/container",
+        [],
         ["LD_PRELOAD=/host/libtermux-exec.so", "LD_LIBRARY_PATH=/host/lib", "FOO=bar"],
         minimal=False,
         isolated=False,
@@ -876,7 +796,7 @@ def test_build_termux_env_minimal_still_scrubs_preloads():
 
     env = _build_termux_env(
         "/fake/rootfs",
-        "/fake/container",
+        [],
         ["LD_PRELOAD=/host/libtermux-exec.so"],
         minimal=True,
         isolated=False,
@@ -900,7 +820,7 @@ def test_build_termux_env_never_sets_ld_preload_even_with_guest_shim(tmp_path):
 
     env = _build_termux_env(
         str(rootfs),
-        "/fake/container",
+        [],
         ["LD_PRELOAD=/host/libtermux-exec-ld-preload.so", "LD_LIBRARY_PATH=/host/lib"],
         minimal=False,
         isolated=False,
@@ -945,10 +865,10 @@ def test_resolve_host_home_returns_none_for_unknown_guest_user():
 
 @pytest.mark.parametrize("termux", [False, True])
 @pytest.mark.parametrize("is_run", [False, True])
-def test_shared_home_aligns_named_account_without_changing_shadow(command_display, tmp_path, monkeypatch, termux, is_run):
+def test_shared_home_aligns_named_account_without_changing_shadow(session_setup, tmp_path, monkeypatch, termux, is_run):
     from pathlib import Path
 
-    login, args, _ = command_display
+    login, args, _ = session_setup
     root = Path(login.container_rootfs("demo"))
     (root / "etc").mkdir()
     (root / "home/saba").mkdir(parents=True)
@@ -978,10 +898,8 @@ def test_shared_home_aligns_named_account_without_changing_shadow(command_displa
     if is_run:
         args._run_inner = ["/bin/sh"]
 
-    with pytest.raises(SystemExit) as exc:
-        login._command_login_inner_once("demo", args)
+    login._command_login_inner_once("demo", args)
 
-    assert exc.value.code == 0
     assert passwd.read_text() == f"saba:x:{owner_ids[0]}:{owner_ids[1]}:Saba:/home/saba:/bin/sh\n"
     assert shadow.read_bytes() == before[0]
     assert os.path.samestat(shadow.stat(), before[1])
@@ -995,9 +913,9 @@ def test_shared_home_aligns_named_account_without_changing_shadow(command_displa
     [(False, "host", True), (True, "host", False), (False, "override", False), (False, "absent", False)],
 )
 def test_shared_display_preserves_guest_home_and_uid(
-    command_display, tmp_path, monkeypatch, capsys, is_run, uid_matches, bus_source, warns
+    session_setup, tmp_path, monkeypatch, capsys, is_run, uid_matches, bus_source, warns
 ):
-    login, args, _ = command_display
+    login, args, _ = session_setup
     root = Path(login.container_rootfs("demo"))
     home = root / "home/guest"
     home.mkdir(parents=True, mode=0o700)
@@ -1044,10 +962,8 @@ def test_shared_display_preserves_guest_home_and_uid(
     if is_run:
         args._run_inner = ["/bin/sh"]
 
-    with pytest.raises(SystemExit) as exc:
-        login._command_login_inner_once("demo", args)
+    login._command_login_inner_once("demo", args)
 
-    assert exc.value.code == 0
     assert passwd.read_text() == account
     assert (home.stat().st_mode, home.stat().st_uid, home.stat().st_gid) == (
         home_stat.st_mode, home_stat.st_uid, home_stat.st_gid
@@ -1058,11 +974,11 @@ def test_shared_display_preserves_guest_home_and_uid(
     assert private_file.read_text() == "keep"
     assert int(config.call_args.kwargs["login_uid"]) == uid
     cookie.assert_called_once_with(
-        str(root), host_xauthority="/host/cookie", display=":42", guest_uid=uid, guest_gid=gid
+        ANY, host_xauthority="/host/cookie", display=":42", guest_uid=uid, guest_gid=gid
     )
     output = capsys.readouterr()
     assert ("access the host session bus" in output.err) == warns
-    assert "XAUTHORITY=/guest/cookie" in output.out
+    assert login.chroot_and_run.call_args.kwargs["env"]["XAUTHORITY"] == "/guest/cookie"
 
 
 def test_termux_home_owner_ids(tmp_path):
@@ -1850,7 +1766,7 @@ def test_user_env_beats_every_derived_value(monkeypatch):
     monkeypatch.setenv("COLORTERM", "truecolor")
     env = _build_normal_env(
         "/fake/rootfs",
-        "/fake/container",
+        [],
         "root",
         "/root",
         ["PATH=/opt/bin:/usr/bin", "HOME=/srv", "USER=deploy", "TERM=foo-term", "COLORTERM=none"],
@@ -1870,7 +1786,7 @@ def test_user_env_beats_derived_values_in_termux_container(monkeypatch):
     monkeypatch.setenv("TERM", "xterm-256color")
     env = _build_termux_env(
         "/fake/rootfs",
-        "/fake/container",
+        [],
         ["PATH=/opt/bin", "HOME=/srv", "LANG=C"],
         minimal=False,
         isolated=False,
@@ -1952,52 +1868,6 @@ def test_inject_env_profile_uses_guest_prefix(profile_root):
         guest_prefix=TERMUX_PREFIX,
     )
     assert "export PATH='/opt/bin'" in (profile_d / "chroot-profile.sh").read_text()
-
-
-def test_format_get_chroot_cmd_linux_is_copy_pasteable():
-    import shlex
-
-    from chroot_distro.commands.login import chroot_cmd
-
-    env = {"PATH": "/usr/bin", "HOME": "/root", "TERM": "xterm"}
-    argv = ["/usr/sbin/chroot", "--userspec=0:0", "/rootfs", "/bin/sh", "-c", "cd /root; exec bash -l"]
-    with patch.object(chroot_cmd, "IS_TERMUX", False):
-        out = chroot_cmd.format_get_chroot_cmd(env, argv)
-    # real values, not redacted, and elevated
-    assert "<redacted>" not in out
-    assert out.startswith("sudo env")
-    # backslash-newline continuations collapse back to the exact argv
-    assert shlex.split(out.replace("\\\n", "")) == ["sudo", "env", "-i", *[f"{k}={v}" for k, v in env.items()], *argv]
-
-
-def test_format_get_chroot_cmd_termux_su_wrapping():
-    import shlex
-
-    from chroot_distro.commands.login import chroot_cmd
-
-    env = {"PATH": "/usr/bin"}
-    argv = ["/usr/bin/chroot", "/rootfs", "/bin/sh", "-c", "cd '/my dir'; exec bash -l"]
-    with (
-        patch.object(chroot_cmd, "IS_TERMUX", True),
-        patch.object(chroot_cmd.shutil, "which", return_value=None),
-        patch("chroot_distro.elevate._find_termux_su", return_value=("/system/bin/su", "")),
-    ):
-        out = chroot_cmd.format_get_chroot_cmd(env, argv)
-    su, dash_c, body = shlex.split(out)
-    assert [su, dash_c] == ["/system/bin/su", "-c"]
-    # the -c string itself must round-trip to the original argv
-    assert shlex.split(body.replace("\\\n", "")) == ["env", "-i", "PATH=/usr/bin", *argv]
-
-
-def test_format_get_chroot_cmd_termux_prefers_sudo_package():
-    from chroot_distro.commands.login import chroot_cmd
-
-    with (
-        patch.object(chroot_cmd, "IS_TERMUX", True),
-        patch.object(chroot_cmd.shutil, "which", return_value="/data/data/com.termux/files/usr/bin/sudo"),
-    ):
-        out = chroot_cmd.format_get_chroot_cmd({"PATH": "/usr/bin"}, ["/usr/bin/chroot", "/rootfs"])
-    assert out.startswith("sudo env")
 
 
 def test_merge_bind_specs_unions_and_keeps_live_claim():
@@ -2279,17 +2149,77 @@ def test_reap_session_processes_excludes_pid_and_skips_when_empty(monkeypatch):
     assert killed == []
 
 
-def test_sweep_if_last_session_guards_on_session_count(monkeypatch):
-    import chroot_distro.commands.login as login_mod
+@pytest.mark.parametrize("bad_env", [5, "A=B", ["=value"], [5], ["A=broken\x00"]])
+def test_login_rejects_malformed_environment_before_setup(session_setup, bad_env):
+    from chroot_distro.exceptions import ChrootDistroError
 
-    swept = []
-    monkeypatch.setattr(login_mod, "_reap_session_processes", lambda name, **kw: swept.append((name, kw)))
+    login, args, state = session_setup
+    manifest = Path(login.container_dir("demo")) / "manifest.json"
+    manifest.write_text(json.dumps({"image_config": {"config": {"Env": bad_env}}}))
+    with pytest.raises(ChrootDistroError, match="Env"):
+        login._command_login_inner_once("demo", args)
+    assert not state.exists()
+    login.mount_manager.unmount_all.assert_not_called()
 
-    # A second session's processes are not ours to kill.
-    monkeypatch.setattr(login_mod.session, "count", lambda name: 2)
-    login_mod._sweep_if_last_session("debian")
-    assert swept == []
 
-    monkeypatch.setattr(login_mod.session, "count", lambda name: 1)
-    login_mod._sweep_if_last_session("debian", exclude_pid=9)
-    assert swept == [("debian", {"exclude_pid": 9})]
+def test_run_ignores_guest_shell_and_uses_numeric_root_default(session_setup):
+    login, args, _ = session_setup
+    root = Path(login.container_rootfs("demo"))
+    (root / "bin/sh").chmod(0o644)
+    (root / "etc").mkdir()
+    (root / "etc/passwd").write_text("guest:x:1000:1000::/:/no-shell\n")
+    args._run_inner = ["/bin/true", "two words"]
+    login._command_login_inner_once("demo", args)
+    assert login.chroot_and_run.call_args.args[1] == ["/bin/true", "two words"]
+    assert login.chroot_and_run.call_args.kwargs["uid"] == 0
+
+
+def test_login_rejects_nonexecutable_passwd_shell_and_uses_image_fallback(session_setup):
+    login, args, _ = session_setup
+    root = Path(login.container_rootfs("demo"))
+    (root / "bin/sh").chmod(0o644)
+    (root / "bin/fallback").touch(mode=0o755)
+    manifest = root.parent / "manifest.json"
+    manifest.write_text(json.dumps({"image_config": {"config": {"Shell": ["/bin/fallback", "-c"]}}}))
+    args.login_cmd = ["program", "two words"]
+    login._command_login_inner_once("demo", args)
+    assert login.chroot_and_run.call_args.args[1] == ["/bin/fallback", "-c", "program 'two words'"]
+
+
+def test_termux_run_keeps_path_override_out_of_persistent_profile(session_setup, monkeypatch):
+    login, args, _ = session_setup
+    monkeypatch.setattr(login, "IS_TERMUX", True)
+    root = Path(login.container_rootfs("demo"))
+    profile_dir = root / "etc/profile.d"
+    profile_dir.mkdir(parents=True)
+    profile = profile_dir / "chroot-profile.sh"
+    profile.write_text("# existing login profile\n")
+    args._run_inner = ["/bin/sh"]
+    args.env = ["PATH=", "EXAMPLE=value"]
+    login._command_login_inner_once("demo", args)
+    guest_env = login.chroot_and_run.call_args.kwargs["env"]
+    assert guest_env["PATH"] == ""
+    assert guest_env["EXAMPLE"] == "value"
+    assert profile.read_text() == "# existing login profile\n"
+
+
+@pytest.mark.parametrize(("requested", "available", "refresh"), [
+    (False, False, True),
+    (True, True, False),
+    (True, False, False),
+])
+def test_guest_loader_refresh_respects_requested_namespaces(session_setup, monkeypatch, requested, available, refresh):
+    login, args, _ = session_setup
+    login.namespace.should_use_namespaces.return_value = requested
+    login.isolation.probe_isolation.return_value = SimpleNamespace(missing_mandatory=not available, has_userns=False)
+    monkeypatch.setattr(login, "detect_nvidia_gpu", Mock(return_value=True))
+    monkeypatch.setattr(login, "is_wsl", Mock(return_value=False))
+    monkeypatch.setattr(login, "run_ldconfig_in_chroot", Mock())
+    monkeypatch.setattr(login.bindings, "get_bindings", Mock(return_value=([], [])))
+    holder = SimpleNamespace(pid=1234, is_foreground=False, _live_ns_flags=lambda: 0)
+    monkeypatch.setattr(login.namespace, "acquire_holder", Mock(return_value=holder))
+    monkeypatch.setattr(login.namespace, "release_holder", Mock())
+    monkeypatch.setattr(login.isolation, "finalize_holder", Mock())
+    login._command_login_inner_once("demo", args)
+    assert login.run_ldconfig_in_chroot.called == refresh
+    assert login.bindings.get_bindings.call_args.kwargs["nvidia_integration"]
