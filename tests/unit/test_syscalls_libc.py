@@ -1,3 +1,5 @@
+import os
+import subprocess
 from unittest.mock import MagicMock
 
 import pytest
@@ -9,6 +11,12 @@ def test_get_libc_is_cached():
     a = _libc.get_libc()
     b = _libc.get_libc()
     assert a is b
+
+
+def test_cold_libc_lookup_does_not_spawn_a_process(monkeypatch):
+    monkeypatch.setattr(_libc, "_libc_handle", None)
+    monkeypatch.setattr(subprocess, "Popen", MagicMock(side_effect=AssertionError("libc lookup spawned a process")))
+    assert _libc.get_libc().getpid() == os.getpid()
 
 
 def test_check_syscall_raises_on_minus_one(monkeypatch):

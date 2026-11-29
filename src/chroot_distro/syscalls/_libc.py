@@ -4,8 +4,9 @@
 the raw syscall(2) path.
 
 One `ctypes.CDLL` is built per process with `use_errno=True`, under a lock, so
-`ctypes.get_errno()` reads the thread-local errno of the call that just returned
-and no module ends up holding a second handle. `check_syscall` turns the libc
+`ctypes.get_errno()` reads the thread-local errno of the call that just returned.
+Libc lookup goes directly through the dynamic loader even during PID namespace
+startup. `check_syscall` turns the libc
 convention (-1 plus errno) into an OSError that names the raw syscall,
 `mount(2)` rather than `mount`, so a failure can never be read as the output of a
 command-line tool this program does not run. `libc_prctl` is the deliberate
@@ -21,7 +22,6 @@ ctypes here, so nothing above this file needs a version check.
 from __future__ import annotations
 
 import ctypes
-import ctypes.util
 import errno as _errno_mod
 import os
 import sys
@@ -31,6 +31,7 @@ _libc_lock = threading.Lock()
 _libc_handle: ctypes.CDLL | None = None
 
 
+# An external library lookup could start and exit as PID 1 before the holder forks.
 def get_libc() -> ctypes.CDLL:
     """Return a process-wide cached ``ctypes.CDLL`` handle for libc.
 
@@ -43,13 +44,8 @@ def get_libc() -> ctypes.CDLL:
     with _libc_lock:
         if _libc_handle is not None:
             return _libc_handle  # type: ignore[unreachable]
-        name = ctypes.util.find_library("c")
-        candidates = [name] if name is not None else []
-        # find_library needs ldconfig or a compiler, both absent under
-        # Android's su; bionic's soname is libc.so, glibc's libc.so.6.
-        candidates += ["libc.so.6", "libc.so"]
         last_exc: OSError | None = None
-        for candidate in candidates:
+        for candidate in ("libc.so.6", "libc.so", None):
             try:
                 _libc_handle = ctypes.CDLL(candidate, use_errno=True)
                 return _libc_handle
