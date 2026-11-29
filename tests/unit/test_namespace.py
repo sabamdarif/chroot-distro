@@ -7,6 +7,7 @@ from unittest.mock import ANY, MagicMock, mock_open, patch
 import pytest
 
 from chroot_distro import paths
+from chroot_distro.exceptions import MountError
 from chroot_distro.helpers import namespace as ns
 from chroot_distro.syscalls._constants import (
     CLONE_NEWCGROUP,
@@ -178,6 +179,35 @@ def test_make_mount_private_returns_false_when_all_fail():
     holder = MagicMock()
     holder.do_set_propagation.side_effect = OSError("failed")
     assert ns.make_mount_private(holder) is False
+
+
+def test_holder_umount_never_runs_after_join_fails(monkeypatch):
+    from chroot_distro.syscalls import nsenter
+
+    class ChildExit(BaseException):
+        pass
+
+    holder = ns.NamespaceHolder(pid=123, ns_flags=CLONE_NEWNS, container_name="box")
+    monkeypatch.setattr(ns.NamespaceHolder, "_live_ns_flags", lambda self: CLONE_NEWNS)
+    monkeypatch.setattr(nsenter, "enter_namespaces", MagicMock(side_effect=OSError("join refused")))
+    monkeypatch.setattr(ns.os, "fork", lambda: 0)
+
+    def child_exit(status):
+        raise ChildExit(status)
+
+    monkeypatch.setattr(ns.os, "_exit", child_exit)
+    with patch.object(ns, "native_umount") as unmount, pytest.raises(ChildExit, match="1"):
+        holder.do_umount("/rootfs/dev")
+    unmount.assert_not_called()
+
+
+def test_holder_umount_reports_a_signaled_child(monkeypatch):
+    holder = ns.NamespaceHolder(pid=123, ns_flags=CLONE_NEWNS, container_name="box")
+    monkeypatch.setattr(ns.NamespaceHolder, "_live_ns_flags", lambda self: CLONE_NEWNS)
+    monkeypatch.setattr(ns.os, "fork", lambda: 321)
+    monkeypatch.setattr(ns.os, "waitpid", lambda pid, options: (pid, signal.SIGKILL))
+    with pytest.raises(MountError, match="failed in namespace"):
+        holder.do_umount("/rootfs/dev")
 
 
 # ---------------------------------------------------------------------------

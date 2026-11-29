@@ -145,16 +145,23 @@ def _remove_one(container_name: str, verbose: bool) -> None:
         if holder is not None:
             namespace.release_holder(container_name)
             namespace.clear_isolation_mode(container_name)
-            holder = None
+            with contextlib.suppress(Exception):
+                mount_manager.unmount_all(rootfs_dir)
 
         remaining_pids = session.get_active_chroot_pids(container_name)
-        remaining_mounts = mount_manager.get_active_mounts(rootfs_dir)
+        remaining_mounts = mount_manager.get_active_mounts(rootfs_dir, include_root=True)
         if remaining_pids or remaining_mounts:
             crit_error(
                 f"Cannot remove container '{container_name}': the distro is busy. "
                 "Kill any running processes and try again."
             )
             sys.exit(1)
+
+        checked_fd = dirfd.descend_at(containers_fd, (container_name, "rootfs"))
+        try:
+            mount_manager.refuse_rootfs_mounts(checked_fd)
+        finally:
+            os.close(checked_fd)
 
         try:
             data_fd = open_runtime_data_dir()

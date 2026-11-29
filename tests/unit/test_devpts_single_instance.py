@@ -42,18 +42,18 @@ def multi_instance(monkeypatch):
     monkeypatch.setattr(mm, "_devpts_single_instance", lambda: False)
 
 
-def test_devpts_ebusy_reuses_existing_instance(rootfs, monkeypatch, multi_instance):
-    # Host /dev/pts bind is mounted at target but is not our newinstance
-    # (no ptmxmode=666), so the mount is attempted and the kernel says EBUSY.
+def test_devpts_ebusy_is_not_proof_of_a_private_instance(rootfs, monkeypatch, multi_instance):
     monkeypatch.setattr(mm, "is_mounted", lambda target, holder=None: True)
     monkeypatch.setattr(mm, "_mount_fs_and_options", lambda target: ("devpts", "rw,mode=600"))
+    monkeypatch.setattr(mm, "set_propagation", lambda *args: None)
 
     def fail_ebusy(*args, **kwargs):
         raise OSError(errno.EBUSY, "mount(2): Device or resource busy (EBUSY)")
 
     monkeypatch.setattr(mount_targets, "mount_filesystem_fd", fail_ebusy)
 
-    assert mm.apply_special_mount(rootfs, _devpts_special()) is True
+    with pytest.raises(RuntimeError, match="mounting devpts"):
+        mm.apply_special_mount(rootfs, _devpts_special())
 
 
 def test_devpts_ebusy_without_devpts_at_target_still_raises(rootfs, monkeypatch, multi_instance):
@@ -87,18 +87,19 @@ def test_probe_einval_means_single_instance(monkeypatch):
 
 
 def test_single_instance_never_mounts_devpts(rootfs, monkeypatch):
-    # With the host bind already at the target, reuse it without a single
-    # mount(2) call (the call itself would rewrite the host superblock).
     monkeypatch.setattr(mm, "_devpts_single_instance", lambda: True)
     monkeypatch.setattr(mm, "is_mounted", lambda target, holder=None: True)
+    monkeypatch.setattr(mm, "set_propagation", lambda *args: None)
 
     def boom(*args, **kwargs):
         raise AssertionError("mount(2) must not be attempted on single-instance devpts")
 
     monkeypatch.setattr(mount_targets, "mount_filesystem_fd", boom)
-    monkeypatch.setattr(mount_targets, "bind_mount_fd", boom)
+    bind = Mock()
+    monkeypatch.setattr(mount_targets, "bind_mount_fd", bind)
 
     assert mm.apply_special_mount(rootfs, _devpts_special()) is True
+    assert bind.call_args.args[0] == "/dev/pts"
 
 
 def test_single_instance_binds_host_pts_when_unmounted(rootfs, monkeypatch):
@@ -143,7 +144,7 @@ def test_single_instance_sets_up_legacy_ptmx(rootfs, monkeypatch):
     create = Mock()
     monkeypatch.setattr(mm, "create_dev_nodes", create)
 
-    isolation._ensure_ptmx(rootfs, None, use_userns=False)
+    isolation._ensure_ptmx(rootfs, None, use_userns=False, shared_pts=True)
 
     create.assert_called_once_with(rootfs, (("ptmx", 5, 2, 0o666),), holder=None, use_userns=False)
 
@@ -151,8 +152,9 @@ def test_single_instance_sets_up_legacy_ptmx(rootfs, monkeypatch):
 def test_private_devpts_links_verified_ptmx(rootfs, monkeypatch, multi_instance):
     path = os.path.join(rootfs, "dev", "pts", "ptmx")
     with open(path, "w") as node:
+        os.chmod(path, 0o666)
         monkeypatch.setattr(mount_targets, "open_ptmx", lambda *args, **kwargs: os.dup(node.fileno()))
-        isolation._ensure_ptmx(rootfs, None, use_userns=False)
+        isolation._ensure_ptmx(rootfs, None, use_userns=False, shared_pts=False)
 
     assert os.readlink(os.path.join(rootfs, "dev", "ptmx")) == "pts/ptmx"
 
@@ -170,3 +172,15 @@ def test_stacking_makes_target_private_first(rootfs, monkeypatch, multi_instance
     assert len(calls) == 1
     assert calls[0][0].startswith("/proc/self/fd/")
     assert calls[0][1] == mm.MS_PRIVATE
+
+
+@pytest.mark.parametrize("options,single", [("rw,mode=620", True), ("rw,ptmxmode=000", False)])
+def test_old_kernel_devpts_detection_reads_host_options(monkeypatch, options, single):
+    monkeypatch.setattr(kc, "kernel_version_tuple", lambda: (3, 10))
+    monkeypatch.setattr(mm, "_mount_fs_and_options", lambda target: ("devpts", options))
+    monkeypatch.setattr(kc, "probe_devpts_multi_instance", Mock(side_effect=AssertionError("active probe")))
+    mm._devpts_single_instance.cache_clear()
+    try:
+        assert mm._devpts_single_instance() is single
+    finally:
+        mm._devpts_single_instance.cache_clear()

@@ -246,7 +246,6 @@ def test_namespace_session_holder_not_chrooted_and_default_binds(tmp_path):
         patch.object(isolation, "apply_special_mounts") as special,
         patch.object(isolation.mount_manager, "unmount_all"),
         patch.object(isolation.mount_manager, "safe_mount") as safe_mount,
-        patch.object(isolation.mount_manager, "make_rslave"),
         patch.object(isolation, "_teardown") as teardown,
         patch("chroot_distro.commands.login.bindings.get_bindings", return_value=(binds, [])) as gb,
     ):

@@ -750,7 +750,7 @@ def test_restore_refuses_retry_if_mounts_cannot_be_ruled_out(
     box = _make_container(restore_store, "box")
     (box / ".install-incomplete").touch()
 
-    def open_mounts(path):
+    def open_mounts(path, **kwargs):
         assert path == "/proc/self/mounts"
         if mount_location is None:
             raise FileNotFoundError("mount table unavailable")

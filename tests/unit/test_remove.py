@@ -73,7 +73,7 @@ def test_remove_preserves_lock_taken_by_another_opener(tmp_path, monkeypatch):
     monkeypatch.setattr(remove.session, "clear_mount_options", lambda _: None)
     monkeypatch.setattr(remove.namespace, "get_live_holder", lambda _: None)
     monkeypatch.setattr(remove.mount_manager, "unmount_all", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(remove.mount_manager, "get_active_mounts", lambda _: [])
+    monkeypatch.setattr(remove.mount_manager, "get_active_mounts", lambda _, **kw: [])
 
     with locking.ContainerLock("alpine", exclusive=True, command="install") as lock:
         lock_path = lock.lock_path

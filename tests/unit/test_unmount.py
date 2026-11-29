@@ -229,6 +229,9 @@ def test_unmount_releases_namespace_holder(
     args.container_name = "alpine"
     command_unmount(args)
 
-    mock_mount.unmount_all.assert_called_once_with("/mock/containers/alpine/rootfs", holder=holder)
+    assert mock_mount.unmount_all.call_args_list == [
+        call("/mock/containers/alpine/rootfs", holder=holder),
+        call("/mock/containers/alpine/rootfs", holder=None),
+    ]
     mock_release.assert_called_once_with("alpine")
     mock_clear.assert_called_once_with("alpine")

@@ -7,11 +7,10 @@
 namespace holder are only released when the count reaches zero, which is what lets
 several sessions share one set of mounts.
 
-A counter cannot survive a crash alone, so `/proc` is the authority and the file
-is a cache of it. `get_active_chroot_pids` scans `/proc/*/root` for processes whose
-root is this rootfs. Increment and count discard a positive count when no such
-process exists; increment also clears stale mount options. Decrement writes zero
-when no processes remain, otherwise it subtracts one without going below zero.
+A counter cannot survive a crash alone. The flock-held registry covers sessions
+that have reserved mounts but have yet to enter the guest. `/proc/*/root` covers
+guest processes that outlive their session. Increment and count discard a positive
+count only when neither remains. The last tracked exit may sweep leftover guests.
 
 `has_tracked_ancestor` exists because a process inside the container is not always
 chrooted itself. A browser helper a login spawned is a descendant of a tracked pid, so
@@ -47,6 +46,7 @@ import typing
 from chroot_distro import dirfd
 from chroot_distro.atomic import atomic_write
 from chroot_distro.exceptions import ChrootDistroError
+from chroot_distro.helpers.session_registry import has_active_session
 from chroot_distro.paths import container_rootfs, open_container_data_dir
 
 log = logging.getLogger(__name__)
@@ -180,7 +180,7 @@ def increment(name: str, state_fd: int | None = None) -> int:
         with lock(name) as state_fd:
             return increment(name, state_fd=state_fd)
     count_val = _read_count(name, state_fd)
-    if count_val > 0 and not get_active_chroot_pids(name):
+    if count_val > 0 and not (get_active_chroot_pids(name) or has_active_session(name)):
         count_val = 0
         clear_mount_options(name, state_fd=state_fd)
     count_val += 1
@@ -194,7 +194,12 @@ def decrement(name: str, state_fd: int | None = None) -> int:
         with lock(name) as state_fd:
             return decrement(name, state_fd=state_fd)
     count_val = _read_count(name, state_fd)
-    count_val = max(0, count_val - 1) if get_active_chroot_pids(name) else 0
+    if count_val > 1 and get_active_chroot_pids(name):
+        count_val -= 1
+    elif has_active_session(name):
+        count_val = max(1, count_val - 1)
+    else:
+        count_val = 0
     _write_count(name, state_fd, count_val)
     return count_val
 
@@ -203,7 +208,7 @@ def count(name: str) -> int:
     """Return the current session count, adjusting for dead sessions."""
     with lock(name) as state_fd:
         count_val = _read_count(name, state_fd)
-        if count_val > 0 and not get_active_chroot_pids(name):
+        if count_val > 0 and not (get_active_chroot_pids(name) or has_active_session(name)):
             count_val = 0
             _write_count(name, state_fd, 0)
         return count_val
@@ -255,16 +260,16 @@ def load_mount_options(name: str, *, state_fd: int | None = None) -> dict[str, o
         return None
 
 
-def live_mount_options(name: str) -> dict[str, object] | None:
+def live_mount_options(name: str, *, state_fd: int | None = None) -> dict[str, object] | None:
     """Return the saved options of a container that has a session running now.
 
     ``None`` when nothing is chrooted into the rootfs: the record is then stale,
     :func:`increment` is about to clear it, and the mounts it describes
     are gone or about to be, so adopting it would ask for mounts nobody holds.
     """
-    if not get_active_chroot_pids(name):
+    if not (get_active_chroot_pids(name) or has_active_session(name)):
         return None
-    return load_mount_options(name)
+    return load_mount_options(name, state_fd=state_fd) if state_fd is not None else load_mount_options(name)
 
 
 def clear_mount_options(name: str, *, state_fd: int | None = None) -> None:

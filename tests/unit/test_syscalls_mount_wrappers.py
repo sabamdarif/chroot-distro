@@ -1,4 +1,8 @@
+import errno
+import os
 from unittest.mock import patch
+
+import pytest
 
 from chroot_distro.syscalls import mount
 from chroot_distro.syscalls._constants import (
@@ -66,20 +70,65 @@ def test_bind_mount_plain():
     assert m.call_args.args[3] == MS_BIND
 
 
-def test_bind_mount_recursive_readonly_remounts():
-    with patch.object(mount, "libc_mount") as m:
-        mount.bind_mount("/src", "/tgt", recursive=True, readonly=True)
-    assert m.call_count == 2
-    first, second = m.call_args_list
-    assert first.args[3] == (MS_BIND | MS_REC)
-    assert second.args[3] == (MS_REMOUNT | MS_BIND | MS_RDONLY | MS_REC)
+def test_bind_mount_recursive_readonly_remounts(tmp_path):
+    with patch.object(mount, "libc_mount") as m, patch.object(mount, "mount_setattr") as setattr:
+        mount.bind_mount("/src", str(tmp_path), recursive=True, readonly=True)
+    assert m.call_args.args[3] == (MS_BIND | MS_REC)
+    setattr.assert_called_once()
+    assert setattr.call_args.args[2] == mount.AT_EMPTY_PATH | mount.AT_RECURSIVE
+    assert setattr.call_args.args[3].attr_set == 1
 
 
 def test_bind_mount_options_trigger_remount():
-    with patch.object(mount, "libc_mount") as m:
+    with patch.object(mount, "libc_mount") as m, patch.object(mount, "remount_bind") as remount:
         mount.bind_mount("/src", "/tgt", options="nosuid")
-    assert m.call_count == 2
-    assert m.call_args_list[1].args[3] == (MS_REMOUNT | MS_BIND | MS_NOSUID)
+    m.assert_called_once()
+    remount.assert_called_once_with("/tgt", flags=MS_NOSUID, recursive=False)
+
+
+def test_legacy_recursive_remount_preserves_each_mounts_flags(tmp_path, monkeypatch):
+    child = tmp_path / "child"
+    child.mkdir()
+    mounts = {
+        11: mount.MountInfo(11, 1, "0:22", "/", str(tmp_path), "rw,nosuid"),
+        12: mount.MountInfo(12, 11, "0:23", "/", str(child), "rw,nodev"),
+    }
+    calls = []
+
+    def unavailable(*args):
+        raise OSError(errno.ENOSYS, "no mount_setattr")
+
+    def no_fdinfo_id(*args):
+        raise OSError(errno.ENOTSUP, "no mount id")
+
+    def native_mount(source, target, fs, flags, data):
+        calls.append((os.readlink(target), flags))
+        for mount_id, entry in mounts.items():
+            if entry.target == os.readlink(target):
+                mounts[mount_id] = entry._replace(options=entry.options + ",ro")
+                break
+
+    monkeypatch.setattr(mount, "mount_setattr", unavailable)
+    monkeypatch.setattr(mount.dirfd, "_mount_id", no_fdinfo_id)
+    monkeypatch.setattr(mount, "read_mountinfo", lambda: mounts.copy())
+    monkeypatch.setattr(mount, "native_mount", native_mount)
+
+    mount.remount_bind(str(tmp_path), recursive=True)
+    assert calls == [
+        (str(tmp_path), MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID),
+        (str(child), MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NODEV),
+    ]
+
+
+def test_legacy_remount_reports_failure_with_no_existing_restrictions(tmp_path, monkeypatch):
+    entry = mount.MountInfo(11, 1, "0:22", "/", str(tmp_path), "rw")
+    monkeypatch.setattr(mount, "read_mountinfo", lambda: {11: entry})
+    monkeypatch.setattr(mount.dirfd, "_mount_id", lambda fd: 11)
+    with patch.object(mount, "mount_setattr", side_effect=OSError(errno.ENOSYS, "unsupported")), patch.object(
+        mount, "native_mount", side_effect=OSError(errno.EPERM, "remount refused")
+    ):
+        with pytest.raises(OSError, match="remount refused"):
+            mount.remount_bind(str(tmp_path))
 
 
 # ── mount_filesystem ──────────────────────────────────────────────────────────

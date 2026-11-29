@@ -29,8 +29,9 @@ What a bind needs is decided by `bind_is_recursive`, and each clause is a kernel
 platform fact, not a preference: /run holds nested socket submounts, /apex is a
 tmpfs whose entries are separate mounts with the bionic linker under one of them,
 and inside a user namespace a non-recursive bind of /sys or /dev is refused outright
-because their locked submounts cannot be split off. A /dev bind is also made rslave
-straight away, or the devpts mounted into it next propagates back onto the host /dev.
+because their locked submounts cannot be split off. Host binds stop outbound
+propagation before any mounts are added underneath. Child targets on a shared
+host /dev must already exist.
 
 Failure policy is per source. A bind listed in *best_effort_sources* warns and is
 skipped, anything else re-raises, and a missing mount namespace is not an error at
@@ -51,16 +52,17 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import stat
 from collections.abc import Iterator
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from chroot_distro.constants import IS_TERMUX, TERMUX_PREFIX
-from chroot_distro.helpers import mount_manager, namespace
+from chroot_distro.exceptions import MountError, MountRollbackError
+from chroot_distro.helpers import mount_manager, mount_targets, namespace
 from chroot_distro.helpers.namespace import NamespaceError, NamespaceHolder
 from chroot_distro.helpers.rootfs import write_resolv_conf
 from chroot_distro.message import warn
-from chroot_distro.syscalls._constants import MS_RDONLY
-from chroot_distro.syscalls.mount import remount_bind
 
 if TYPE_CHECKING:
     from chroot_distro.helpers.namespace import NamespaceProbeResult
@@ -141,110 +143,112 @@ def apply_bind_mounts(
     use_userns: bool = False,
     bind_options: dict[str, str] | None = None,
     best_effort_sources: frozenset[str] = frozenset(),
-) -> None:
+    recursive_targets: tuple[str, ...] = (),
+    host_dev: bool = False,
+) -> list[str]:
     """Mount every (source, resolved_target) bind, in order.
 
     Shared by login and the isolation sessions: recursion rules, stale-/dev
     detection and failure policy in one place. Failures re-raise unless the
     source is in *best_effort_sources* (warn + skip).
 
-    *bind_options* maps realpath(resolved_target) -> mount option string.
+    *bind_options* maps resolved targets to mount option strings. Return the
+    targets applied, skipping optional failures.
     """
     opts_map = bind_options or {}
-    rootfs_real = os.path.realpath(rootfs)
-    run_root = os.path.realpath(os.path.join(rootfs_real, "run"))
-    dev_root = os.path.realpath(os.path.join(rootfs_real, "dev"))
-    sys_root = os.path.realpath(os.path.join(rootfs_real, "sys"))
+    run_root = os.path.join(rootfs, "run")
+    dev_root = os.path.join(rootfs, "dev")
+    applied = []
     for src, dst in resolved_binds:
-        dst_real = os.path.realpath(dst)
+        create = not (host_dev and dst.startswith(dev_root + os.sep))
         try:
             mount_manager.safe_mount(
                 src,
                 dst,
                 rootfs=rootfs,
                 holder=holder,
-                recursive=bind_is_recursive(src, dst_real, run_root, use_userns=use_userns),
-                options=opts_map.get(dst_real, ""),
-                # A stale MNT_LOCKED mount can shadow /dev without ptmx;
-                # detect and mount over.
-                required_child="ptmx" if dst_real == dev_root else "",
+                recursive=dst in recursive_targets or bind_is_recursive(src, dst, run_root, use_userns=use_userns),
+                options=opts_map.get(dst, ""),
+                create=create,
+                replace_existing=dst in opts_map,
             )
-        except Exception as exc:
-            if src in best_effort_sources:
+        except MountRollbackError:
+            raise
+        except (OSError, MountError) as exc:
+            if src in best_effort_sources or not create:
                 warn(f"Skipping optional bind {src} -> {dst}: {exc}")
                 continue
             raise
-        if IS_TERMUX and holder is None:
-            source_real = os.path.realpath(src)
-            if os.path.commonpath((source_real, rootfs_real)) == source_real:
-                mount_manager.stop_guest_bind_propagation(rootfs, dst)
-        # Mounts under /dev or /sys can propagate back onto the host.
-        if holder is None and dst_real in (dev_root, sys_root):
-            mount_manager.make_rslave(dst)
+        applied.append(dst)
+    return applied
 
 
 def finalize_holder(
     holder: NamespaceHolder, container_key: str, *, hostname: str, state_fd: int | None = None
 ) -> None:
-    """Record the namespace mode, make mounts private, and set the hostname.
+    """Record the namespace mode, stop outbound propagation and set the hostname.
 
     The steps every isolated session performs immediately after acquiring (or
     reusing) its holder, regardless of how the holder was created.
     """
     namespace.write_isolation_mode(container_key, namespace.ISOLATION_MODE_NAMESPACE, state_fd=state_fd)
     if not namespace.make_mount_private(holder):
-        # Many Android kernels already provide isolated propagation in the new
-        # mount namespace, so failing to set it explicitly is benign.
-        log.debug("Could not set mount propagation to private in isolated namespace.")
+        raise MountError("Could not stop propagation from the holder's mount namespace")
     # Cosmetic: give the UTS namespace its own hostname; never fatal.
     namespace.set_namespace_hostname(holder, safe_hostname(hostname))
 
 
-def _ensure_ptmx(rootfs: str, holder: NamespaceHolder | None, *, use_userns: bool) -> None:
+def _ensure_ptmx(rootfs: str, holder: NamespaceHolder | None, *, use_userns: bool, shared_pts: bool) -> None:
     """Provide the multiplexer for the guest's devpts.
 
     Single-instance kernels use the legacy character device outside devpts.
     Private instances use a relative link to their verified pts/ptmx node.
     """
-    from chroot_distro.helpers import mount_targets
+    from chroot_distro.commands.kernel_config import kernel_version_tuple
 
-    if mount_manager._devpts_single_instance():
+    if shared_pts and mount_manager._devpts_single_instance():
         mount_manager.create_dev_nodes(rootfs, (("ptmx", 5, 2, 0o666),), holder=holder, use_userns=use_userns)
         return
 
     def _open_rootfs() -> int:
         return mount_targets.open_rootfs_fd(rootfs)
 
-    def _relink(rootfs_fd: int = -1) -> None:
+    def _relink(rootfs_fd: int = -1) -> bytes:
         ptmx_fd = mount_targets.open_ptmx(rootfs, rootfs_fd=rootfs_fd)
         if ptmx_fd is None:
             log.debug("ptmx at %s/dev/pts/ptmx did not verify; leaving /dev/ptmx alone", rootfs)
-            return
-        os.close(ptmx_fd)
+            return b""
+        try:
+            if os.fstat(ptmx_fd).st_mode & 0o666 != 0o666:
+                return b""
+        finally:
+            os.close(ptmx_fd)
         try:
             dev_fd = mount_targets.resolve_mount_target(rootfs, ["dev"], want="dir", create=False, rootfs_fd=rootfs_fd)
         except (mount_targets.MountError, mount_targets.MountRefusedError):
             dev_fd = None
         if dev_fd is None:
-            return
+            return b""
         try:
-            ptmx_path = os.path.join(rootfs, "dev/ptmx")
-            if os.path.islink(ptmx_path):
-                return
-            if os.path.exists(ptmx_path):
-                os.remove(ptmx_path)
+            with contextlib.suppress(FileNotFoundError):
+                mode = os.stat("ptmx", dir_fd=dev_fd, follow_symlinks=False).st_mode
+                if stat.S_ISLNK(mode) and os.readlink("ptmx", dir_fd=dev_fd) == "pts/ptmx":
+                    return b"1"
+                os.unlink("ptmx", dir_fd=dev_fd)
             os.symlink("pts/ptmx", "ptmx", dir_fd=dev_fd)
         finally:
             os.close(dev_fd)
+        return b"1"
 
-    if holder is not None:
-        if holder.call(_relink, prepare=_open_rootfs) is None:
-            log.debug("Failed to create ptmx symlink in the holder's namespaces")
-        return
     try:
-        _relink()
+        if (holder.call(_relink, prepare=_open_rootfs) if holder is not None else _relink()) == b"1":
+            return
     except OSError as exc:
         log.debug("Failed to create ptmx symlink: %s", exc)
+    if shared_pts and kernel_version_tuple() >= (4, 7):
+        mount_manager.create_dev_nodes(rootfs, (("ptmx", 5, 2, 0o666),), holder=holder, use_userns=use_userns)
+    else:
+        warn("Could not provide a usable guest /dev/ptmx.")
 
 
 def split_dev_binds(
@@ -257,52 +261,28 @@ def split_dev_binds(
     shadowed by the tmpfs, so the caller applies those after
     apply_special_mounts instead.
     """
-    dev_root = os.path.realpath(os.path.join(rootfs, "dev"))
+    dev_root = os.path.join(rootfs, "dev")
     dev_binds: list[tuple[str, str]] = []
     rest: list[tuple[str, str]] = []
     for src, dst in resolved_binds:
-        dst_real = os.path.realpath(dst)
-        if dst_real == dev_root or dst_real.startswith(dev_root + os.sep):
+        if dst == dev_root or dst.startswith(dev_root + os.sep):
             dev_binds.append((src, dst))
         else:
             rest.append((src, dst))
     return rest, dev_binds
 
 
-def _guest_dir(rootfs: str, guest_path: str) -> str:
-    """Resolve a guest path against the rootfs; fall back to a plain join."""
-    from chroot_distro.commands.login.passwd import resolve_rootfs_path
-
-    try:
-        return resolve_rootfs_path(rootfs, guest_path)
-    except OSError:
-        return os.path.join(rootfs, guest_path.lstrip("/"))
-
-
 def _bind_host_sys(rootfs: str, holder: NamespaceHolder | None) -> None:
     """Bind the host /sys where a fresh sysfs is refused or fails.
 
     The only /sys mount a user namespace permits, and the fallback everywhere
-    else. The bind is recursive (a plain bind of /sys is rejected for its
-    locked submounts) and rslave, then remounted read-only in place: the
-    self-bind dance mount_targets.readonly_path does cannot mount over the
-    MNT_LOCKED submounts under a user namespace, so the read-only flag goes on
-    the bind itself, the shape runc uses.
+    else. The recursive bind retains the locked submounts and applies
+    read-only to the whole tree.
     """
-    sys_dst = _guest_dir(rootfs, "/sys")
-    mount_manager.safe_mount("/sys", sys_dst, rootfs=rootfs, holder=holder, recursive=True)
-    mount_manager.make_rslave(sys_dst, holder=holder)
-
-    def _ro() -> bytes:
-        try:
-            remount_bind(sys_dst, flags=MS_RDONLY, recursive=True)
-        except OSError:
-            return b""
-        return b"1"
-
-    ro_done = holder.call(_ro) == b"1" if holder is not None else _ro() == b"1"
-    if not ro_done:
-        warn("Could not make the bound /sys read-only; it stays read-write.")
+    mount_manager.safe_mount(
+        "/sys", os.path.join(rootfs, "sys"), rootfs=rootfs, holder=holder, recursive=True,
+        options="ro,nosuid,nodev,noexec", replace_existing=True,
+    )
 
 
 def _ensure_dev_symlinks(rootfs: str, holder: NamespaceHolder | None) -> None:
@@ -359,7 +339,7 @@ def apply_special_mounts(
     max_isolation: bool,
     minimal: bool,
     use_userns: bool = False,
-) -> None:
+) -> bool:
     """Apply the special filesystem mounts (/dev, /sys, /proc, …) into *rootfs*.
 
     Fresh first, bind as the fallback: a kernel or SELinux refusal of the
@@ -367,7 +347,7 @@ def apply_special_mounts(
     with a warning, except under maximum isolation, where a refused tmpfs
     leaves the container's own /dev populated with the nodes, still not a
     host bind. Runs inside the holder's mount namespace when *holder* is
-    given.
+    given. Return whether the guest uses a bind of the host's /dev.
     """
     from chroot_distro.commands.login import bindings
 
@@ -379,15 +359,15 @@ def apply_special_mounts(
         enable_binfmt=not minimal,
     )
 
-    # A user namespace cannot mount a fresh sysfs (no owned netns), so the
-    # list carries none: bind the host tree. Under maximum isolation the
-    # caller's get_bindings already returned that bind; this is non-max only.
-    if use_userns and not max_isolation:
+    if use_userns:
         _bind_host_sys(rootfs, holder)
 
     binfmt_sm = None
     fresh_dev = False
-    for sm in specials:
+    host_dev = False
+    shared_pts = False
+    for special in specials:
+        sm = replace(special, mkdir=False) if host_dev and special.target.startswith("/dev/") else special
         # binfmt_misc mounts under /proc/sys; the read-only mask there must
         # land first or it covers the binfmt mount.
         if sm.fstype == "binfmt_misc":
@@ -397,9 +377,10 @@ def apply_special_mounts(
             fresh_dev = mount_manager.apply_special_mount(rootfs, sm, holder=holder, force_optional=True)
             if not fresh_dev and not max_isolation:
                 warn("Could not mount a fresh tmpfs /dev; falling back to a host /dev bind.")
+                host_dev = True
                 mount_manager.safe_mount(
                     "/dev",
-                    _guest_dir(rootfs, "/dev"),
+                    os.path.join(rootfs, "dev"),
                     rootfs=rootfs,
                     holder=holder,
                     recursive=use_userns,
@@ -421,22 +402,32 @@ def apply_special_mounts(
                 _bind_host_sys(rootfs, holder)
             continue
         if sm.fstype == "devpts":
+            shared_pts = mount_manager._devpts_single_instance()
             try:
-                mount_manager.apply_special_mount(rootfs, sm, holder=holder)
-            except (OSError, RuntimeError):
+                if not mount_manager.apply_special_mount(rootfs, sm, holder=holder):
+                    raise MountError("devpts unavailable")
+            except MountRollbackError:
+                raise
+            except (OSError, RuntimeError, MountError):
+                shared_pts = True
                 warn("Could not mount a fresh devpts; falling back to the host /dev/pts bind.")
-                mount_manager.safe_mount("/dev/pts", _guest_dir(rootfs, "/dev/pts"), rootfs=rootfs, holder=holder)
+                mount_manager.safe_mount(
+                    "/dev/pts", os.path.join(rootfs, "dev", "pts"), rootfs=rootfs, holder=holder,
+                    create=not host_dev, replace_existing=True,
+                )
             continue
-        mount_manager.apply_special_mount(rootfs, sm, holder=holder)
+        if not mount_manager.apply_special_mount(rootfs, sm, holder=holder) and sm.fstype == "proc":
+            raise MountError("Could not mount a fresh procfs")
 
     if fresh_dev or max_isolation:
-        _ensure_ptmx(rootfs, holder, use_userns=use_userns)
+        _ensure_ptmx(rootfs, holder, use_userns=use_userns, shared_pts=shared_pts)
         _ensure_dev_symlinks(rootfs, holder)
 
     _apply_masked_paths(rootfs, holder, masked=bindings.masked_paths(), readonly=bindings.READONLY_PATHS)
 
     if binfmt_sm is not None:
         mount_manager.apply_special_mount(rootfs, binfmt_sm, holder=holder)
+    return host_dev
 
 
 def _apply_masked_paths(
@@ -453,47 +444,35 @@ def _apply_masked_paths(
     is skipped quietly (kernels and modes differ). With a holder the work
     runs inside its namespaces, where those filesystems live.
     """
-    from chroot_distro.helpers import mount_targets
-
-    def _path_parts(path: str) -> list[str]:
-        return [p for p in path.split("/") if p not in ("", ".")]
-
     def _open_rootfs() -> int:
         return mount_targets.open_rootfs_fd(rootfs)
 
-    def _one_masked(path: str, rootfs_fd: int = -1) -> bytes:
-        parts = _path_parts(path)
+    def _protect(path: str, read_only: bool, rootfs_fd: int = -1) -> bytes:
+        parts = path.lstrip("/").split("/")
         try:
-            is_dir = os.path.isdir(os.path.join(rootfs, *parts))
-        except OSError:
-            return b""
-        done = mount_targets.mask_path(rootfs, parts, is_dir=is_dir, rootfs_fd=rootfs_fd)
-        return b"1" if done else b""
+            fd = mount_targets.resolve_mount_target(rootfs, parts, create=False, rootfs_fd=rootfs_fd)
+            if fd is None:
+                return b""
+            try:
+                is_dir = stat.S_ISDIR(os.fstat(fd).st_mode)
+            finally:
+                os.close(fd)
+            if read_only:
+                done = mount_targets.readonly_path(rootfs, parts, rootfs_fd=rootfs_fd)
+            else:
+                done = mount_targets.mask_path(rootfs, parts, is_dir=is_dir, rootfs_fd=rootfs_fd)
+        except (OSError, MountError):
+            done = False
+        return b"1" if done else b"0"
 
-    def _one_readonly(path: str, rootfs_fd: int = -1) -> bytes:
-        done = mount_targets.readonly_path(rootfs, _path_parts(path), rootfs_fd=rootfs_fd)
-        return b"1" if done else b""
+    for paths, read_only in ((masked, False), (readonly, True)):
+        for path in paths:
+            def _one(rootfs_fd: int = -1, target: str = path, ro: bool = read_only) -> bytes:
+                return _protect(target, ro, rootfs_fd)
 
-    for path in masked:
-        if holder is None:
-            _one_masked(path)
-            continue
-
-        def _mask(p: str = path, rootfs_fd: int = -1) -> bytes:
-            return _one_masked(p, rootfs_fd)
-
-        if holder.call(_mask, prepare=_open_rootfs) is None:
-            log.debug("Could not apply mask %s in the holder's namespaces", path)
-    for path in readonly:
-        if holder is None:
-            _one_readonly(path)
-            continue
-
-        def _ro(p: str = path, rootfs_fd: int = -1) -> bytes:
-            return _one_readonly(p, rootfs_fd)
-
-        if holder.call(_ro, prepare=_open_rootfs) is None:
-            log.debug("Could not make %s read-only in the holder's namespaces", path)
+            result = _one() if holder is None else holder.call(_one, prepare=_open_rootfs)
+            if result in (None, b"0"):
+                warn(f"Could not apply the mount protection for {path}.")
 
 
 def probe_isolation(*, warn_on_gaps: bool = True) -> NamespaceProbeResult:
@@ -557,7 +536,7 @@ def max_isolation_session(
 
             # Maximum isolation binds nothing from the host, so this set is
             # normally empty.
-            resolved_binds, rslave_targets = bindings.get_bindings(
+            resolved_binds, recursive_targets = bindings.get_bindings(
                 rootfs=rootfs,
                 minimal=minimal,
                 isolated=True,
@@ -569,9 +548,9 @@ def max_isolation_session(
             with contextlib.suppress(Exception):
                 mount_manager.unmount_all(rootfs, holder=holder)
 
-            apply_bind_mounts(rootfs, resolved_binds, holder=holder, use_userns=use_userns)
-            for rslave_path in rslave_targets:
-                mount_manager.make_rslave(rslave_path, holder=holder)
+            apply_bind_mounts(
+                rootfs, resolved_binds, holder=holder, use_userns=use_userns, recursive_targets=tuple(recursive_targets)
+            )
 
             apply_special_mounts(rootfs, holder, max_isolation=True, minimal=minimal, use_userns=use_userns)
 
@@ -626,7 +605,7 @@ def namespace_session(
 
             write_resolv_conf(rootfs)
 
-            resolved_binds, rslave_targets = bindings.get_bindings(
+            resolved_binds, recursive_targets = bindings.get_bindings(
                 rootfs=rootfs,
                 minimal=minimal,
                 isolated=False,
@@ -644,9 +623,8 @@ def namespace_session(
                 holder=holder,
                 use_userns=use_userns,
                 best_effort_sources=bindings.best_effort_bind_sources(),
+                recursive_targets=tuple(recursive_targets),
             )
-            for rslave_path in rslave_targets:
-                mount_manager.make_rslave(rslave_path, holder=holder)
 
             apply_special_mounts(rootfs, holder, max_isolation=False, minimal=minimal, use_userns=use_userns)
 

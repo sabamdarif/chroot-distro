@@ -106,7 +106,7 @@ def command_kill(args) -> None:
     holder = namespace.get_live_holder(container_name)
 
     active_pids = session.get_active_chroot_pids(container_name)
-    active_mounts = mount_manager.get_active_mounts(rootfs_dir, holder=holder)
+    active_mounts = mount_manager.get_active_mounts(rootfs_dir, holder=holder, include_root=holder is None)
     if not active_pids and holder is None and not active_mounts:
         log_info(f"Container '{container_name}' is not running.")
         return
@@ -205,6 +205,11 @@ def command_kill(args) -> None:
         # A holder killed from outside leaves its mode file behind, so this
         # cannot sit inside the holder gate above.
         namespace.clear_isolation_mode(container_name)
+
+        mount_manager.release_rootfs_exec(rootfs_dir)
+        if mount_manager.get_active_mounts(rootfs_dir, include_root=True):
+            crit_error(f"Active mounts remain at or under the rootfs of container '{container_name}'.")
+            sys.exit(1)
 
         # The SIGKILL survivors are re-read from /proc rather than trusted: one
         # that was in uninterruptible sleep then may well be gone by now.

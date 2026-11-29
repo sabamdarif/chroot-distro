@@ -69,6 +69,7 @@ def test_kill_standard_unmount_success(
         [],  # Step 2 check
         [],  # Step 3 check
         [],  # Step 4 check
+        [],  # Verify host mounts, including the rootfs itself.
     ]
 
     mock_lock_instance = MagicMock()
@@ -109,6 +110,7 @@ def test_kill_lazy_unmount_success(
         ["/mock/containers/ubuntu/rootfs/proc"],  # Step 2 check
         [],  # Step 3 check
         [],  # Step 4 check
+        [],  # Verify host mounts, including the rootfs itself.
     ]
 
     mock_lock_instance = MagicMock()
@@ -179,6 +181,7 @@ def test_kill_process_then_unmount(
         ["/mock/containers/ubuntu/rootfs/proc"],
         [],
         [],
+        [],  # Verify host mounts, including the rootfs itself.
     ]
 
     mock_lock_instance = MagicMock()
@@ -277,6 +280,7 @@ def test_kill_lock_conflict_bypass(
         ["/mock/containers/ubuntu/rootfs/proc"],  # Step 3 post-kill standard
         [],  # Step 3 post-kill lazy
         [],  # Step 4 check
+        [],  # Verify host mounts, including the rootfs itself.
     ]
 
     mock_lock_instance = MagicMock()
@@ -416,6 +420,7 @@ def test_kill_reports_a_process_that_survived_sigkill(
         [],
         [],
         [],
+        [],  # Verify host mounts, including the rootfs itself.
     ]
 
     mock_lock_instance = MagicMock()

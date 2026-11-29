@@ -18,10 +18,10 @@ The session counter is the coordination mechanism. The first session acquires
 the holder and clears stale mounts, then refreshes resolv.conf and creates image
 volume directories before applying new mounts. Hostname, DNS and profile edits
 require a pinned directory on the installed rootfs mount. A later session joins
-what is already there. Setup and teardown pass the directory pin from `session.lock`
-to counter, mount-option and namespace-state operations. Storage failures stop
-setup after cleanup rather than triggering an isolation fallback. Every exit
-path decrements under that lock, and reaching
+what is already there. The setup lock covers reading mount options, applying mounts
+and registering a live reservation before the guest starts. Teardown uses the same
+lock and closes the reservation before decrementing. Storage failures stop setup
+after cleanup. Reaching
 zero sweeps the container's leftover processes (a GUI session outlives its
 shell), unmounts, releases the holder and clears the isolation mode; processes
 the sweep cannot stop leave everything mounted for `kill` rather than unmounting
@@ -35,10 +35,7 @@ because `--shared-display` picks the display environment and the X11 cookie and
 `--shared-home` aligns the guest passwd. What this session adds on top is then
 mounted into the live container, but only the targets it lacks: an existing mount
 cannot be re-made, and the special mounts (`/proc`, devpts, the cgroup set) are
-already up. What no mount can reconcile stays refused: `--isolated` binds nothing
-and chroots the holder, so mixing it with a running session is an error, and a
-`CD_USE_NS` mismatch is a warning, since namespaces cannot be retrofitted onto
-a session that is already inside.
+already up. The new session must use the live session's isolation mode.
 
 Account alignment pins the installed rootfs and serializes passwd edits and
 identity refreshes under the session lock. Numeric selectors keep their IDs.
@@ -125,7 +122,7 @@ from chroot_distro.constants import (
     TERMUX_HOME,
     TERMUX_PREFIX,
 )
-from chroot_distro.exceptions import ChrootDistroError
+from chroot_distro.exceptions import ChrootDistroError, MountError, MountRollbackError
 from chroot_distro.helpers import isolation
 from chroot_distro.helpers.android import termux_home_owner_ids
 from chroot_distro.helpers.display import (
@@ -151,7 +148,7 @@ from chroot_distro.helpers.x11 import (
     x11_auth_bind_path,
 )
 from chroot_distro.locking import ContainerLock
-from chroot_distro.message import StdoutError, crit_error, quote_path, warn
+from chroot_distro.message import StdoutError, crit_error, log_info, quote_path, warn
 from chroot_distro.names import require_valid_name
 from chroot_distro.paths import (
     container_dir,
@@ -249,9 +246,9 @@ def _exit_teardown(container_name: str, rootfs: str, holder, sess_handle) -> Non
     services it points at. The container is instead left mounted, as
     `--detach` leaves it, for `kill`, which owns the force ladder.
     """
-    if sess_handle is not None:
-        sess_handle.close()
     with session.lock(container_name) as state_fd:
+        if sess_handle is not None:
+            sess_handle.close()
         sess_count = session.decrement(container_name, state_fd=state_fd)
         if sess_count != 0:
             return
@@ -418,6 +415,7 @@ def _align_login_account(
     *,
     owner_ids: tuple[int, int] | None = None,
     shared_home: bool = False,
+    state_fd: int | None = None,
 ) -> dict:
     username = user["name"]
     if (username.isascii() and username.isdecimal()) or (owner_ids is None and user["home"] in ("", "/")):
@@ -430,7 +428,7 @@ def _align_login_account(
         return user
 
     try:
-        with session.lock(container_name):
+        with session.lock(container_name) if state_fd is None else contextlib.nullcontext():
             root_fd = open_container_rootfs(container_name, same_mount=True)
             try:
                 if owner_ids is None:
@@ -762,18 +760,12 @@ def _open_setup_rootfs(container_name: str) -> Iterator[int | None]:
         os.close(root_fd)
 
 
-def _command_login_inner_once(container_name: str, args) -> None:
+def _prepare_login(container_name: str, args, state_fd: int, manifest, image_config, image_env):
     rootfs = container_rootfs(container_name)
-    if not container_is_installed(container_name):
-        crit_error(f"container '{container_name}' is not installed.")
-        sys.exit(1)
 
     dist_type = _detect_dist_type(rootfs)
     container_path = container_dir(container_name)
     run_inner = getattr(args, "_run_inner", None)
-    loaded_manifest = getattr(args, "_run_manifest", None)
-    manifest, image_config = loaded_manifest if loaded_manifest is not None else read_runtime_manifest(container_name)
-    image_env = runtime_env(image_config)
     image_volumes = runtime_keys(image_config, "Volumes")
     image_ports = runtime_keys(image_config, "ExposedPorts")
 
@@ -795,7 +787,6 @@ def _command_login_inner_once(container_name: str, args) -> None:
     # handled separately by should_use_namespaces().
     isolated = resolve_isolated(args)
     minimal = getattr(args, "minimal", False)
-    no_new_privs = getattr(args, "no_new_privs", False)
     # `--isolated` skips the extra host mounts AND uses namespaces; CD_USE_NS
     # keeps every mount, so this tracks only the real flag.
     skip_extra_mounts = isolated
@@ -842,26 +833,18 @@ def _command_login_inner_once(container_name: str, args) -> None:
     # the flags: --shared-display picks the display env and the X11 cookie and
     # --shared-home aligns the guest passwd, so a late adoption would leave the
     # session's own view out of step with the container's real mounts.
-    live_opts = None if max_isolation else session.live_mount_options(container_name)
-    if live_opts is not None:
+    live_opts = session.live_mount_options(container_name, state_fd=state_fd)
+    live_custom_binds = {}
+    if live_opts is not None and not max_isolation:
         shared_display = shared_display or bool(live_opts.get("shared_display"))
         shared_tmp = shared_tmp or bool(live_opts.get("shared_tmp"))
         use_shared_home = use_shared_home or bool(live_opts.get("shared_home"))
         stored_binds = live_opts.get("custom_binds")
-        raw_custom_binds, dropped_binds = bindings.merge_bind_specs(
-            [spec for spec in stored_binds if isinstance(spec, str)] if isinstance(stored_binds, list) else [],
-            raw_custom_binds,
-        )
-        if dropped_binds:
-            warn(
-                f"An active session of '{container_name}' already binds the same "
-                f"guest path from another source, so these are ignored: {', '.join(dropped_binds)}."
-            )
+        if isinstance(stored_binds, list):
+            live_custom_binds = bindings.select_custom_binds(rootfs, [s for s in stored_binds if isinstance(s, str)])
         extra_env = inherited_env_entries(live_opts.get("custom_env")) + extra_env
 
-    # Split off the ":options" field; get_bindings only takes host:guest.
-    bind_options_map = bindings.parse_bind_options(raw_custom_binds)
-    custom_binds = bindings.strip_bind_options(raw_custom_binds)
+    custom_binds = bindings.select_custom_binds(rootfs, raw_custom_binds, live_custom_binds)
     # Keys the caller set explicitly: nothing derived below may overwrite them.
     user_keys = user_env_keys(extra_env)
     login_cmd = getattr(args, "login_cmd", []) or []
@@ -918,11 +901,13 @@ def _command_login_inner_once(container_name: str, args) -> None:
                         )
                     st = os.stat(host_home)
                     owner_ids = (st.st_uid, st.st_gid)
-                user = _align_login_account(container_name, user_spec, user, owner_ids=owner_ids, shared_home=True)
+                user = _align_login_account(
+                    container_name, user_spec, user, owner_ids=owner_ids, shared_home=True, state_fd=state_fd
+                )
             except OSError as exc:
                 warn(f"cannot align user for shared home: {quote_path(str(exc))}")
         elif not minimal:
-            user = _align_login_account(container_name, user_spec, user)
+            user = _align_login_account(container_name, user_spec, user, state_fd=state_fd)
 
         login_uid = user["uid"]
         login_gid = user["gid"]
@@ -1055,7 +1040,7 @@ def _command_login_inner_once(container_name: str, args) -> None:
         else:
             has_userns = probe_result.has_userns
 
-    resolved_binds, rslave_targets = bindings.get_bindings(
+    resolved_binds, recursive_targets = bindings.get_bindings(
         rootfs=rootfs,
         minimal=minimal,
         isolated=skip_extra_mounts,
@@ -1067,7 +1052,7 @@ def _command_login_inner_once(container_name: str, args) -> None:
         shared_display=shared_display,
         display_auth_binds=x11_auth_binds,
         display_socket_binds=display_socket_binds,
-        custom_binds=custom_binds,
+        resolved_custom_binds=custom_binds,
         login_home=login_home or "/root",
         login_user=login_user,
         dist_type=dist_type,
@@ -1116,19 +1101,13 @@ def _command_login_inner_once(container_name: str, args) -> None:
 
     holder = None
 
-    resolved_bind_options: dict[str, str] = {}
-    for guest_dst, opts in bind_options_map.items():
-        try:
-            resolved_target = resolve_rootfs_path(rootfs, guest_dst)
-        except OSError:
-            resolved_target = os.path.join(rootfs, guest_dst.lstrip("/"))
-        resolved_bind_options[os.path.realpath(resolved_target)] = opts
+    resolved_bind_options = {target: bindings._split_bind_spec(spec)[2] for target, spec in custom_binds.items()}
 
-    if run_inner is not None or max_isolation:
+    if max_isolation:
+        session_env = {}
+    elif run_inner is not None:
         # A `run` inherits the recorded env but never adds to it: --env given to
-        # one command must not reach a later login. An isolated session adopts
-        # nothing, so it has nothing to hand on either: a session that never
-        # reads the record never writes to it.
+        # one command must not reach a later login.
         _stored_env = live_opts.get("custom_env") if live_opts is not None else None
         session_env = _stored_env if isinstance(_stored_env, dict) else {}
     else:
@@ -1140,14 +1119,13 @@ def _command_login_inner_once(container_name: str, args) -> None:
         "shared_display": shared_display,
         "shared_tmp": shared_tmp,
         "shared_home": use_shared_home,
-        "custom_binds": sorted(raw_custom_binds),
         "use_namespaces": use_namespaces,
         "isolated": max_isolation,
         "custom_env": session_env,
     }
 
     try:
-        host_mounts_exist = bool(mount_manager.get_active_mounts(rootfs))
+        host_mounts_exist = bool(mount_manager.get_active_mounts(rootfs, include_root=True))
         namespace.check_isolation_conflicts(
             container_name,
             use_namespaces=use_namespaces,
@@ -1158,90 +1136,37 @@ def _command_login_inner_once(container_name: str, args) -> None:
         crit_error(str(exc))
         sys.exit(1)
 
-    with session.lock(container_name) as state_fd:
-        sess_count = session.increment(container_name, state_fd=state_fd)
+    sess_count = session.increment(container_name, state_fd=state_fd)
+    added: list[str] = []
+    retained: set[str] = set()
+    handle = None
+    try:
         if sess_count == 1:
-            try:
-                if use_namespaces:
-                    holder = namespace.acquire_holder(
-                        container_name,
-                        rootfs=rootfs if max_isolation else None,
-                        state_fd=state_fd,
-                    )
-                    isolation.finalize_holder(holder, container_name, hostname=hostname_arg, state_fd=state_fd)
-                else:
-                    namespace.write_isolation_mode(container_name, namespace.ISOLATION_MODE_HOST, state_fd=state_fd)
-                with contextlib.suppress(Exception):
-                    mount_manager.unmount_all(rootfs, holder=holder)
-                with _open_setup_rootfs(container_name) as root_fd:
-                    if root_fd is not None:
-                        write_resolv_conf(rootfs, root_fd=root_fd, same_mount=True)
-                _prepare_guest_directories(
-                    container_name,
-                    image_volumes,
-                    chroot_config.uid or 0,
-                    chroot_config.gid or 0,
+            if use_namespaces:
+                holder = namespace.acquire_holder(
+                    container_name, rootfs=rootfs if max_isolation else None, state_fd=state_fd
                 )
-            except BaseException as exc:
-                with contextlib.suppress(Exception):
-                    mount_manager.unmount_all(rootfs, holder=holder)
-                if holder is not None:
-                    with contextlib.suppress(Exception):
-                        namespace.release_holder(container_name, state_fd=state_fd)
-                with contextlib.suppress(Exception):
-                    namespace.clear_isolation_mode(container_name, state_fd=state_fd)
-                with contextlib.suppress(Exception):
-                    session.decrement(container_name, state_fd=state_fd)
-                if not isinstance(exc, NamespaceError):
-                    raise
-                if _can_fall_back_to_old_isolated(max_isolation, args):
-                    raise _MaxIsolationFallback(str(exc)) from exc
-                crit_error(str(exc))
-                sys.exit(1)
+                isolation.finalize_holder(holder, container_name, hostname=hostname_arg, state_fd=state_fd)
+            else:
+                namespace.write_isolation_mode(container_name, namespace.ISOLATION_MODE_HOST, state_fd=state_fd)
+            with contextlib.suppress(MountError):
+                mount_manager.unmount_all(rootfs, holder=holder)
+            with _open_setup_rootfs(container_name) as root_fd:
+                if root_fd is not None:
+                    write_resolv_conf(rootfs, root_fd=root_fd, same_mount=True)
+            _prepare_guest_directories(container_name, image_volumes, chroot_config.uid or 0, chroot_config.gid or 0)
 
-            # best_effort_bind_sources() entries warn+skip on failure;
-            # anything else aborts. Binds under /dev (GPU nodes, binderfs)
-            # wait for apply_special_mounts: the fresh tmpfs /dev it mounts
-            # would shadow them.
             non_dev_binds, dev_binds = isolation.split_dev_binds(resolved_binds, rootfs)
-            try:
-                if holder is None:
-                    mount_manager.ensure_rootfs_exec(rootfs)
-                isolation.apply_bind_mounts(
-                    rootfs,
-                    non_dev_binds,
-                    holder=holder,
-                    use_userns=has_userns,
-                    bind_options=resolved_bind_options,
-                    best_effort_sources=bindings.best_effort_bind_sources(),
-                )
-            except Exception as e:
-                with contextlib.suppress(Exception):
-                    mount_manager.unmount_all(rootfs, holder=holder)
-                if holder is not None:
-                    with contextlib.suppress(Exception):
-                        namespace.release_holder(container_name, state_fd=state_fd)
-                with contextlib.suppress(Exception):
-                    namespace.clear_isolation_mode(container_name, state_fd=state_fd)
-                with contextlib.suppress(Exception):
-                    session.decrement(container_name, state_fd=state_fd)
-                crit_error(f"Failed to mount bindings: {e}")
-                sys.exit(1)
+            if holder is None:
+                mount_manager.ensure_rootfs_exec(rootfs)
+            optional_sources = bindings.best_effort_bind_sources()
+            added.extend(isolation.apply_bind_mounts(
+                rootfs, non_dev_binds, holder=holder, use_userns=has_userns,
+                bind_options=resolved_bind_options, best_effort_sources=optional_sources,
+                recursive_targets=tuple(recursive_targets),
+            ))
 
-            for rslave_path in rslave_targets:
-                mount_manager.make_rslave(rslave_path, holder=holder)
-
-            # Termux shares $PREFIX/tmp, which is mode 700. Never chmod the
-            # host directory for the guest: a non-root guest user simply gets
-            # host semantics, and the user can change the mode if intended.
-            if (
-                IS_TERMUX
-                and shared_tmp
-                and dist_type != "termux"
-                and login_user != "root"
-                and not skip_extra_mounts
-                and not minimal
-            ):
+            if IS_TERMUX and shared_tmp and dist_type != "termux" and login_user != "root" and not skip_extra_mounts and not minimal:
                 host_tmp = os.path.join(TERMUX_PREFIX, "tmp")
                 with contextlib.suppress(OSError):
                     if not os.stat(host_tmp).st_mode & 0o002:
@@ -1252,142 +1177,119 @@ def _command_login_inner_once(container_name: str, args) -> None:
                         )
 
             try:
-                isolation.apply_special_mounts(
-                    rootfs,
-                    holder,
-                    max_isolation=max_isolation and use_namespaces,
-                    minimal=minimal,
-                    use_userns=has_userns,
-                )
-                if dev_binds:
-                    isolation.apply_bind_mounts(
-                        rootfs,
-                        dev_binds,
-                        holder=holder,
-                        use_userns=has_userns,
-                        bind_options=resolved_bind_options,
-                        best_effort_sources=bindings.best_effort_bind_sources(),
-                    )
-            except Exception as e:
-                with contextlib.suppress(Exception):
-                    mount_manager.unmount_all(rootfs, holder=holder)
-                if holder is not None:
-                    with contextlib.suppress(Exception):
-                        namespace.release_holder(container_name, state_fd=state_fd)
-                with contextlib.suppress(Exception):
-                    namespace.clear_isolation_mode(container_name, state_fd=state_fd)
-                with contextlib.suppress(Exception):
-                    session.decrement(container_name, state_fd=state_fd)
-                # Android SELinux often denies the fresh pseudo-filesystems;
-                # degrade once to the old isolated mode instead of aborting.
+                host_dev = isolation.apply_special_mounts(
+                    rootfs, holder, max_isolation=max_isolation and use_namespaces, minimal=minimal, use_userns=has_userns
+                ) is True
+            except (OSError, RuntimeError) as exc:
                 if _can_fall_back_to_old_isolated(max_isolation, args):
-                    raise _MaxIsolationFallback(str(e)) from e
-                crit_error(f"Failed to apply special mounts: {e}")
-                sys.exit(1)
-
-            if image_ports:
-                from chroot_distro.message import log_info
-
-                log_info(f"Image declares exposed ports: {quote_path(', '.join(image_ports))}")
-
-            session.save_mount_options(container_name, current_opts, state_fd=state_fd)
-
+                    raise _MaxIsolationFallback(str(exc)) from exc
+                raise ChrootDistroError(f"Failed to apply special mounts: {exc}") from exc
+            if dev_binds:
+                added.extend(isolation.apply_bind_mounts(
+                    rootfs, dev_binds, holder=holder, use_userns=has_userns,
+                    bind_options=resolved_bind_options, best_effort_sources=optional_sources, host_dev=host_dev,
+                ))
         else:
-            # Not the first session: an existing mount cannot be re-made under a
-            # live session, so only the isolation level is refused and only what
-            # the container lacks is mounted (further down, once the holder that
-            # owns its mount namespace is known).
-            stored = live_opts if live_opts is not None else session.load_mount_options(container_name, state_fd=state_fd)
-            if stored is not None:
-                if max_isolation != bool(stored.get("isolated", False)):
-                    session.decrement(container_name, state_fd=state_fd)
-                    crit_error(
-                        f"Container '{container_name}' has an active session "
-                        f"{'with' if stored.get('isolated') else 'without'} "
-                        f"--isolated. Cannot mix isolation levels. "
+            stored = live_opts or session.load_mount_options(container_name, state_fd=state_fd) or {}
+            if stored and (
+                max_isolation != bool(stored.get("isolated")) or use_namespaces != bool(stored.get("use_namespaces"))
+            ):
+                raise NamespaceError(
+                    f"Container '{container_name}' is running with a different isolation mode. "
+                    f"Run '{PROGRAM_NAME} unmount {container_name}' first."
+                )
+            if use_namespaces:
+                holder = namespace.get_live_holder(container_name, state_fd=state_fd)
+                if holder is None or (max_isolation and not namespace.holder_is_max_isolation(container_name, state_fd=state_fd)):
+                    raise NamespaceError(
+                        f"Container '{container_name}' has no compatible namespace holder. "
                         f"Run '{PROGRAM_NAME} unmount {container_name}' first."
                     )
-                    sys.exit(1)
-                if use_namespaces != bool(stored.get("use_namespaces", False)):
-                    warn(
-                        f"Container '{container_name}' has an active session "
-                        f"{'with' if stored.get('use_namespaces') else 'without'} "
-                        f"namespace isolation (CD_USE_NS). The new session's "
-                        f"namespace mode differs and will be ignored."
-                    )
-            if use_namespaces:
-                try:
-                    holder = namespace.get_live_holder(container_name, state_fd=state_fd)
-                    if holder is None:
-                        session.decrement(container_name, state_fd=state_fd)
-                        crit_error(
-                            f"Namespace holder for '{container_name}' is not running. "
-                            f"Run '{PROGRAM_NAME} unmount {container_name}' and try again."
-                        )
-                        sys.exit(1)
-                    # Never reuse a non-chrooted holder under max isolation: it
-                    # would re-open the `chroot /proc/1/root` escape.
-                    if max_isolation and not namespace.holder_is_max_isolation(container_name, state_fd=state_fd):
-                        session.decrement(container_name, state_fd=state_fd)
-                        crit_error(
-                            f"Container '{container_name}' already has an active, "
-                            f"non-isolated session/holder. Run "
-                            f"'{PROGRAM_NAME} unmount {container_name}' first, then "
-                            f"log in again with --isolated."
-                        )
-                        sys.exit(1)
 
-                except ChrootDistroError:
-                    with contextlib.suppress(Exception):
-                        session.decrement(container_name, state_fd=state_fd)
+            rootfs_real = os.path.realpath(rootfs)
+            active_mounts = {
+                os.path.join(rootfs, os.path.relpath(target, rootfs_real)) if target.startswith(rootfs_real + os.sep)
+                else target
+                for target in mount_manager.get_active_mounts(rootfs, holder=holder)
+            }
+            retained = active_mounts.intersection(live_custom_binds)
+            host_dev = stored.get("host_dev") is not False
+            for src, dst in resolved_binds:
+                if dst in active_mounts:
+                    if dst in custom_binds and dst not in retained:
+                        warn(f"An active session already mounts {quote_path(dst)}. The requested bind was ignored.")
+                    continue
+                if any(target.startswith(dst + os.sep) for target in active_mounts):
+                    warn(f"Skipping bind at {quote_path(dst)} because it would cover a live mount.")
+                    continue
+                try:
+                    added.extend(isolation.apply_bind_mounts(
+                        rootfs, [(src, dst)], holder=holder, use_userns=has_userns, host_dev=host_dev,
+                        bind_options=resolved_bind_options, recursive_targets=tuple(recursive_targets),
+                        best_effort_sources=frozenset({src}),
+                    ))
+                except MountRollbackError:
+                    added.append(dst)
                     raise
 
-            # Mount what this session asked for and the container does not have
-            # yet. Only the missing targets are passed: safe_mount is idempotent
-            # but /dev takes the required_child path, which would mount over a
-            # live guest's /dev. No special mounts here either, since /proc,
-            # devpts and the cgroup mounts are up and re-mounting would stack
-            # them on a single-pass unmount sweep.
-            try:
-                active_mounts = set(mount_manager.get_active_mounts(rootfs, holder=holder))
-            except Exception as exc:
-                log.debug("Could not read the container's active mounts: %s", exc)
-                active_mounts = set()
-            pending = [(src, dst) for src, dst in resolved_binds if os.path.realpath(dst) not in active_mounts]
-            if pending:
-                try:
-                    isolation.apply_bind_mounts(
-                        rootfs,
-                        pending,
-                        holder=holder,
-                        use_userns=has_userns,
-                        bind_options=resolved_bind_options,
-                        best_effort_sources=bindings.best_effort_bind_sources(),
-                    )
-                except Exception as exc:
-                    # Other sessions are using these mounts, so a failure here
-                    # cannot tear the container down; the session goes on with
-                    # what it did get.
-                    warn(f"Could not add every requested mount to the running container: {exc}")
-                pending_targets = {os.path.realpath(dst) for _src, dst in pending}
-                for rslave_path in rslave_targets:
-                    if os.path.realpath(rslave_path) in pending_targets:
-                        mount_manager.make_rslave(rslave_path, holder=holder)
-            # The union is what a third session inherits.
-            session.save_mount_options(container_name, current_opts, state_fd=state_fd)
+        handle = register_session(
+            container=container_name,
+            kind="run" if run_inner is not None else "login",
+            command_argv=inner,
+            user=login_user,
+            isolated=isolated,
+            minimal=minimal,
+            detached=bool(getattr(args, "detach", False) and run_inner is not None),
+        )
+        if handle is None:
+            raise ChrootDistroError(f"Cannot reserve the mounts for container '{container_name}'.")
+        if sess_count == 1 and image_ports:
+            log_info(f"Image declares exposed ports: {quote_path(', '.join(image_ports))}")
+        current_opts["host_dev"] = host_dev
+        saved = retained.union(added)
+        current_opts["custom_binds"] = [spec for dst, spec in custom_binds.items() if dst in saved]
+        session.save_mount_options(container_name, current_opts, state_fd=state_fd)
+    except BaseException as exc:
+        if handle is not None:
+            handle.close()
+        if sess_count == 1:
+            with contextlib.suppress(Exception):
+                mount_manager.unmount_all(rootfs, holder=holder)
+            if holder is not None:
+                with contextlib.suppress(Exception):
+                    namespace.release_holder(container_name, state_fd=state_fd)
+            with contextlib.suppress(Exception):
+                namespace.clear_isolation_mode(container_name, state_fd=state_fd)
+        else:
+            for target in reversed(added):
+                with contextlib.suppress(Exception):
+                    mount_manager.safe_unmount(target, holder=holder)
+        with contextlib.suppress(Exception):
+            session.decrement(container_name, state_fd=state_fd)
+        if sess_count == 1 and isinstance(exc, NamespaceError):
+            if _can_fall_back_to_old_isolated(max_isolation, args):
+                raise _MaxIsolationFallback(str(exc)) from exc
+            crit_error(str(exc))
+            sys.exit(1)
+        raise
+    return chroot_config, child_env, holder, handle, has_userns
 
-    # Record this session for `ps`; the handle's flock tracks liveness, so
-    # keep the reference alive for the whole session.
-    _sess_handle = register_session(
-        container=container_name,
-        kind="run" if run_inner is not None else "login",
-        command_argv=inner,
-        user=login_user,
-        isolated=isolated,
-        minimal=minimal,
-        detached=bool(getattr(args, "detach", False) and run_inner is not None),
-    )
 
+def _command_login_inner_once(container_name: str, args) -> None:
+    if not container_is_installed(container_name):
+        crit_error(f"container '{container_name}' is not installed.")
+        sys.exit(1)
+    loaded = getattr(args, "_run_manifest", None)
+    manifest, image_config = loaded if loaded is not None else read_runtime_manifest(container_name)
+    image_env = runtime_env(image_config)
+    with session.lock(container_name) as state_fd:
+        chroot_config, child_env, holder, _sess_handle, has_userns = _prepare_login(
+            container_name, args, state_fd, manifest, image_config, image_env
+        )
+
+    rootfs = chroot_config.rootfs
+    run_inner = getattr(args, "_run_inner", None)
+    no_new_privs = getattr(args, "no_new_privs", False)
     if getattr(args, "detach", False) and run_inner is not None:
         _run_detached(
             container_name,

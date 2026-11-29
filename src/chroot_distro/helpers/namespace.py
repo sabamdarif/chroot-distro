@@ -373,7 +373,7 @@ def _userns_mount_probe_inner() -> bool:
     id_map = resolve_userns_map(ISOLATION_TIER_USERNS)
     try:
         holder_pid = create_holder_process(flags, id_map=id_map).holder
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, MountError):
         log.debug("userns smoke test: holder creation failed", exc_info=True)
         return False
     try:
@@ -700,12 +700,17 @@ class NamespaceHolder:
     def do_umount(self, target: str, *, lazy: bool = False, force: bool = False) -> None:
         """Unmount target inside this holder's namespaces."""
         flags = self._live_ns_flags()
+        if not flags & CLONE_NEWNS:
+            raise MountError(f"Cannot unmount {target}: holder has no mount namespace")
         child_pid = os.fork()
         if child_pid == 0:
             try:
                 from chroot_distro.syscalls.nsenter import enter_namespaces
 
                 enter_namespaces(self.pid, flags)
+            except BaseException:
+                os._exit(1)
+            try:
                 native_umount(target, lazy=lazy, force=force)
                 os._exit(0)
             except Exception:
@@ -718,7 +723,7 @@ class NamespaceHolder:
                 os._exit(1)
 
         _, status = os.waitpid(child_pid, 0)
-        if os.WIFEXITED(status) and os.WEXITSTATUS(status) != 0:
+        if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
             raise MountError(f"Unmount {target} failed in namespace")
 
     def do_mount_filesystem(
@@ -805,7 +810,7 @@ class NamespaceHolder:
                 os._exit(1)
 
         _, status = os.waitpid(child_pid, 0)
-        if os.WIFEXITED(status) and os.WEXITSTATUS(status) != 0:
+        if not os.WIFEXITED(status) or os.WEXITSTATUS(status) != 0:
             raise OSError(f"set_propagation({target}, {propagation:#x}) failed in namespace")
 
 
@@ -976,7 +981,7 @@ def _spawn_holder(
             id_map=id_map,
             idmap_tree_fd=idmap_tree_fd,
         )
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, MountError):
         if idmap_tree_fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(idmap_tree_fd)
@@ -1028,9 +1033,9 @@ def release_holder(container_name: str, *, state_fd: int | None = None) -> None:
 def make_mount_private(holder: NamespaceHolder) -> bool:
     """Set mount propagation private inside the holder's mount namespace.
 
-    Falls back through rprivate, private, then rslave.
+    Fall back from recursive private to recursive slave.
     """
-    for propagation in (MS_REC | MS_PRIVATE, MS_PRIVATE, MS_REC | MS_SLAVE):
+    for propagation in (MS_REC | MS_PRIVATE, MS_REC | MS_SLAVE):
         try:
             holder.do_set_propagation("/", propagation)
             return True

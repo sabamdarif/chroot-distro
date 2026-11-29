@@ -40,6 +40,7 @@ def session_setup(tmp_path, monkeypatch):
     (rootfs / "bin" / "sh").touch(mode=0o755)
     monkeypatch.setattr(paths, "CONTAINERS_DIR", str(rootfs.parent.parent))
     monkeypatch.setattr(paths, "RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(paths, "SESSIONS_DIR", str(tmp_path / "sessions"))
     monkeypatch.setattr(paths, "IS_TERMUX", False)
     monkeypatch.setattr(login, "IS_TERMUX", False)
     monkeypatch.setattr(login, "detect_nvidia_gpu", Mock(return_value=False))
@@ -49,16 +50,15 @@ def session_setup(tmp_path, monkeypatch):
     monkeypatch.setattr(
         login.isolation, "probe_isolation", Mock(return_value=SimpleNamespace(missing_mandatory=False, has_userns=False))
     )
-    monkeypatch.setattr(login.isolation, "apply_bind_mounts", Mock())
+    monkeypatch.setattr(login.isolation, "apply_bind_mounts", Mock(return_value=[]))
     monkeypatch.setattr(login.isolation, "apply_special_mounts", Mock())
     monkeypatch.setattr(login.mount_manager, "get_active_mounts", Mock(return_value=[]))
     monkeypatch.setattr(login.mount_manager, "ensure_rootfs_exec", Mock())
-    monkeypatch.setattr(login.mount_manager, "make_rslave", Mock())
     monkeypatch.setattr(login.mount_manager, "unmount_all", Mock())
     monkeypatch.setattr(login.session, "get_active_chroot_pids", Mock(return_value=[]))
     monkeypatch.setattr(login, "_ensure_guest_arch_runnable", Mock())
     monkeypatch.setattr(login, "_reap_session_processes", Mock(return_value=[]))
-    monkeypatch.setattr(login, "register_session", Mock(return_value=None))
+    monkeypatch.setattr(login, "register_session", Mock(return_value=Mock()))
     monkeypatch.setattr(login, "chroot_and_run", Mock(return_value=SimpleNamespace(returncode=0)))
     monkeypatch.setattr(login, "enter_and_run_with_pty", Mock(return_value=0))
     args, unknown = build_parser().parse_known_args(["login", "demo", "--", "/bin/sh"])
@@ -120,6 +120,7 @@ def test_first_session_prepares_image_volume_before_mounts(session_setup, monkey
 
     def mounted(*args, **kwargs):
         assert volume.is_dir()
+        return []
 
     login.mount_manager.unmount_all.side_effect = unmount
     login.mount_manager.ensure_rootfs_exec.side_effect = mounted
@@ -162,6 +163,7 @@ def test_login_termux_cache_setup(session_setup, monkeypatch, termux_host, dist_
 
     def mount(*args, **kwargs):
         assert cache.is_dir() == prepare_cache
+        return []
 
     login.isolation.apply_bind_mounts.side_effect = mount
     login._command_login_inner_once("demo", args)
@@ -304,6 +306,65 @@ def test_joining_session_preserves_live_session(session_setup, monkeypatch):
     login.mount_manager.unmount_all.assert_not_called()
     login.namespace.release_holder.assert_not_called()
     login._prepare_guest_directories.assert_not_called()
+
+
+def test_starting_peer_reserves_mounts_before_guest_entry(session_setup, monkeypatch):
+    from chroot_distro.helpers.session_registry import register_session
+
+    login, args, data = session_setup
+    data.mkdir(parents=True)
+    (data / "sessions").write_text("1")
+    peer = register_session(container="demo", kind="login", command_argv=["/bin/sh"], user="root")
+    assert peer is not None
+
+    def run_guest(*args, **kwargs):
+        assert (data / "sessions").read_text() == "2"
+        return SimpleNamespace(returncode=0)
+
+    login.chroot_and_run.side_effect = run_guest
+    try:
+        login._command_login_inner_once("demo", args)
+        assert (data / "sessions").read_text() == "1"
+        login.mount_manager.unmount_all.assert_not_called()
+        login._reap_session_processes.assert_not_called()
+    finally:
+        peer.close()
+
+
+def test_join_persists_only_successful_binds_without_covering_live_children(session_setup, tmp_path):
+    login, args, data = session_setup
+    root = Path(login.container_rootfs("demo"))
+    data.mkdir(parents=True)
+    (data / "sessions").write_text("1")
+    login.session.get_active_chroot_pids.return_value = [123]
+    login.mount_manager.get_active_mounts.return_value = [str(root / "parent" / "child")]
+    args.bind = [f"{tmp_path}:/parent", f"{tmp_path}:/new:ro", f"{tmp_path}:/skipped:ro"]
+
+    def mount(rootfs, pairs, **kwargs):
+        assert len(pairs) == 1
+        _, dst = pairs[0]
+        assert dst != str(root / "parent")
+        return [dst] if dst == str(root / "new") else []
+
+    login.isolation.apply_bind_mounts.side_effect = mount
+    login._command_login_inner_once("demo", args)
+
+    state = json.loads((data / "mount_opts.json").read_text())
+    assert state["custom_binds"] == [f"{tmp_path}:/new:ro"]
+    login.mount_manager.unmount_all.assert_not_called()
+
+
+def test_registration_failure_unwinds_first_session_before_launch(session_setup):
+    from chroot_distro.exceptions import ChrootDistroError
+
+    login, args, data = session_setup
+    login.register_session.return_value = None
+    with pytest.raises(ChrootDistroError, match="reserve the mounts"):
+        login._command_login_inner_once("demo", args)
+    assert (data / "sessions").read_text() == "0"
+    assert not (data / "mount_opts.json").exists()
+    assert login.mount_manager.unmount_all.call_count == 2
+    login.chroot_and_run.assert_not_called()
 
 
 @pytest.mark.parametrize("namespaced", [False, True])
@@ -1005,8 +1066,7 @@ def test_ensure_rootfs_exec_skips_when_suid_and_exec_present(tmp_path, monkeypat
     assert calls == []
 
 
-@pytest.mark.parametrize("termux", [False, True])
-def test_ensure_rootfs_exec_binds_rootfs_and_release_removes_it(tmp_path, monkeypatch, termux):
+def test_ensure_rootfs_exec_binds_rootfs_and_release_removes_it(tmp_path, monkeypatch):
     from chroot_distro.helpers import mount_manager
     from chroot_distro.syscalls.mount import MS_BIND, MS_NOEXEC, MS_NOSUID, MS_RELATIME, MS_REMOUNT, MS_SLAVE
 
@@ -1027,9 +1087,8 @@ def test_ensure_rootfs_exec_binds_rootfs_and_release_removes_it(tmp_path, monkey
         opened.append(True)
         return original_open(path)
 
-    monkeypatch.setattr(mount_manager, "is_mounted", lambda _target, holder=None: mounted["value"])
+    monkeypatch.setattr(mount_manager, "_rootfs_mount", lambda path, **kwargs: object() if mounted["value"] else None)
     monkeypatch.setattr(mount_manager, "native_mount", fake_native_mount)
-    monkeypatch.setattr(mount_manager, "IS_TERMUX", termux)
     monkeypatch.setattr(mount_manager, "set_propagation", lambda _target, flags: calls.append(flags))
     monkeypatch.setattr(mount_manager.mount_targets, "open_rootfs_fd", fake_open_rootfs)
     monkeypatch.setattr(
@@ -1043,7 +1102,7 @@ def test_ensure_rootfs_exec_binds_rootfs_and_release_removes_it(tmp_path, monkey
     assert marker.exists()
     assert len(opened) == 2, "the remount must re-resolve the rootfs after the bind"
     assert calls[0] == MS_BIND
-    assert calls[1:-1] == ([MS_SLAVE] if termux else [])
+    assert calls[1:-1] == [MS_SLAVE]
     assert calls[-1] & MS_REMOUNT
     assert not calls[-1] & MS_NOSUID
     assert not calls[-1] & MS_NOEXEC
@@ -1868,37 +1927,6 @@ def test_inject_env_profile_uses_guest_prefix(profile_root):
         guest_prefix=TERMUX_PREFIX,
     )
     assert "export PATH='/opt/bin'" in (profile_d / "chroot-profile.sh").read_text()
-
-
-def test_merge_bind_specs_unions_and_keeps_live_claim():
-    from chroot_distro.commands.login.bindings import merge_bind_specs
-
-    # A live spec stays as it is, a new destination is appended, an exact
-    # duplicate is not repeated, and a clash on the destination is dropped.
-    merged, dropped = merge_bind_specs(
-        ["/host/a:/mnt/a:ro", "/host/b:/mnt/b"],
-        ["/host/b:/mnt/b", "/host/c:/mnt/c", "/other:/mnt/a"],
-    )
-    assert merged == ["/host/a:/mnt/a:ro", "/host/b:/mnt/b", "/host/c:/mnt/c"]
-    assert dropped == ["/other:/mnt/a"]
-
-
-def test_merge_bind_specs_normalizes_destinations():
-    from chroot_distro.commands.login.bindings import merge_bind_specs
-
-    merged, dropped = merge_bind_specs(["/host/a:/mnt/a"], ["/other:/mnt/a/"])
-    assert merged == ["/host/a:/mnt/a"]
-    assert dropped == ["/other:/mnt/a/"]
-
-
-def test_merge_bind_specs_keeps_own_last_wins_within_one_session():
-    from chroot_distro.commands.login.bindings import merge_bind_specs
-
-    # get_bindings resolves an own-vs-own clash by letting the last one win, so
-    # both specs must survive the merge.
-    merged, dropped = merge_bind_specs([], ["/one:/mnt/a", "/two:/mnt/a"])
-    assert merged == ["/one:/mnt/a", "/two:/mnt/a"]
-    assert dropped == []
 
 
 def test_persistable_env_skips_secrets_and_malformed_names():

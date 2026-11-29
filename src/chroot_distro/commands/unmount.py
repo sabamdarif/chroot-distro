@@ -86,18 +86,13 @@ def command_unmount(args) -> None:
         holder = namespace.get_live_holder(container_name)
 
         log_info("Unmounting active mount points under rootfs...")
-        try:
-            mount_manager.unmount_all(rootfs_dir, holder=holder)
-        except Exception as e:
-            crit_error(f"Failed to unmount: {e}")
-            sys.exit(1)
-
+        mount_error = None
         if holder is not None:
+            try:
+                mount_manager.unmount_all(rootfs_dir, holder=holder)
+            except Exception as e:
+                mount_error = e
             namespace.release_holder(container_name)
-            holder = None
-
-        # A holder killed from outside leaves its mode file behind, so this
-        # cannot sit inside the holder gate above.
         namespace.clear_isolation_mode(container_name)
 
         # Termux: mounts made by an earlier `su --mount-master` live in the
@@ -107,11 +102,20 @@ def command_unmount(args) -> None:
             log_info("Cleaning stale container mounts in other mount namespaces...")
             mount_manager.deep_clean_container_mounts(container_name)
 
-        remaining_mounts = mount_manager.get_active_mounts(rootfs_dir)
+        try:
+            mount_manager.unmount_all(rootfs_dir, holder=None)
+        except Exception as e:
+            mount_error = e
+
+        if mount_error is not None:
+            crit_error(f"Failed to unmount: {mount_error}")
+            failed = True
+
+        remaining_mounts = mount_manager.get_active_mounts(rootfs_dir, include_root=True)
         if remaining_mounts:
             warn(f"Some active mounts remain: {remaining_mounts}")
             failed = True
-        else:
+        elif not failed:
             log_info(f"Container '{container_name}' successfully unmounted.")
 
     if failed:
