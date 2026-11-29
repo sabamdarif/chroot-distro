@@ -23,10 +23,14 @@ there would ride the exec into the guest. A failed drop is a warning string, not
 an exception: a container that will not start is worse than one running with a
 capability the kernel refused to remove. `CD_NO_CAP_DROP=1` skips the whole
 thing, for a guest program that needs the full set.
+
+`mkdir_as` keeps host DAC capabilities in a fork that only creates one
+directory. Linux sets its owner at creation, before the name can be replaced.
 """
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 
@@ -48,8 +52,12 @@ from chroot_distro.syscalls._constants import (
     PR_CAP_AMBIENT,
     PR_CAP_AMBIENT_CLEAR_ALL,
     PR_CAPBSET_DROP,
+    PR_GET_SECUREBITS,
+    PR_SET_DUMPABLE,
+    PR_SET_SECUREBITS,
+    SECBIT_NO_SETUID_FIXUP,
 )
-from chroot_distro.syscalls._libc import libc_prctl
+from chroot_distro.syscalls._libc import check_syscall, libc_prctl
 
 log = logging.getLogger(__name__)
 
@@ -177,3 +185,32 @@ def clear_ambient_caps() -> None:
         libc_prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL)
     except OSError as exc:
         log.debug("ambient capability clear unavailable: %s", exc)
+
+
+def mkdir_as(parent_fd: int, name: str, mode: int, uid: int, gid: int) -> None:
+    """Create one directory under a pinned parent using the selected IDs."""
+    if (uid, gid) == (os.geteuid(), os.getegid()):
+        os.mkdir(name, mode, dir_fd=parent_fd)
+        return
+
+    pid = os.fork()
+    if pid == 0:
+        try:
+            bits = libc_prctl(PR_GET_SECUREBITS)
+            check_syscall(bits, "prctl")
+            if not bits & SECBIT_NO_SETUID_FIXUP:
+                check_syscall(libc_prctl(PR_SET_SECUREBITS, bits | SECBIT_NO_SETUID_FIXUP), "prctl")
+            os.setegid(gid)
+            os.seteuid(uid)
+            check_syscall(libc_prctl(PR_SET_DUMPABLE, 0), "prctl")
+            os.mkdir(name, mode, dir_fd=parent_fd)
+        except OSError as exc:
+            os._exit(exc.errno or errno.EIO)
+        except BaseException:
+            os._exit(errno.EIO)
+        os._exit(0)
+
+    _, status = os.waitpid(pid, 0)
+    if status:
+        error = os.WEXITSTATUS(status) if os.WIFEXITED(status) else errno.EIO
+        raise OSError(error, os.strerror(error), name)

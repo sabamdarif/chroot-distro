@@ -38,9 +38,8 @@ A guest path that already holds something is left alone, since a parent bind or
 the image's own package may provide it, but a zero-byte one is this program's own
 leftover: `mount_manager` creates an empty file as a bind target and the unmount
 leaves it, so treating that as the image's library would starve every session
-after the first. `run_ldconfig_in_chroot` runs the *guest's* own `ldconfig`
-through `chroot_and_run` to refresh its cache after the binds, and stays
-non-fatal: an image without one simply keeps whatever cache it had.
+after the first. The native binds preserve the host's soname aliases.
+WSL sessions add the bound directory to the guest loader search path.
 """
 
 from __future__ import annotations
@@ -56,9 +55,10 @@ from collections.abc import Iterator
 from chroot_distro import dirfd
 from chroot_distro.atomic import atomic_write
 from chroot_distro.helpers.tar_extract import safe_resolve_parts_at
-from chroot_distro.syscalls.chroot import chroot_and_run
 
 log = logging.getLogger(__name__)
+
+WSL_LIB_ROOT = "/usr/lib/wsl"
 
 
 def is_wsl() -> bool:
@@ -84,7 +84,7 @@ def detect_nvidia_gpu() -> bool:
         return True
 
     if os.path.exists("/dev/dxg"):
-        wsl_lib = "/usr/lib/wsl/lib"
+        wsl_lib = f"{WSL_LIB_ROOT}/lib"
         if os.path.isdir(wsl_lib) and any(f.startswith(("libcuda", "libnvidia")) for f in os.listdir(wsl_lib)):
             log.debug("NVIDIA detected: /dev/dxg + WSL libs present")
             return True
@@ -370,11 +370,10 @@ def find_wsl_libraries(rootfs: str) -> list[tuple[str, str]]:
     and driver directories under ``/usr/lib/wsl/drivers/``. We bind the
     entire ``/usr/lib/wsl`` directory so both are accessible.
     """
-    wsl_root = "/usr/lib/wsl"
-    if not os.path.isdir(wsl_root):
+    if not os.path.isdir(WSL_LIB_ROOT):
         return []
 
-    return [(wsl_root, wsl_root)]
+    return [(WSL_LIB_ROOT, WSL_LIB_ROOT)]
 
 
 def find_nvidia_configs() -> list[tuple[str, str]]:
@@ -479,42 +478,12 @@ def setup_ldconfig_for_wsl(root_fd: int) -> None:
             if dirfd.exists_at(parent_fd, "wsl-nvidia.conf"):
                 return
             with atomic_write("wsl-nvidia.conf", dir_fd=parent_fd, mode=0o644, replace=False) as f:
-                f.write("/usr/lib/wsl/lib\n")
+                f.write(f"{WSL_LIB_ROOT}/lib\n")
         log.debug("Created guest WSL NVIDIA ldconfig configuration")
     except FileExistsError:
         pass
     except OSError as e:
         log.debug("Failed to create WSL ldconfig config: %s", e)
-
-
-def run_ldconfig_in_chroot(rootfs: str) -> None:
-    """Run ``ldconfig`` inside the chroot to refresh the shared library cache.
-
-    Non-fatal: logs on failure but does not raise.
-    """
-    for guest_path in ("/sbin/ldconfig", "/usr/sbin/ldconfig"):
-        if os.path.isfile(os.path.join(rootfs, guest_path.lstrip("/"))):
-            break
-    else:
-        log.debug("ldconfig not found in chroot, skipping cache refresh")
-        return
-
-    try:
-        result = chroot_and_run(
-            rootfs,
-            [guest_path],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-    except OSError as e:
-        log.debug("ldconfig execution error: %s", e)
-        return
-
-    if result.returncode == 0:
-        log.debug("ldconfig refreshed successfully in chroot")
-    else:
-        log.debug("ldconfig failed: %s", str(result.stderr).strip())
 
 
 def get_nvidia_integration(

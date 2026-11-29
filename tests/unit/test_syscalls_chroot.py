@@ -292,6 +292,25 @@ def test_pty_relay_escalates_only_while_child_is_alive(monkeypatch, master_close
     escalation.assert_called_once_with()
 
 
+def test_pty_copy_loop_host_eof_drains_ready_output_and_returns(monkeypatch):
+    reads = iter(((0, b""), (8, b"last output")))
+    select_mock = Mock(return_value=([0, 8], [], []))
+    monkeypatch.setattr(chroot.select, "select", select_mock)
+    monkeypatch.setattr(chroot.sys, "__stdout__", object())
+
+    def read(fd, size):
+        expected, data = next(reads)
+        assert fd == expected
+        return data
+
+    written = []
+    monkeypatch.setattr(os, "read", read)
+    monkeypatch.setattr(os, "write", lambda fd, data: written.append((fd, bytes(data))) or len(data))
+    assert chroot._pty_copy_loop(8, lambda: False) is None
+    select_mock.assert_called_once()
+    assert written == [(1, b"last output")]
+
+
 def test_pty_copy_loop_relays_master_output_while_child_alive(monkeypatch):
     master, slave = os.openpty()
     os.write(slave, b"\xffhello")

@@ -5,7 +5,7 @@
 A namespace is joined by opening `/proc/<pid>/ns/<name>` and handing that
 descriptor to setns(2). The whole of nsenter(1) this program needs is here, in
 three shapes: `enter_namespaces` moves the current process, `enter_and_run_with_pty`
-forks and execs a command on a pty, and `call_in_namespaces` forks and runs a
+supervises a foreground command, and `call_in_namespaces` forks and runs a
 *Python* callable, which is what most callers actually want, since the work is a
 handful of syscalls and the only reason to leave this process was to be somewhere
 else when they run.
@@ -32,7 +32,6 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
-import signal
 import typing
 
 from chroot_distro.syscalls._constants import (
@@ -341,86 +340,27 @@ def enter_and_run_with_pty(
 
     Returns the child's exit code (0-255).
     """
-    from chroot_distro.syscalls.chroot import (
-        _RELAY_SIGNALS,
-        _close_fds_above,
-        _copy_terminal_size,
-        _pty_relay,
-        _report_guest_launch_failure,
-        _setup_child_pty,
-        _try_exec,
-        _wait_for_child_with_signals,
-    )
+    from chroot_distro.syscalls.chroot import _set_no_new_privs, _try_exec, should_set_no_new_privs
+    from chroot_distro.syscalls.foreground import run_foreground
+    from chroot_distro.syscalls.seccomp import install_guest_filter
 
-    use_pty = os.isatty(0)
-    supervise = fork_for_pid and bool(namespaces & CLONE_NEWPID)
-    master_fd = slave_fd = -1
+    join_pid = fork_for_pid and bool(namespaces & CLONE_NEWPID)
+    worker_flags = namespaces & ~CLONE_NEWPID if join_pid else namespaces
 
-    if use_pty:
-        master_fd, slave_fd = os.openpty()
-        _copy_terminal_size(0, master_fd)
+    def _enter_pid() -> None:
+        enter_namespaces(target_pid, CLONE_NEWPID, regain_ids=False)
 
-    try:
-        child_pid = os.fork()
-    except BaseException:
-        if use_pty:
-            os.close(master_fd)
-            os.close(slave_fd)
-        raise
+    def _launch() -> None:
+        # The chroot path can require the host UID until the chroot completes.
+        enter_namespaces(target_pid, worker_flags, regain_ids=False)
+        if drop_caps:
+            drop_bounding_caps()
+            clear_ambient_caps()
+        if should_set_no_new_privs():
+            _set_no_new_privs()
+        install_guest_filter()
+        if setup is not None:
+            setup()
+        _try_exec(command, env if env is not None else dict(os.environ))
 
-    if child_pid == 0:
-        # --- Child ---
-        try:
-            if supervise:
-                os.setsid()
-            _close_fds_above((master_fd, slave_fd) if use_pty else ())
-
-            # Regaining the mapped id is the setup's job (enter_chroot does it
-            # after the chroot): doing it here would re-assert a subordinate
-            # id before the setup's chroot, whose path it may not be able to
-            # traverse.
-            enter_namespaces(target_pid, namespaces, regain_ids=False)
-
-            if supervise:
-                previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _RELAY_SIGNALS)
-                inner_pid = os.fork()
-                if inner_pid != 0:
-                    if use_pty:
-                        os.close(master_fd)
-                        os.close(slave_fd)
-                    os._exit(_wait_for_child_with_signals(inner_pid, restore_sigmask=previous_mask))
-                signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-
-            if use_pty:
-                _setup_child_pty(master_fd, slave_fd)
-            else:
-                os.setsid()
-
-            # Drop dangerous capabilities when no user namespace is
-            # providing capability scoping. The no-new-privs prctl is
-            # environment-gated here because the setup callable's chroot runs
-            # after this and cannot rely on still being privileged.
-            if drop_caps:
-                drop_bounding_caps()
-                clear_ambient_caps()
-            from chroot_distro.syscalls.chroot import _set_no_new_privs, should_set_no_new_privs
-
-            if should_set_no_new_privs():
-                _set_no_new_privs()
-            from chroot_distro.syscalls.seccomp import install_guest_filter
-
-            install_guest_filter()
-
-            if setup is not None:
-                setup()
-
-            _try_exec(command, env if env is not None else dict(os.environ))
-        except BaseException as exc:
-            _report_guest_launch_failure(exc)
-            os._exit(127)
-
-    # --- Parent ---
-    if use_pty:
-        os.close(slave_fd)
-        return _pty_relay(master_fd, child_pid, escalate=escalate, supervised=supervise)
-    return _wait_for_child_with_signals(child_pid, escalate=escalate, supervised=supervise)
+    return run_foreground(_launch, enter_pid_namespace=_enter_pid if join_pid else None, escalate=escalate)

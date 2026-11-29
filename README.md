@@ -200,9 +200,12 @@ entry with a mode 0600 file; hostname updates skip hardlinked or non-regular
 files. Missing directories are left alone.
 
 When stdin is a terminal, `login` forwards guest terminal output to stdout.
-An unexpected terminal closure sends SIGHUP to the guest command. If the
-command stays alive after the grace period, the launcher kills its process
-group. An output failure returns status 1 after the guest wait and cleanup.
+An unexpected terminal closure sends SIGHUP to the guest command and its
+process group. After a grace period, the launcher kills a command that is
+still running. It also stops descendants left behind when the foreground
+command exits, including those in a separate session. Other foreground and
+detached sessions keep running. An output failure returns status 1 after
+the guest wait and cleanup.
 
 ```sh
 chroot-distro login ubuntu
@@ -259,17 +262,20 @@ On rooted Android, `login` and `run` prepare the app cache for Termux guests unl
 A second `login` to a busy container joins the running session and adds whatever extra `--bind`/`--shared-*`/`--env` it asks for, so no `unmount` is needed to bring a folder in. Conflicting `--bind` destinations are ignored with a warning; `--isolated` and `CD_USE_NS` cannot be turned on for a container that is already running.
 
 Login can create a missing home, and the first `login` or `run` can create
-missing image volume directories before session mounts. Creation requires an
-existing parent on the installed rootfs mount and a matching owner and group
-for the new directory. Include other required directories in the image or
-supply them through a bind mount.
+missing image volume directories before session mounts. Creation stays on
+the installed rootfs mount. Missing home parents are created with mode 0755
+subject to the umask. Image volumes require an existing parent. The new home
+or volume belongs to the selected user, with the group set by the filesystem's
+inheritance rules.
 
 GPU acceleration needs no flag on regular Linux: AMD/Intel render nodes (`/dev/dri/*`) and a host NVIDIA driver's devices, libraries and tools are bound in automatically. On Termux `login` binds no GPU nodes.
 
-On WSL, missing guest loader configuration for `/usr/lib/wsl/lib` is created automatically. Existing configuration is kept.
-When namespace isolation is requested, chroot-distro skips the automatic
-NVIDIA loader cache refresh. If the guest needs a refresh, run it from inside
-the guest session.
+On WSL, automatic NVIDIA bindings add `/usr/lib/wsl/lib` to the guest loader
+search path and create missing guest loader configuration for that directory.
+An explicit `LD_LIBRARY_PATH` override takes precedence. Programs that run
+with secure execution use the guest's loader configuration and cache.
+If the guest needs a loader cache refresh, run `ldconfig` from inside that
+session.
 
 ### run
 

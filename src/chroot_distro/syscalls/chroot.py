@@ -4,9 +4,8 @@
 
 Three entry points, differing only in what the caller wants back.
 `enter_chroot` acts on the *current* process, so the caller is one that is about
-to exec or exit; `chroot_and_run` forks first and returns the child's exit code or
-its captured output, leaving the parent free to decrement the session count and
-tear the mounts down.
+to exec or exit. `chroot_and_run` supervises a foreground command or forks one
+with captured output, leaving the parent free to tear the mounts down.
 `spawn_detached` forks a child meant to outlive this process.
 
 The foreground PTY relay writes guest bytes to fd 1. It restores the terminal
@@ -327,84 +326,56 @@ def chroot_and_run(
     """
     import subprocess
 
-    stdout_r = stdout_w = stderr_r = stderr_w = -1
-    use_pty = not capture_output and os.isatty(0)
-    master_fd = slave_fd = -1
+    def _launch() -> None:
+        enter_chroot(
+            rootfs,
+            uid=uid,
+            gid=gid,
+            groups=groups,
+            workdir=workdir,
+            fallback_workdir=fallback_workdir,
+            drop_caps=drop_caps,
+            no_new_privs=no_new_privs,
+        )
+        _try_exec(command, env if env is not None else dict(os.environ))
 
-    if capture_output:
-        stdout_r, stdout_w = os.pipe()
-        stderr_r, stderr_w = os.pipe()
-    elif use_pty:
-        master_fd, slave_fd = os.openpty()
-        _copy_terminal_size(0, master_fd)
+    if not capture_output:
+        from chroot_distro.syscalls.foreground import run_foreground
 
+        returncode = run_foreground(_launch, timeout=timeout, escalate=escalate)
+        return subprocess.CompletedProcess(args=command, returncode=returncode)
+
+    stdout_r, stdout_w = os.pipe()
+    stderr_r, stderr_w = os.pipe()
     try:
         child_pid = os.fork()
     except BaseException:
-        for fd in (stdout_r, stdout_w, stderr_r, stderr_w, master_fd, slave_fd):
-            if fd >= 0:
-                os.close(fd)
+        for fd in (stdout_r, stdout_w, stderr_r, stderr_w):
+            os.close(fd)
         raise
 
     if child_pid == 0:
-        # --- Child process ---
         try:
-            if not use_pty:
-                os.setsid()
-            if capture_output:
-                os.close(stdout_r)
-                os.close(stderr_r)
-                os.dup2(stdout_w, 1)
-                os.dup2(stderr_w, 2)
-                os.close(stdout_w)
-                os.close(stderr_w)
-            elif use_pty:
-                _setup_child_pty(master_fd, slave_fd)
-
+            os.setsid()
+            os.close(stdout_r)
+            os.close(stderr_r)
+            os.dup2(stdout_w, 1)
+            os.dup2(stderr_w, 2)
+            os.close(stdout_w)
+            os.close(stderr_w)
             _close_fds_above(())
-
-            # drop_caps drops the bounding set when no user namespace is
-            # providing capability scoping.
-            enter_chroot(
-                rootfs,
-                uid=uid,
-                gid=gid,
-                groups=groups,
-                workdir=workdir,
-                fallback_workdir=fallback_workdir,
-                drop_caps=drop_caps,
-                no_new_privs=no_new_privs,
-            )
-
-            # The guest environment replaces this process's only after the
-            # CD_* switches in enter_chroot have been read: the guest env
-            # deliberately carries none of them.
-            if env is not None:
-                os.environ.clear()
-                os.environ.update(env)
-
-            _try_exec(command, dict(os.environ))
+            _launch()
         except Exception as exc:
             _report_guest_launch_failure(exc)
-            os._exit(127)
+        os._exit(127)
 
-    # --- Parent process ---
-    stdout_data = b""
-    stderr_data = b""
-
-    if capture_output:
-        os.close(stdout_w)
-        os.close(stderr_w)
-        stdout_data = _read_all(stdout_r)
-        stderr_data = _read_all(stderr_r)
-        os.close(stdout_r)
-        os.close(stderr_r)
-        returncode = _wait_for_child_with_signals(child_pid, timeout=timeout, escalate=escalate)
-    elif use_pty:
-        os.close(slave_fd)
-        returncode = _pty_relay(master_fd, child_pid, timeout=timeout, escalate=escalate)
-    else:
-        returncode = _wait_for_child_with_signals(child_pid, timeout=timeout, escalate=escalate)
+    os.close(stdout_w)
+    os.close(stderr_w)
+    stdout_data = _read_all(stdout_r)
+    stderr_data = _read_all(stderr_r)
+    os.close(stdout_r)
+    os.close(stderr_r)
+    returncode = _wait_for_child_with_signals(child_pid, timeout=timeout, escalate=escalate)
 
     if text:
         stdout_out: str | bytes = stdout_data.decode("utf-8", errors="replace")
@@ -416,8 +387,8 @@ def chroot_and_run(
     return subprocess.CompletedProcess(
         args=command,
         returncode=returncode,
-        stdout=stdout_out if capture_output else None,
-        stderr=stderr_out if capture_output else None,
+        stdout=stdout_out,
+        stderr=stderr_out,
     )
 
 
@@ -583,6 +554,7 @@ def _pty_relay(
     timeout: int | None = None,
     escalate: typing.Callable[[], None] | None = None,
     supervised: bool = False,
+    restore_sigmask: typing.Iterable[int] | None = None,
 ) -> int:
     """Relay data between the original terminal and the PTY master.
 
@@ -617,7 +589,7 @@ def _pty_relay(
             deferred_signals.append(signum)
         elif signum == signal.SIGTSTP:
             if terminal_active:
-                if exit_code is None:
+                if exit_code is None and not supervised:
                     with contextlib.suppress(ProcessLookupError):
                         os.kill(child_pid, signum)
                 signal.signal(signal.SIGTSTP, signal.SIG_DFL)
@@ -656,6 +628,8 @@ def _pty_relay(
             with contextlib.suppress(termios.error, OSError):
                 old_attrs = termios.tcgetattr(0)
                 tty.setraw(0)
+            if restore_sigmask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, restore_sigmask)
             output_error = _pty_copy_loop(master_fd, _poll_child)
         finally:
             terminal_active = False
@@ -693,8 +667,8 @@ def _pty_copy_loop(
     Return any stdout write error. A missing original stdout can leave fd 1
     available for another file.
 
-    Exits when the master reaches EOF *or* when the child has exited and its
-    pty has gone quiet. The child check matters because a GUI session
+    Exits after the host tty or master closes, or when the child has exited
+    and its PTY has gone quiet. The child check matters because a GUI session
     (``dbus-launch startxfce4``) leaves the window-manager and panel processes
     holding the pty slave open after the login shell has exited: without it the
     relay would wait for an EOF that never comes, and the session could not be
@@ -720,13 +694,14 @@ def _pty_copy_loop(
             child_dead = poll_child()
             if child_dead and 0 in fds:
                 fds.remove(0)
+        host_input_closed = False
         if 0 in fds and 0 in rfds:
             try:
                 data = os.read(0, 4096)
             except OSError:
                 data = b""
             if not data:
-                fds.remove(0)
+                host_input_closed = True
             else:
                 try:
                     os.write(master_fd, data)
@@ -750,6 +725,8 @@ def _pty_copy_loop(
                     remaining = remaining[written:]
             except OSError as exc:
                 return exc
+        if host_input_closed:
+            break
     return None
 
 
@@ -759,7 +736,7 @@ def _wait_for_child_with_signals(
     timeout: int | None = None,
     escalate: typing.Callable[[], None] | None = None,
     supervised: bool = False,
-    restore_sigmask: set[int | signal.Signals] | None = None,
+    restore_sigmask: typing.Iterable[int] | None = None,
 ) -> int:
     """Wait for *pid* while forwarding terminal signals to the child.
 

@@ -94,7 +94,13 @@ def _mount_id(fd: int) -> int:
 
 
 def descend_at(
-    dir_fd: int, parts: Sequence[str], *, create: bool = False, mode: int | None = None, same_mount: bool = False
+    dir_fd: int,
+    parts: Sequence[str],
+    *,
+    create: bool = False,
+    mkdir_mode: int = 0o777,
+    mode: int | None = None,
+    same_mount: bool = False,
 ) -> int:
     """Open the directory *parts* names under dir_fd. Descriptor, or raises.
 
@@ -102,8 +108,8 @@ def descend_at(
     a symlink (ELOOP, or ENOTDIR for O_NOFOLLOW|O_DIRECTORY on Linux) or a
     plain file raises rather than being followed. A missing level raises
     FileNotFoundError unless create=True, which makes it with mkdirat off the
-    same validated descriptor. *mode* is applied to the leaf through its
-    descriptor.
+    same validated descriptor using *mkdir_mode*. *mode* is applied to the leaf
+    through its descriptor.
 
     *same_mount* requires each opened directory to be on the starting mount.
     Compare mount IDs before using a directory as a parent, since a bind can
@@ -129,7 +135,7 @@ def descend_at(
                 if not create:
                     raise
                 with contextlib.suppress(FileExistsError):
-                    os.mkdir(part, 0o777, dir_fd=src)
+                    os.mkdir(part, mkdir_mode, dir_fd=src)
                 nxt = opendir_at(src, part)
             if fd is not None:
                 os.close(fd)

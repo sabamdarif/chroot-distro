@@ -263,8 +263,8 @@ No container work execs a binary (see [Hard requirements](#hard-requirements)), 
 a chroot is described by a `ChrootConfig`
 (`commands/login/chroot_cmd.build_chroot_config`) and entered by
 `syscalls.chroot.enter_chroot` / `chroot_and_run` in the child itself, after
-setns(2) and the capability drop: the holder is handed a config rather than a
-command line, and `build_engine/run_step.py` forks a step the same way. The CLI
+setns(2) and the capability drop. The namespace holder stays parked, and
+`build_engine/run_step.py` forks its own steps. The CLI
 prints a replay of the parsed options and guest argv for `--get-chroot-cmd`.
 
 ### Entry point and dispatch
@@ -358,6 +358,7 @@ are the whole interface.
 | `syscalls/mount.py`             | binds, filesystem mounts, propagation changes                       |
 | `syscalls/umount.py`            | umount2(2)                                                          |
 | `syscalls/chroot.py`            | three ways to enter a chroot, plus `spawn_detached`                 |
+| `syscalls/foreground.py`        | foreground terminal signals and descendant cleanup                 |
 | `syscalls/unshare.py`           | make namespaces, and hold them open                                 |
 | `syscalls/nsenter.py`           | join namespaces with setns(2)                                       |
 | `syscalls/idmap.py`             | idmapped mounts, so no rootfs needs chowning                        |

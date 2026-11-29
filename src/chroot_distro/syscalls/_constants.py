@@ -237,6 +237,12 @@ PR_CAPBSET_DROP: int = 24
 PR_SET_PDEATHSIG: int = 1
 """Set the signal delivered when the creating thread exits."""
 
+PR_SET_DUMPABLE: int = 4
+PR_GET_SECUREBITS: int = 27
+PR_SET_SECUREBITS: int = 28
+PR_SET_CHILD_SUBREAPER: int = 36
+SECBIT_NO_SETUID_FIXUP: int = 1 << 2
+
 PR_SET_NO_NEW_PRIVS: int = 38
 """Stop setuid binaries from granting privileges on exec (runc's no_new_privileges)."""
 
