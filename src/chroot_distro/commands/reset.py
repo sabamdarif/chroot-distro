@@ -28,7 +28,7 @@ from chroot_distro.helpers.docker import InvalidReferenceError, parse_tag_refere
 from chroot_distro.locking import ContainerLock
 from chroot_distro.message import crit_error, log_info, warn
 from chroot_distro.names import require_valid_name
-from chroot_distro.paths import container_is_installed, container_manifest, container_rootfs
+from chroot_distro.paths import container_is_installed, container_manifest, container_rootfs, open_container_rootfs
 
 
 def command_reset(args) -> None:
@@ -78,6 +78,11 @@ def command_reset(args) -> None:
 
         try:
             mount_manager.ensure_no_mounts(rootfs_dir)
+            rootfs_fd = open_container_rootfs(container_name)
+            try:
+                mount_manager.refuse_rootfs_mounts(rootfs_fd)
+            finally:
+                os.close(rootfs_fd)
         except Exception as e:
             crit_error(f"Failed mount safety check: {e}")
             sys.exit(1)

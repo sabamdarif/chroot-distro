@@ -18,6 +18,7 @@ from chroot_distro.helpers import session
 def state(tmp_path, monkeypatch):
     runtime = tmp_path / "xdg" / "chroot-distro"
     monkeypatch.setattr(paths, "RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(paths, "SESSIONS_DIR", str(runtime / "sessions"))
     monkeypatch.setattr(paths, "IS_TERMUX", False)
     monkeypatch.setattr(session, "get_active_chroot_pids", lambda name: [123])
     data = runtime / "data" / "box"
@@ -206,6 +207,7 @@ def test_alias_at_platform_anchor_is_allowed(state, tmp_path, monkeypatch, termu
     monkeypatch.setattr(paths, "IS_TERMUX", termux)
     monkeypatch.setattr(paths, "TERMUX_PREFIX", str(alias))
     monkeypatch.setattr(paths, "RUNTIME_DIR", str(alias / suffix))
+    monkeypatch.setattr(paths, "SESSIONS_DIR", str(alias / suffix / "sessions"))
     assert session.increment("box") == 1
     assert (actual / suffix / "data/box/sessions").read_text() == "1"
 

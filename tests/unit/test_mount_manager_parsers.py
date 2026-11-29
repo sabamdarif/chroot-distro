@@ -1,4 +1,11 @@
+import errno
+from unittest.mock import Mock
+
+import pytest
+
+from chroot_distro.exceptions import MountError
 from chroot_distro.helpers import mount_manager as mm
+from chroot_distro.syscalls.mount import MountInfo
 
 
 # ── decode_mount_path ──────────────────────────────────────────────────────────
@@ -58,3 +65,50 @@ def test_filter_bind_options_empty_tokens_skipped():
 
 def test_filter_bind_options_only_relabel_flags():
     assert mm._filter_bind_options("z,Z") == ""
+
+
+def test_exec_marker_survives_locked_umount_and_allows_retry(tmp_path, monkeypatch):
+    root = tmp_path / "rootfs"
+    root.mkdir()
+    marker = tmp_path / ".rootfs_exec_mount"
+    marker.touch()
+    mounts = {
+        11: MountInfo(11, 1, "0:22", "/data", str(tmp_path), "rw,nosuid"),
+        12: MountInfo(12, 11, "0:22", "/data/rootfs", str(root), "rw"),
+    }
+    monkeypatch.setattr(mm, "read_mountinfo", lambda: mounts.copy())
+    unmount = Mock(side_effect=OSError(errno.EINVAL, "locked mount"))
+    monkeypatch.setattr(mm, "native_umount", unmount)
+    with pytest.raises(MountError, match="remains mounted"):
+        mm.release_rootfs_exec(str(root))
+    assert marker.exists()
+
+    def release(target):
+        assert target == str(root)
+        del mounts[12]
+
+    unmount.side_effect = release
+    mm.release_rootfs_exec(str(root))
+    assert not marker.exists()
+
+
+def test_exec_marker_does_not_authorize_unrelated_root_mount(tmp_path, monkeypatch):
+    root = tmp_path / "rootfs"
+    root.mkdir()
+    marker = tmp_path / ".rootfs_exec_mount"
+    marker.touch()
+    mounts = {12: MountInfo(12, 11, "0:22", "/", str(root), "rw")}
+    monkeypatch.setattr(mm, "read_mountinfo", lambda: mounts)
+    unmount = Mock()
+    monkeypatch.setattr(mm, "native_umount", unmount)
+    with pytest.raises(MountError, match="Cannot identify"):
+        mm.release_rootfs_exec(str(root))
+    assert marker.exists()
+    unmount.assert_not_called()
+
+
+def test_deletion_safety_check_refuses_mounted_rootfs(tmp_path, monkeypatch):
+    root = str(tmp_path / "rootfs")
+    monkeypatch.setattr(mm, "_read_proc_mounts_lines", lambda _: [f"tmpfs {root} tmpfs rw 0 0"])
+    with pytest.raises(MountError, match="Refusing to delete"):
+        mm.ensure_no_mounts(root)

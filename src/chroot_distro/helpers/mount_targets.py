@@ -32,15 +32,17 @@ import os
 import stat
 from collections.abc import Sequence
 
-from chroot_distro.exceptions import MountError, MountRefusedError
-from chroot_distro.syscalls._constants import MS_BIND, MS_RDONLY, MS_REC
+from chroot_distro.exceptions import MountError, MountRefusedError, MountRollbackError
+from chroot_distro.syscalls._constants import MS_BIND, MS_PRIVATE, MS_RDONLY, MS_REC, MS_SLAVE
 from chroot_distro.syscalls.mount import (
     _parse_and_split_mount_options,
     _parse_mount_options,
     fd_path,
     native_mount,
     remount_bind,
+    set_propagation,
 )
+from chroot_distro.syscalls.umount import native_umount
 
 log = logging.getLogger(__name__)
 
@@ -74,7 +76,7 @@ def open_rootfs_fd(rootfs: str) -> int:
     the mount lands in, so the manager cannot open it ahead of the setns.
     """
     try:
-        return os.open(rootfs, O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+        return os.open(rootfs, O_PATH | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
     except OSError as exc:
         log.debug("cannot open rootfs %s: %s", rootfs, exc)
         return -1
@@ -119,7 +121,11 @@ def resolve_mount_target(
     # would be the mount target, and a descriptor opened in another mount
     # namespace cannot be mounted onto, so the path form is kept there.
     try:
-        fd = os.dup(rootfs_fd) if rootfs_fd >= 0 and clean else os.open(rootfs, O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+        fd = (
+            os.dup(rootfs_fd)
+            if rootfs_fd >= 0 and clean
+            else os.open(rootfs, O_PATH | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        )
     except OSError as exc:
         raise MountError(f"cannot open rootfs {rootfs}: {exc}") from exc
     try:
@@ -139,7 +145,7 @@ def resolve_mount_target(
                     try:
                         stub = os.open(
                             part,
-                            os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                             0o644,
                             dir_fd=fd,
                         )
@@ -189,7 +195,7 @@ def leaf_path(fd: int) -> str | None:
         return None
 
 
-def unlink_mount_target(rootfs: str, parts: Sequence[str]) -> None:
+def unlink_mount_target(rootfs: str, parts: Sequence[str], *, rootfs_fd: int = -1) -> None:
     """Unlink the leaf *parts* names under *rootfs*, by descriptor. Best-effort.
 
     Rollback for a file stub this module made: the unlink is a second
@@ -202,7 +208,7 @@ def unlink_mount_target(rootfs: str, parts: Sequence[str]) -> None:
     parent = clean[:-1]
     leaf = clean[-1]
     try:
-        fd = resolve_mount_target(rootfs, parent, want="dir", create=False)
+        fd = resolve_mount_target(rootfs, parent, want="dir", create=False, rootfs_fd=rootfs_fd)
     except (MountError, MountRefusedError):
         return
     if fd is None:
@@ -225,6 +231,7 @@ def bind_mount_fd(
     options: str = "",
     create: bool = True,
     rootfs_fd: int = -1,
+    restrict_propagation: bool = False,
 ) -> None:
     """Bind *source* onto the target *parts* names under *rootfs*, by descriptor.
 
@@ -245,22 +252,35 @@ def bind_mount_fd(
     try:
         native_mount(source, fd_path(fd), None, bind_flags, None)
     except BaseException:
-        # Roll a stub back the way it was made: a second descriptor walk, so
-        # the unlink cannot be redirected by a name swapped in since.
         for made in created:
-            unlink_mount_target(rootfs, made)
+            unlink_mount_target(rootfs, made, rootfs_fd=rootfs_fd)
         raise
     finally:
         os.close(fd)
     extra_flags = _parse_mount_options(options)
-    if not extra_flags:
+    if not extra_flags and not restrict_propagation:
         return
     # Re-resolve: the descriptor above now names the pre-bind mount.
-    fd = resolve_mount_target(rootfs, clean, want=want, create=False, rootfs_fd=rootfs_fd)
-    if fd is None:
-        raise MountError(f"mount target /{'/'.join(clean)} does not exist")
     try:
-        remount_bind(fd_path(fd), flags=extra_flags, recursive=recursive)
+        fd = resolve_mount_target(rootfs, clean, want=want, create=False, rootfs_fd=rootfs_fd)
+        if fd is None:
+            raise MountError(f"mount target /{'/'.join(clean)} does not exist")
+    except (OSError, MountError) as exc:
+        raise MountRollbackError(f"Cannot reopen the bind at /{'/'.join(clean)}: {exc}") from exc
+    try:
+        if restrict_propagation:
+            propagation = MS_PRIVATE if recursive and extra_flags else MS_SLAVE
+            set_propagation(fd_path(fd), MS_REC | propagation)
+        if extra_flags:
+            remount_bind(fd_path(fd), flags=extra_flags, recursive=recursive)
+    except BaseException:
+        try:
+            native_umount(fd_path(fd), lazy=True)
+        except OSError as exc:
+            raise MountRollbackError(f"Cannot roll back the bind at /{'/'.join(clean)}: {exc}") from exc
+        for made in created:
+            unlink_mount_target(rootfs, made, rootfs_fd=rootfs_fd)
+        raise
     finally:
         os.close(fd)
 
@@ -372,6 +392,8 @@ def readonly_path(rootfs: str, parts: Sequence[str], rootfs_fd: int = -1) -> boo
         remount_bind(fd_path(fd), flags=MS_RDONLY)
         return True
     except OSError:
+        with contextlib.suppress(OSError):
+            native_umount(fd_path(fd), lazy=True)
         return False
     finally:
         os.close(fd)

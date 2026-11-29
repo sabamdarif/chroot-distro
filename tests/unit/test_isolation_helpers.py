@@ -85,22 +85,27 @@ def test_bind_is_recursive_userns_pseudo():
 
 
 def test_termux_parent_bind_stops_propagation_before_child_mounts(tmp_path, monkeypatch):
+    from chroot_distro.helpers import mount_targets
+
     data = tmp_path / "data"
     rootfs = data / "rootfs"
     guest_data = rootfs / "data"
     guest_data.mkdir(parents=True)
-    sources = [(str(data), str(guest_data)), ("/system", str(guest_data / "system"))]
+    host_system = tmp_path / "system"
+    host_system.mkdir()
+    sources = [(str(data), str(guest_data)), (str(host_system), str(guest_data / "system"))]
     calls = []
     monkeypatch.setattr(isolation, "IS_TERMUX", True)
-    monkeypatch.setattr(isolation.mount_manager, "safe_mount", lambda src, dst, **kw: calls.append(("bind", dst)))
-    monkeypatch.setattr(isolation.mount_manager, "set_propagation", lambda target, flags: calls.append(("slave", flags)))
+    monkeypatch.setattr(mount_targets, "native_mount", lambda src, dst, *args: calls.append(("bind", os.readlink(dst))))
+    monkeypatch.setattr(mount_targets, "set_propagation", lambda target, flags: calls.append(("slave", flags)))
 
     isolation.apply_bind_mounts(str(rootfs), sources)
 
     assert calls == [
         ("bind", str(guest_data)),
-        ("slave", isolation.mount_manager.MS_REC | isolation.mount_manager.MS_SLAVE),
+        ("slave", mount_targets.MS_REC | mount_targets.MS_SLAVE),
         ("bind", str(guest_data / "system")),
+        ("slave", mount_targets.MS_REC | mount_targets.MS_SLAVE),
     ]
 
 
@@ -191,8 +196,6 @@ def test_failed_sysfs_alone_binds_host_sys(monkeypatch, tmp_path):
         "safe_mount",
         lambda src, dst, **kw: mounts.append(src),
     )
-    monkeypatch.setattr(isolation.mount_manager, "make_rslave", lambda *a, **kw: True)
-    monkeypatch.setattr(isolation, "remount_bind", lambda *a, **kw: None)
 
     isolation.apply_special_mounts(str(tmp_path), None, max_isolation=False, minimal=True)
 

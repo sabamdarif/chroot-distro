@@ -6,9 +6,8 @@ unshare(2) has one rule that shapes everything here: it only puts *children* in 
 new PID namespace, never the caller. So `create_holder_process` forks twice, which
 is why it returns a `HolderPids` pair: the *holder* is the grandchild whose
 namespaces are joined or killed, the *launcher* is this process's own child and
-therefore the one to wait for. A child that becomes PID 1 also resets mount
-propagation to MS_REC|MS_PRIVATE, or every mount made inside would propagate
-straight back to the host namespace.
+therefore the one to wait for. The launcher stops outbound mount propagation
+before the holder can attach an idmapped root or signal readiness.
 
 A holder exists because namespaces die with their last member. Given a *rootfs* it
 chroots itself, which closes the `chroot /proc/1/root` escape a namespace whose PID
@@ -43,11 +42,14 @@ import signal
 import time
 import typing
 
+from chroot_distro.exceptions import MountError
 from chroot_distro.syscalls._constants import (
+    CLONE_NEWNS,
     CLONE_NEWPID,
     CLONE_NEWUSER,
     MS_PRIVATE,
     MS_REC,
+    MS_SLAVE,
 )
 from chroot_distro.syscalls._libc import (
     libc_mount,
@@ -281,6 +283,15 @@ def create_holder_process(
 
             decoded = data.decode().strip()
 
+            if decoded == "P":
+                os.close(pid_r)
+                if map_w >= 0:
+                    os.close(map_w)
+                if idmap_w >= 0:
+                    os.close(idmap_w)
+                _reap_child(launcher_pid)
+                raise MountError("Could not stop propagation from the new mount namespace")
+
             if decoded.startswith("MAP:"):
                 try:
                     child_pid = int(decoded.split(":")[1])
@@ -329,6 +340,9 @@ def create_holder_process(
                 if not data2:
                     _reap_child(launcher_pid)
                     raise RuntimeError("namespace holder failed after id mapping")
+                if data2 == b"P":
+                    _reap_child(launcher_pid)
+                    raise MountError("Could not stop propagation from the new mount namespace")
 
                 try:
                     holder_pid = int(data2.decode().strip())
@@ -360,6 +374,9 @@ def create_holder_process(
             if not data:
                 _reap_child(launcher_pid)
                 raise RuntimeError("namespace holder process failed to start (no readiness signal received)")
+            if data == b"P":
+                _reap_child(launcher_pid)
+                raise MountError("Could not stop propagation from the new mount namespace")
 
             try:
                 holder_pid = int(data.decode().strip())
@@ -433,6 +450,18 @@ def create_holder_process(
                 log.error("Parent did not confirm id mapping write")
                 os._exit(1)
 
+    if flags & CLONE_NEWNS:
+        for mode in (MS_PRIVATE, MS_SLAVE):
+            try:
+                libc_mount(None, b"/", None, MS_REC | mode, None)
+                break
+            except OSError:
+                continue
+        else:
+            with contextlib.suppress(OSError):
+                os.write(pid_w, b"P")
+            os._exit(1)
+
     if flags & CLONE_NEWPID:
         # Fork again so the grandchild becomes PID 1 in the new PID
         # namespace; sync_r/sync_w carry its readiness signal back here.
@@ -473,7 +502,7 @@ def create_holder_process(
         _run_holder(sync_w, rootfs, idmap_r=idmap_r, idmap_tree_fd=idmap_tree_fd)
     else:
         # No PID namespace: the launcher itself is the holder.
-        _run_holder(pid_w, rootfs, idmap_r=idmap_r, idmap_tree_fd=idmap_tree_fd)
+        _run_holder(pid_w, rootfs, idmap_r=idmap_r, idmap_tree_fd=idmap_tree_fd, ready=str(os.getpid()).encode())
 
     # Should never be reached.
     os._exit(1)
@@ -561,8 +590,9 @@ def _run_holder(
     *,
     idmap_r: int = -1,
     idmap_tree_fd: int = -1,
+    ready: bytes = b"K",
 ) -> None:
-    """Execute the holder loop: set propagation, chroot, signal, then wait.
+    """Execute the holder loop: attach the rootfs, chroot, signal, then wait.
 
 
     Args:
@@ -572,9 +602,6 @@ def _run_holder(
             *idmap_tree_fd* before the chroot when set.
         idmap_tree_fd: Detached clone of *rootfs* to stack idmapped.
     """
-    with contextlib.suppress(OSError):
-        libc_mount(None, b"/", None, MS_REC | MS_PRIVATE, None)
-
     if rootfs is not None and idmap_r >= 0 and idmap_tree_fd >= 0:
         _stack_idmapped_rootfs(idmap_r, idmap_tree_fd, rootfs)
 
@@ -591,7 +618,7 @@ def _run_holder(
             os._exit(1)
 
     try:
-        os.write(notify_fd, b"K")
+        os.write(notify_fd, ready)
     except OSError:
         log.exception("failed to write readiness signal")
         os._exit(1)

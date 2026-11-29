@@ -13,10 +13,9 @@ wrong argument is either ignored or an EINVAL, so `_parse_and_split_mount_option
 sorts each token by whether `_OPTION_FLAG_MAP` knows it and hands the rest on as
 data. `tmpfs size=64m` is why: it means nothing as a flag and everything as data.
 
-A bind mount cannot apply options in one call. mount(2) ignores everything but
-MS_BIND and MS_REC on the initial bind, so `readonly` and any flag options are
-applied by an immediate MS_REMOUNT|MS_BIND pass, carrying MS_REC again when the
-bind was recursive, or a submount stays writable under a read-only parent.
+A bind mount cannot apply options in one call. The initial bind keeps the
+source's flags. Changes use mount_setattr(2) or an individual remount of each
+affected mount on older kernels, preserving inherited restrictions.
 
 A mount target can also be a descriptor: `fd_path` names one through procfs, and
 mount(2) resolving that name lands the mount on the descriptor's inode, immune
@@ -27,8 +26,13 @@ since an older descriptor still names the mount it was opened on.
 
 from __future__ import annotations
 
+import errno
 import os
+import re
+import stat
+from typing import NamedTuple
 
+from chroot_distro import dirfd
 from chroot_distro.syscalls._constants import (
     MS_BIND,
     MS_DIRSYNC,
@@ -51,6 +55,7 @@ from chroot_distro.syscalls._constants import (
     MS_SYNCHRONOUS,
 )
 from chroot_distro.syscalls._libc import libc_mount
+from chroot_distro.syscalls.idmap import AT_EMPTY_PATH, AT_RECURSIVE, MountAttr, mount_setattr
 
 __all__ = [
     "MS_BIND",
@@ -110,6 +115,32 @@ def fd_path(fd: int) -> str:
     older mount, so re-open after any stacking.
     """
     return f"/proc/self/fd/{fd}"
+
+
+class MountInfo(NamedTuple):
+    mount_id: int
+    parent_id: int
+    device: str
+    root: str
+    target: str
+    options: str
+
+
+def decode_mount_path(path: str) -> str:
+    return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match.group(1), 8)), path)
+
+
+def read_mountinfo() -> dict[int, MountInfo]:
+    """Read the kernel's mount topology and per-mount options."""
+    with open("/proc/self/mountinfo", errors="surrogateescape") as stream:
+        mounts = {}
+        for line in stream:
+            mount_id, parent_id, device, root, target, options, _ = line.split(" ", 6)
+            entry = MountInfo(
+                int(mount_id), int(parent_id), device, decode_mount_path(root), decode_mount_path(target), options
+            )
+            mounts[entry.mount_id] = entry
+    return mounts
 
 
 def _parse_mount_options(options: str) -> int:
@@ -242,10 +273,7 @@ def bind_mount(
         extra_flags |= MS_RDONLY
 
     if extra_flags:
-        remount_flags = MS_REMOUNT | MS_BIND | extra_flags
-        if recursive:
-            remount_flags |= MS_REC
-        native_mount(source, target, None, remount_flags, None)
+        remount_bind(target, flags=extra_flags, recursive=recursive)
 
 
 def mount_filesystem(
@@ -309,36 +337,100 @@ def set_propagation(target: str, propagation: int) -> None:
     native_mount("none", target, None, propagation, None)
 
 
-def remount_bind(target: str, *, flags: int = MS_RDONLY, recursive: bool = False) -> None:
-    """Re-mount an existing bind with *flags* added, re-supplying locked ones.
+_BIND_ATTRIBUTES = {
+    MS_RDONLY: 0x00000001,
+    MS_NOSUID: 0x00000002,
+    MS_NODEV: 0x00000004,
+    MS_NOEXEC: 0x00000008,
+    MS_NOSYMFOLLOW: 0x00200000,
+}
 
-    Inside a user namespace (Tier A/B) the kernel rejects a read-only bind
-    remount unless the existing ``nosuid/nodev/noexec`` are re-supplied
-    (MNT_LOCKED flags survive into the namespace and must be carried across),
-    so on failure statvfs is consulted for the mount's own locked flags and
-    they are OR-ed in for one retry. *target* may be an fd path
-    (:func:`fd_path`): statvfs follows the procfs link to the mount itself.
-    The fd must have been opened after the mount it should remount.
-    """
-    bind_flags = MS_REMOUNT | MS_BIND | flags
+
+def _match_mount_fd(fd: int, mounts: dict[int, MountInfo]) -> MountInfo:
+    target = os.readlink(fd_path(fd))
+    try:
+        mount_id = dirfd._mount_id(fd)
+    except OSError as exc:
+        if exc.errno != errno.ENOTSUP:
+            raise
+        # Android 3.10 has mountinfo but no mnt_id field in fdinfo.
+        candidates = [entry for entry in mounts.values() if entry.target == target]
+        if len(candidates) == 1:
+            return candidates[0]
+    else:
+        entry = mounts.get(mount_id)
+        if entry is not None and entry.target == target:
+            return entry
+    raise OSError(errno.EINVAL, "could not identify mount", target)
+
+
+def _remount_bind_legacy(fd: int, flags: int, *, recursive: bool) -> None:
+    mounts = read_mountinfo()
+    root = _match_mount_fd(fd, mounts)
+    selected = [root]
     if recursive:
-        bind_flags |= MS_REC
-    try:
-        native_mount("", target, None, bind_flags, None)
-        return
-    except OSError:
-        pass
+        children: dict[int, list[MountInfo]] = {}
+        for entry in mounts.values():
+            if entry.mount_id != entry.parent_id:
+                children.setdefault(entry.parent_id, []).append(entry)
+        for entry in selected:
+            selected.extend(children.get(entry.mount_id, ()))
 
-    locked = 0
+    expected_flags = {}
+    for entry in selected:
+        if entry == root:
+            child_fd = os.dup(fd)
+        else:
+            rel = os.path.relpath(entry.target, root.target)
+            if rel == "." or rel == ".." or rel.startswith("../"):
+                raise OSError(errno.EINVAL, "ambiguous recursive bind mount", entry.target)
+            parts = rel.split(os.sep)
+            parent = dirfd.descend_at(fd, parts[:-1])
+            try:
+                child_fd = os.open(parts[-1], os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=parent)
+            finally:
+                os.close(parent)
+        try:
+            current = _match_mount_fd(child_fd, read_mountinfo())
+            if current.mount_id != entry.mount_id or stat.S_ISLNK(os.fstat(child_fd).st_mode):
+                raise OSError(errno.EINVAL, "bind mount changed during remount", entry.target)
+            old_flags = _parse_mount_options(current.options)
+            native_mount("", fd_path(child_fd), None, MS_REMOUNT | MS_BIND | flags | old_flags, None)
+            expected_flags[entry.mount_id] = (flags | old_flags) & sum(_BIND_ATTRIBUTES)
+        finally:
+            os.close(child_fd)
+
+    checked = read_mountinfo()
+    for entry in selected:
+        updated = checked.get(entry.mount_id)
+        required = expected_flags[entry.mount_id]
+        if (
+            updated is None
+            or updated[:-1] != entry[:-1]
+            or _parse_mount_options(updated.options) & required != required
+        ):
+            raise OSError(errno.EINVAL, "bind mount flags could not be verified", entry.target)
+
+
+def remount_bind(target: str, *, flags: int = MS_RDONLY, recursive: bool = False) -> None:
+    """Add per-mount flags, including on submounts when recursive."""
+    fd = os.open(target, os.O_PATH | os.O_CLOEXEC)
     try:
-        st = os.statvfs(target)
-        if st.f_flag & os.ST_NOSUID:
-            locked |= MS_NOSUID
-        if st.f_flag & os.ST_NODEV:
-            locked |= MS_NODEV
-        if st.f_flag & os.ST_NOEXEC:
-            locked |= MS_NOEXEC
-    except OSError:
-        locked = 0
-    if locked:
-        native_mount("", target, None, bind_flags | locked, None)
+        attr_flags = 0
+        remaining = flags
+        for flag, attr in _BIND_ATTRIBUTES.items():
+            if flags & flag:
+                attr_flags |= attr
+                remaining &= ~flag
+        if not remaining:
+            try:
+                mount_setattr(
+                    fd, "", AT_EMPTY_PATH | (AT_RECURSIVE if recursive else 0), MountAttr(attr_set=attr_flags)
+                )
+                return
+            except OSError as exc:
+                if exc.errno not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.EPERM):
+                    raise
+        _remount_bind_legacy(fd, flags, recursive=recursive)
+    finally:
+        os.close(fd)

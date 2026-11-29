@@ -33,7 +33,7 @@ def test_safe_mount_via_holder():
     ):
         mm.safe_mount("/host/src", "/tmp/rootfs/mnt", rootfs="/tmp/rootfs", holder=holder)
 
-    do_bind.assert_called_once_with("/host/src", "/tmp/rootfs", ["mnt"], want="dir", recursive=False, options="", rootfs_fd=-1)
+    do_bind.assert_called_once_with("/host/src", "/tmp/rootfs", ["mnt"], want="dir", recursive=False, options="", create=True, rootfs_fd=-1, restrict_propagation=True)
 
 
 def test_create_dev_nodes_via_holder(tmp_path):

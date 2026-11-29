@@ -35,7 +35,7 @@ def store(request, tmp_path, monkeypatch):
     monkeypatch.setattr(remove.session, "get_active_chroot_pids", lambda name: [])
     monkeypatch.setattr(remove.namespace, "get_live_holder", lambda name: None)
     monkeypatch.setattr(remove.mount_manager, "unmount_all", Mock())
-    monkeypatch.setattr(remove.mount_manager, "get_active_mounts", lambda root: [])
+    monkeypatch.setattr(remove.mount_manager, "get_active_mounts", lambda root, **kw: [])
     monkeypatch.setattr(progress, "progress_active", lambda: False)
     return SimpleNamespace(anchor=anchor, runtime=runtime, rootfs=rootfs, data=data, platform=request.param)
 
@@ -300,7 +300,7 @@ def test_runtime_parent_link_planted_after_teardown_is_refused(store, tmp_path, 
     (outside / "box/keep").write_text("KEEP")
     original = store.data.parent.with_name("old-data")
 
-    def mounts(rootfs):
+    def mounts(rootfs, **kwargs):
         store.data.parent.rename(original)
         store.data.parent.symlink_to(outside, target_is_directory=True)
         return []

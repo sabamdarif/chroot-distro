@@ -191,3 +191,17 @@ def test_reset_uses_registry_path_for_archive_suffixed_tag(containers, monkeypat
     assert pull.call_args.args[0] == ref
     assert pull.call_args.args[2].architecture == "amd64"
     assert rootfs.is_dir()
+
+
+def test_reset_preserves_rootfs_when_root_mount_is_still_live(containers, monkeypatch):
+    container, rootfs, _ = _paths(containers, "box")
+    rootfs.mkdir(parents=True)
+    preserved = rootfs / "preserved"
+    preserved.touch()
+    (container / "manifest.json").write_text(json.dumps({"image_ref": "alpine:latest", "arch": "amd64"}))
+    monkeypatch.setattr(reset, "ContainerLock", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(reset.session, "get_active_chroot_pids", lambda _: [])
+    monkeypatch.setattr(reset.mount_manager, "_read_proc_mounts_lines", lambda _: [f"tmpfs {rootfs} tmpfs rw 0 0"])
+    with pytest.raises(SystemExit, match="1"):
+        reset.command_reset(SimpleNamespace(container_name="box"))
+    assert preserved.exists()

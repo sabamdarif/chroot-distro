@@ -66,10 +66,16 @@ def test_special_mounts_keep_fresh_sysfs_without_userns():
     assert any(sm.fstype == "sysfs" for sm in specials)
 
 
-def test_max_isolation_binds_sys_recursively_under_userns():
-    binds, rslave = bindings.get_bindings(rootfs="/tmp/rootfs", max_isolation=True, use_userns=True)
-    assert [src for src, _ in binds] == ["/sys"]
-    assert rslave  # /sys guest path is marked rslave
+def test_max_isolation_binds_sys_recursively_under_userns(monkeypatch):
+    with patch.object(isolation.mount_manager, "safe_mount") as mount:
+        monkeypatch.setattr(bindings, "get_special_mounts", lambda *args, **kw: [])
+        monkeypatch.setattr(isolation, "_apply_masked_paths", lambda *args, **kw: None)
+        monkeypatch.setattr(isolation, "_ensure_ptmx", lambda *args, **kw: None)
+        monkeypatch.setattr(isolation, "_ensure_dev_symlinks", lambda *args, **kw: None)
+        isolation.apply_special_mounts("/tmp/rootfs", None, max_isolation=True, minimal=True, use_userns=True)
+    assert mount.call_args.args == ("/sys", "/tmp/rootfs/sys")
+    assert mount.call_args.kwargs["recursive"] is True
+    assert "ro" in mount.call_args.kwargs["options"].split(",")
 
 
 def test_max_isolation_binds_nothing_without_userns():

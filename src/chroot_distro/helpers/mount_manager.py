@@ -30,15 +30,16 @@ realpath per line on Android tables with hundreds of entries.
 Failures are graded rather than uniform. A refused unmount falls back to MNT_DETACH,
 and for the targets that routinely EBUSY on logout (`_BUSY_PRONE_BASENAMES`) that
 fallback is expected and stays at debug level. A special mount marked optional, or
-forced optional by the caller, returns False instead of raising. tmpfs options are
-retried simplest-last because Android kernels and SELinux reject `size=` and
-sometimes everything, and a bare tmpfs is better than no tmpfs. But
+forced optional by the caller, returns False instead of raising. A tmpfs mount can
+retry without a size limit, keeping its mode and VFS flags.
 `ensure_no_mounts` is the opposite and must stay that way: a leftover mount under a
 rootfs about to be deleted is host data, so it raises rather than proceed.
 
 A rootfs on a filesystem that denies suid or exec (Android's `/data`) gets a
 self-bind with those flags cleared, `ensure_rootfs_exec`, recorded by a marker in
-the container directory and released by `unmount_all`. Remounting the host
+the container directory and released by `unmount_all` in the host namespace.
+Teardown checks mount identity and confirms its absence before clearing its marker.
+Remounting the host
 filesystem would change the flags for everything on it, not just this container.
 
 Two platform-shaped paths. A single-instance devpts kernel has one global superblock,
@@ -59,15 +60,13 @@ import errno
 import functools
 import logging
 import os
-import re
 import stat
 import sys
 from functools import partial
 from typing import TYPE_CHECKING
 
-from chroot_distro.constants import IS_TERMUX
 from chroot_distro.dirfd import _chmod_fd
-from chroot_distro.exceptions import MountError, MountRefusedError
+from chroot_distro.exceptions import MountError, MountRefusedError, MountRollbackError
 from chroot_distro.helpers import mount_targets
 from chroot_distro.message import warn
 from chroot_distro.paths import container_rootfs_exec_marker
@@ -76,22 +75,24 @@ from chroot_distro.syscalls._constants import (
     MS_NOEXEC,
     MS_NOSUID,
     MS_PRIVATE,
-    MS_REC,
     MS_REMOUNT,
     MS_SLAVE,
 )
-from chroot_distro.syscalls.mount import _parse_and_split_mount_options, fd_path, native_mount, set_propagation
+from chroot_distro.syscalls.mount import (
+    MountInfo,
+    _parse_and_split_mount_options,
+    decode_mount_path,
+    fd_path,
+    native_mount,
+    read_mountinfo,
+    set_propagation,
+)
 from chroot_distro.syscalls.umount import native_umount
 
 if TYPE_CHECKING:
     from chroot_distro.helpers.namespace import NamespaceHolder
 
 log = logging.getLogger(__name__)
-
-
-def decode_mount_path(path: str) -> str:
-    """Decode octal escape sequences (like \\040 for space) in /proc/mounts paths."""
-    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), path)
 
 
 def _mounts_under_rootfs_from_lines(lines: list[str], rootfs: str, *, include_root: bool = False) -> list[str]:
@@ -107,60 +108,51 @@ def _mounts_under_rootfs_from_lines(lines: list[str], rootfs: str, *, include_ro
         mount_point = decode_mount_path(parts[1])
         if not any(mount_point == p or mount_point.startswith(p + os.sep) for p in prefixes):
             continue
-        try:
-            mount_point_abs = os.path.realpath(mount_point)
-        except OSError:
-            continue
-        if mount_point_abs == rootfs_abs:
+        if mount_point in prefixes:
             if include_root:
-                active_mounts.append(mount_point_abs)
+                active_mounts.append(mount_point)
             # A mount at the rootfs itself is the Tier B idmapped stack the
             # whole container runs on, not a stale bind to sweep away.
             continue
-        if mount_point_abs.startswith(rootfs_abs + os.sep):
-            active_mounts.append(mount_point_abs)
-    active_mounts.sort(key=lambda p: len(p.split(os.sep)), reverse=True)
+        active_mounts.append(mount_point)
+    active_mounts.reverse()
+    active_mounts.sort(key=lambda p: p.count(os.sep), reverse=True)
     return active_mounts
 
 
 def _read_proc_mounts_lines(holder: NamespaceHolder | None) -> list[str]:
     if holder is not None:
         text = holder.get_proc_mounts()
-        return text.splitlines() if text else []
-    if not os.path.exists("/proc/mounts"):
-        return []
+        if not text:
+            raise MountError("Failed to read the holder's mount table")
+        return text.splitlines()
     try:
-        with open("/proc/mounts") as f:
+        with open("/proc/self/mounts", errors="surrogateescape") as f:
             return f.readlines()
     except OSError as e:
         raise MountError(f"Failed to read /proc/mounts: {e}") from e
 
 
-def get_active_mounts(rootfs: str, holder: NamespaceHolder | None = None) -> list[str]:
-    """Parse /proc/mounts and return mount points under rootfs (deepest first)."""
+def get_active_mounts(
+    rootfs: str, holder: NamespaceHolder | None = None, *, include_root: bool = False
+) -> list[str]:
+    """Return mount points deepest first, optionally including the rootfs."""
     lines = _read_proc_mounts_lines(holder)
-    return _mounts_under_rootfs_from_lines(lines, rootfs)
+    return _mounts_under_rootfs_from_lines(lines, rootfs, include_root=include_root)
 
 
 def refuse_rootfs_mounts(rootfs_fd: int) -> None:
     """Require a readable mount table with no mounts at or under the pinned rootfs."""
     rootfs = os.readlink(fd_path(rootfs_fd))
-    with open("/proc/self/mounts") as fh:
-        mounts = _mounts_under_rootfs_from_lines(fh.readlines(), rootfs, include_root=True)
+    mounts = _mounts_under_rootfs_from_lines(_read_proc_mounts_lines(None), rootfs, include_root=True)
     if mounts:
         raise MountError(f"Active mounts at or under {rootfs}: {mounts}. Unmount them before retrying.")
 
 
 def is_mounted(target: str, holder: NamespaceHolder | None = None) -> bool:
     """Check if a specific path is currently a mount point."""
-    try:
-        lines = _read_proc_mounts_lines(holder)
-    except MountError as exc:
-        log.warning("Failed to check if %s is mounted: %s", target, exc)
-        return False
-
-    # Kernel mount paths are canonical; realpath the target once, not per line.
-    target_abs = os.path.realpath(target)
+    lines = _read_proc_mounts_lines(holder)
+    target_abs = os.path.abspath(target)
     for line in lines:
         parts = line.strip().split()
         if len(parts) < 2:
@@ -200,6 +192,8 @@ def safe_mount(
     recursive: bool = False,
     options: str = "",
     required_child: str = "",
+    create: bool = True,
+    replace_existing: bool = False,
 ) -> None:
     """Safely bind-mount *source* onto *target* under *rootfs*.
 
@@ -224,22 +218,14 @@ def safe_mount(
 
     source_is_dir = os.path.isdir(source_abs)
 
-    # Never bind a zero-byte regular file: it creates (or shadows) an empty
-    # target that masks a real library inside the rootfs, and ldconfig then
-    # reports "File ... is empty, not checked" on every package install. A
-    # genuine library is never zero bytes.
-    if not source_is_dir and os.path.isfile(source_abs):
-        try:
-            if os.path.getsize(source_abs) == 0:
-                log.debug("Skipping bind of zero-byte source %s -> %s", source, target)
-                return
-        except OSError as exc:
-            log.debug("Failed to get size of mount source %s: %s", source_abs, exc)
-
     parts = mount_targets.guest_parts(rootfs, target)
+    if not parts:
+        raise MountRefusedError("cannot bind over the rootfs")
     want = "dir" if source_is_dir else "any"
 
-    if is_mounted(target, holder=holder):
+    mount_path = os.path.join(os.path.realpath(rootfs), *parts)
+    already_mounted = is_mounted(mount_path, holder=holder)
+    if already_mounted and not replace_existing:
         # Normally an existing mount is trusted (concurrent sessions share
         # mounts). But a stale mount from a dead namespace can shadow the
         # target while missing what the guest needs, e.g. a leftover
@@ -259,6 +245,14 @@ def safe_mount(
 
     def _do_mount(rootfs_fd: int = -1) -> bytes:
         try:
+            if already_mounted:
+                fd = mount_targets.resolve_mount_target(rootfs, parts, create=False, rootfs_fd=rootfs_fd)
+                if fd is None:
+                    raise MountError(f"Mounted target disappeared: {target}")
+                try:
+                    set_propagation(fd_path(fd), MS_SLAVE)
+                finally:
+                    os.close(fd)
             mount_targets.bind_mount_fd(
                 source_abs,
                 rootfs,
@@ -266,8 +260,12 @@ def safe_mount(
                 want=want,
                 recursive=recursive,
                 options=kernel_options,
+                create=create,
                 rootfs_fd=rootfs_fd,
+                restrict_propagation=True,
             )
+        except MountRollbackError as exc:
+            return os.fsencode(str(exc))
         except (OSError, MountError) as exc:
             # The child's exception cannot cross holder.call; stderr still
             # reaches the user, matching what the old do_bind_mount child did.
@@ -280,13 +278,18 @@ def safe_mount(
         # namespace, so the walk and the mount both run there. The rootfs is
         # opened before the mapped id is re-asserted, so a subordinate map
         # whose view cannot traverse the path still gets its walk base.
-        if holder.call(_do_mount, prepare=partial(mount_targets.open_rootfs_fd, rootfs)) is None:
+        result = holder.call(_do_mount, prepare=partial(mount_targets.open_rootfs_fd, rootfs))
+        if result is None:
             raise MountError(f"Failed to mount {source} to {target} inside the holder's namespaces")
+        if result:
+            raise MountRollbackError(os.fsdecode(result))
     else:
         try:
-            _do_mount()
+            result = _do_mount()
         except (OSError, MountError) as e:
             raise MountError(f"Failed to mount {source} to {target}: {e}") from e
+        if result:
+            raise MountRollbackError(os.fsdecode(result))
 
 
 def create_dev_nodes(
@@ -389,51 +392,6 @@ def create_dev_nodes(
             log.debug("Could not create device node /dev/%s: %s", name, exc)
 
 
-def make_rslave(target: str, holder: NamespaceHolder | None = None) -> bool:
-    """Set recursive slave mount propagation on *target*.
-
-    This ensures that new mounts on the host (e.g. sockets created in
-    /run/user/<uid> after the bind mount) propagate into the chroot,
-    matching distrobox's ``--volume /run:/run:rslave`` behaviour.
-
-    Returns True on success, False on failure (non-fatal).
-    """
-    target_abs = os.path.realpath(target)
-    if not is_mounted(target_abs, holder=holder):
-        return False
-
-    if holder is not None:
-        try:
-            holder.do_set_propagation(target_abs, MS_REC | MS_SLAVE)
-            log.debug("Set rslave propagation on %s (via holder)", target_abs)
-            return True
-        except Exception:
-            log.debug("make-rslave exception for %s (via holder)", target_abs, exc_info=True)
-            return False
-    else:
-        try:
-            set_propagation(target_abs, MS_REC | MS_SLAVE)
-        except OSError:
-            log.debug("make-rslave failed for %s", target_abs, exc_info=True)
-            return False
-        log.debug("Set rslave propagation on %s", target_abs)
-        return True
-
-
-def stop_guest_bind_propagation(rootfs: str, target: str) -> None:
-    """Make a bind of a rootfs ancestor receive mount events only."""
-    parts = mount_targets.guest_parts(rootfs, target)
-    fd = mount_targets.resolve_mount_target(rootfs, parts, want="dir", create=False)
-    if fd is None:
-        raise MountError(f"Guest bind target disappeared: {target}")
-    try:
-        set_propagation(fd_path(fd), MS_REC | MS_SLAVE)
-    except OSError as exc:
-        raise MountError(f"Could not stop mount propagation from {target}: {exc}") from exc
-    finally:
-        os.close(fd)
-
-
 # Targets that routinely EBUSY on logout (open ptys/segments, nested
 # submounts); the lazy-detach fallback handles them, so log at debug
 # instead of warning.
@@ -517,28 +475,65 @@ def _rootfs_exec_marker(rootfs: str) -> str:
     return container_rootfs_exec_marker(os.path.realpath(rootfs))
 
 
+def _has_exec_marker(marker: str) -> bool:
+    try:
+        mode = os.lstat(marker).st_mode
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(mode):
+        raise MountError(f"Invalid rootfs exec marker at {marker}")
+    return True
+
+
+def _rootfs_mount(rootfs: str, *, require_self_bind: bool = False) -> MountInfo | None:
+    try:
+        mounts = read_mountinfo()
+    except OSError as exc:
+        raise MountError(f"Cannot read mount table for {rootfs}: {exc}") from exc
+    exact = [entry for entry in mounts.values() if entry.target == rootfs]
+    if not exact:
+        return None
+    entry = exact[-1]
+    if not require_self_bind:
+        return entry
+    parent = mounts.get(entry.parent_id)
+    if len(exact) == 1 and parent is not None and entry.device == parent.device:
+        relative = os.path.relpath(rootfs, parent.target)
+        if relative != "." and relative != ".." and not relative.startswith("../"):
+            expected = os.path.normpath(os.path.join(parent.root, relative))
+            if entry.root == expected:
+                return entry
+    raise MountError(f"Cannot identify the rootfs exec bind at {rootfs}")
+
+
 def ensure_rootfs_exec(rootfs: str) -> bool:
     """Bind the rootfs onto itself with suid and exec when its filesystem denies them.
 
     Android mounts /data nosuid (some hosts add noexec), so a guest's setuid
     binaries and executables on the rootfs would be refused. Remounting the
     host filesystem would change flags for every mount of that superblock, so
-    the rootfs gets a bind of itself with only those two flags cleared. On
-    Android the bind is made a slave before mounting anything beneath it,
-    since /data aliases can share its peer group. A marker under the
+    the rootfs gets a bind of itself with only those two flags cleared. The
+    bind is made a slave before mounting anything beneath it. A marker under the
     container's directory records it, and `unmount_all` removes both.
     """
     rootfs_abs = os.path.normpath(os.path.realpath(rootfs))
-    if is_mounted(rootfs_abs):
-        return False
-    flags, _data = _parse_and_split_mount_options(_containing_mount_options(rootfs_abs))
+    marker = _rootfs_exec_marker(rootfs_abs)
+    marked = _has_exec_marker(marker)
+    mounted = _rootfs_mount(rootfs_abs, require_self_bind=marked)
     denied = MS_NOSUID | MS_NOEXEC
+    if mounted is not None:
+        flags, _data = _parse_and_split_mount_options(mounted.options)
+        if marked and flags & denied:
+            raise MountError(f"Rootfs exec bind still denies suid or exec at {rootfs_abs}. Unmount it and retry.")
+        return False
+    if marked:
+        os.unlink(marker)
+    flags, _data = _parse_and_split_mount_options(_containing_mount_options(rootfs_abs))
     if not flags & denied:
         return False
 
-    marker = _rootfs_exec_marker(rootfs_abs)
     try:
-        os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600))
+        os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))
     except OSError as exc:
         log.debug("Not creating the rootfs exec mount: %s: %s", marker, exc)
         return False
@@ -566,19 +561,13 @@ def ensure_rootfs_exec(rootfs: str) -> bool:
     try:
         if remount_fd < 0:
             raise OSError("cannot reopen the rootfs after the self-bind")
-        if IS_TERMUX:
-            try:
-                set_propagation(fd_path(remount_fd), MS_SLAVE)
-            except OSError as exc:
-                raise MountError(f"Could not stop mount propagation from {rootfs_abs}: {exc}") from exc
+        try:
+            set_propagation(fd_path(remount_fd), MS_SLAVE)
+        except OSError as exc:
+            raise MountError(f"Could not stop mount propagation from {rootfs_abs}: {exc}") from exc
         native_mount("", fd_path(remount_fd), None, MS_REMOUNT | MS_BIND | (flags & ~denied), None)
     except (OSError, MountError) as exc:
-        if is_mounted(rootfs_abs):
-            with contextlib.suppress(OSError):
-                native_umount(rootfs_abs)
-        if not is_mounted(rootfs_abs):
-            with contextlib.suppress(OSError):
-                os.unlink(marker)
+        release_rootfs_exec(rootfs_abs)
         if isinstance(exc, MountError):
             raise
         log.debug("Could not enable suid/exec on the rootfs %s: %s", rootfs_abs, exc)
@@ -590,28 +579,38 @@ def ensure_rootfs_exec(rootfs: str) -> bool:
     return True
 
 
-def release_rootfs_exec(rootfs: str) -> None:
+def release_rootfs_exec(rootfs: str, *, clear_marker: bool = True) -> None:
     """Remove the self-bind `ensure_rootfs_exec` made, if it is still there."""
     rootfs_abs = os.path.normpath(os.path.realpath(rootfs))
     marker = _rootfs_exec_marker(rootfs_abs)
-    if not os.path.lexists(marker):
+    if not _has_exec_marker(marker):
         return
-    if is_mounted(rootfs_abs):
-        try:
-            safe_unmount(rootfs_abs)
-        except MountError as exc:
-            log.debug("Could not unmount the rootfs exec mount %s: %s", rootfs_abs, exc)
-            return
-    with contextlib.suppress(OSError):
-        os.unlink(marker)
+    if _rootfs_mount(rootfs_abs, require_self_bind=True) is not None:
+        safe_unmount(rootfs_abs)
+        if _rootfs_mount(rootfs_abs) is not None:
+            raise MountError(f"Rootfs exec bind remains mounted at {rootfs_abs}")
+    if clear_marker:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(marker)
 
 
 def unmount_all(rootfs: str, holder: NamespaceHolder | None = None) -> None:
     """Unmount all active mount points nested under rootfs in correct order."""
     mounts = get_active_mounts(rootfs, holder=holder)
-    for m in mounts:
-        safe_unmount(m, holder=holder)
-    release_rootfs_exec(rootfs)
+    while mounts:
+        for target in mounts:
+            try:
+                safe_unmount(target, holder=holder)
+            except MountError as exc:
+                log.debug("Could not unmount %s: %s", target, exc)
+        remaining = get_active_mounts(rootfs, holder=holder)
+        if len(remaining) >= len(mounts):
+            if holder is None:
+                raise MountError(f"Active mounts remain at {rootfs}: {remaining}")
+            break
+        mounts = remaining
+    if holder is None:
+        release_rootfs_exec(rootfs)
 
 
 def _sweep_matching_mounts(marker: str) -> int:
@@ -639,6 +638,12 @@ def _sweep_matching_mounts(marker: str) -> int:
     targets.sort(key=lambda p: len(p.split(os.sep)), reverse=True)
     removed = 0
     for target in targets:
+        if target.endswith(marker):
+            try:
+                release_rootfs_exec(target, clear_marker=False)
+            except (OSError, MountError):
+                log.debug("deep-clean: failed to release rootfs bind at %s", target, exc_info=True)
+            continue
         try:
             native_umount(target)
             removed += 1
@@ -759,15 +764,13 @@ def ensure_no_mounts(rootfs: str, holder: NamespaceHolder | None = None) -> None
 
     Attempts to clean up if some are found. Raises MountError if any remain.
     """
-    mounts = get_active_mounts(rootfs, holder=holder)
-    if not mounts:
-        return
+    mounts = get_active_mounts(rootfs, holder=holder, include_root=holder is None)
+    if mounts:
+        warn(f"Active mounts found under rootfs: {mounts}. Attempting automatic unmount...")
+        with contextlib.suppress(MountError):
+            unmount_all(rootfs, holder=holder)
 
-    warn(f"Active mounts found under rootfs: {mounts}. Attempting automatic unmount...")
-    with contextlib.suppress(MountError):
-        unmount_all(rootfs, holder=holder)
-
-    remaining = get_active_mounts(rootfs, holder=holder)
+    remaining = get_active_mounts(rootfs, holder=holder, include_root=holder is None) if mounts else mounts
     if remaining:
         raise MountError(
             f"Safety check failed: Active mount points remain under {rootfs}: {remaining}. "
@@ -786,10 +789,14 @@ def _fs_supported(fstype: str) -> bool:
 
 @functools.lru_cache(maxsize=1)
 def _devpts_single_instance() -> bool:
-    """Whether the kernel has one global devpts superblock (cached)."""
-    from chroot_distro.commands.kernel_config import PROBE_ABSENT, probe_devpts_multi_instance
+    """Use the host instance unless private devpts support is known."""
+    from chroot_distro.commands.kernel_config import kernel_version_tuple
 
-    return probe_devpts_multi_instance() == PROBE_ABSENT
+    if kernel_version_tuple() >= (4, 7):
+        return False
+    fstype, options = _mount_fs_and_options("/dev/pts")
+    modes = [option.removeprefix("ptmxmode=") for option in options.split(",") if option.startswith("ptmxmode=")]
+    return fstype != "devpts" or not any(mode and not mode.strip("01234567") for mode in modes)
 
 
 def _mount_fs_and_options(target: str) -> tuple[str, str]:
@@ -799,25 +806,31 @@ def _mount_fs_and_options(target: str) -> tuple[str, str]:
     entry is the visible top of any stack at that path. Returns ("", "")
     when no entry matches.
     """
-    target_abs = os.path.realpath(target)
+    target_abs = os.path.abspath(target)
     fstype = ""
     options = ""
     try:
-        with open("/proc/self/mounts") as f:
+        with open("/proc/self/mounts", errors="surrogateescape") as f:
             for line in f:
                 parts = line.strip().split()
                 if len(parts) < 4:
                     continue
                 mount_point = decode_mount_path(parts[1])
-                try:
-                    if os.path.realpath(mount_point) == target_abs:
-                        fstype = parts[2]
-                        options = parts[3]
-                except OSError:
-                    continue
+                if mount_point == target_abs:
+                    fstype = parts[2]
+                    options = parts[3]
     except OSError:
         return ("", "")
     return (fstype, options)
+
+
+def _matches_special_mount(target: str, sm) -> bool:
+    fstype, options = _mount_fs_and_options(target)
+    flags, _ = _parse_and_split_mount_options(options)
+    required, _ = _parse_and_split_mount_options(sm.options)
+    return fstype == sm.fstype and flags & required == required and (
+        fstype != "devpts" or bool({"ptmxmode=666", "ptmxmode=0666"}.intersection(options.split(",")))
+    )
 
 
 def apply_special_mount(rootfs: str, sm, holder: NamespaceHolder | None = None, force_optional: bool = False) -> bool:
@@ -849,7 +862,9 @@ def apply_special_mount(rootfs: str, sm, holder: NamespaceHolder | None = None, 
     if sm.fstype == "devpts" and _devpts_single_instance():
         target = os.path.join(rootfs, *parts)
         try:
-            safe_mount("/dev/pts", target, rootfs=rootfs, holder=holder)
+            safe_mount("/dev/pts", target, rootfs=rootfs, holder=holder, create=sm.mkdir, replace_existing=True)
+        except MountRollbackError:
+            raise
         except MountError as exc:
             msg = f"binding host /dev/pts on {target} failed: {exc}"
             if optional:
@@ -858,10 +873,12 @@ def apply_special_mount(rootfs: str, sm, holder: NamespaceHolder | None = None, 
             raise RuntimeError(msg) from exc
         return True
 
-    if holder is not None and is_mounted(os.path.join(rootfs, *parts), holder=holder):
-        # An existing mount in the holder's namespace is this program's own
-        # (the namespace is not one a dead session left behind), so it is
-        # trusted and never stacked on.
+    target = os.path.join(os.path.realpath(rootfs), *parts)
+    if (
+        holder is not None
+        and is_mounted(target, holder=holder)
+        and holder.call(lambda: b"1" if _matches_special_mount(target, sm) else b"") == b"1"
+    ):
         return True
 
     # Walk the target once up front (holder=None only): a refusal here is
@@ -894,24 +911,21 @@ def apply_special_mount(rootfs: str, sm, holder: NamespaceHolder | None = None, 
                     # allocation in the login session; our newinstance devpts
                     # uses ptmxmode=0666, so its presence identifies the
                     # correct mount.
-                    fstype, opts = _mount_fs_and_options(leaf)
-                    if sm.fstype == "devpts":
-                        if "ptmxmode=666" in opts:
-                            return True
-                    elif fstype == sm.fstype:
+                    if _matches_special_mount(leaf, sm):
                         return True
                     # Fall through: stack the correct mount on top of the
                     # stale one. Make the covered mount private first, or the
                     # new mount propagates a copy onto the host original when
                     # they share a peer group.
-                    with contextlib.suppress(OSError):
+                    try:
                         set_propagation(fd_path(fd), MS_PRIVATE)
+                    except OSError as exc:
+                        if optional:
+                            return False
+                        raise RuntimeError(f"Could not stop mount propagation at {leaf}: {exc}") from exc
             finally:
                 os.close(fd)
 
-    # Option strings are tried simplest-last: Android kernels and SELinux
-    # reject some tmpfs options (size= above all), so strip them one group at
-    # a time and, for tmpfs, finally try with none at all.
     option_attempts: list[str] = []
     if sm.options:
         option_attempts.append(sm.options)
@@ -919,8 +933,6 @@ def apply_special_mount(rootfs: str, sm, holder: NamespaceHolder | None = None, 
         reduced = ",".join(o for o in sm.options.split(",") if not o.strip().startswith("size="))
         if reduced and reduced != sm.options:
             option_attempts.append(reduced)
-    if sm.fstype == "tmpfs":
-        option_attempts.append("")  # last resort: a bare tmpfs
     if not option_attempts:
         option_attempts.append("")
 
@@ -952,20 +964,6 @@ def apply_special_mount(rootfs: str, sm, holder: NamespaceHolder | None = None, 
                     return False
                 raise RuntimeError(msg) from e
             except OSError as e:
-                # Kernel < 4.7 single-instance devpts: newinstance is a no-op
-                # and stacking the lone instance on its own bind EBUSYs; the
-                # devpts already at the target is that instance, reuse it.
-                if (
-                    sm.fstype == "devpts"
-                    and e.errno == errno.EBUSY
-                    and leaf
-                    and _mount_fs_and_options(leaf)[0] == "devpts"
-                ):
-                    log.debug(
-                        "devpts is single-instance on this kernel; reusing the instance already mounted at %s",
-                        leaf,
-                    )
-                    return True
                 last_err = str(e)
                 log.debug("mount(2) of %s opts=%r failed (native): %s", sm.fstype, opts, last_err)
 

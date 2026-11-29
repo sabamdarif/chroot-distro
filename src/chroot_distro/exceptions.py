@@ -21,6 +21,10 @@ class MountError(ChrootDistroError):
     """Raised when mounting/unmounting mounts fails."""
 
 
+class MountRollbackError(MountError):
+    """A mount failed setup and could not be detached."""
+
+
 class MountRefusedError(MountError):
     """Raised when a guest path cannot be resolved to a safe mount target.
 

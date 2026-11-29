@@ -32,7 +32,7 @@ bind, the only /sys mount the kernel permits there.
 Every guest destination goes through `passwd.resolve_rootfs_path`, so a symlink
 the image ships cannot redirect a mount out of the rootfs. A custom `--bind` may
 override a default on a destination conflict (Docker's `--volume` semantics) but
-never `/dev`, `/proc`, `/sys` or anything under them. `merge_bind_specs` settles
+never the guest root or protected pseudo-filesystem paths. `select_custom_binds` settles
 the same conflict between sessions rather than within one, and there the live
 container wins: its mount is already made, so a newcomer asking for that guest
 path from another source is told its spec is ignored. `best_effort_bind_sources`
@@ -81,62 +81,45 @@ def _split_bind_spec(spec: str) -> tuple[str, str, str]:
     return parts[0], parts[1], parts[2]
 
 
-def strip_bind_options(custom_binds: list[str] | None) -> list[str]:
-    """Return *custom_binds* as ``host:guest`` specs with options removed.
-
-    get_bindings() only understands ``host`` or ``host:guest`` and splits on
-    the first colon, so the third options field must be stripped before the
-    specs are passed to it.
-    """
-    if not custom_binds:
-        return []
-    stripped: list[str] = []
-    for spec in custom_binds:
-        src, dst, _opts = _split_bind_spec(spec)
-        stripped.append(f"{src}:{dst}" if dst != src else src)
-    return stripped
+_PROTECTED_BIND_TREES = ("/proc", "/sys", "/dev/pts", "/dev/shm", "/dev/ptmx", "/dev/fd")
+_PROTECTED_BIND_PATHS = frozenset({"/", "/dev", "/dev/stdin", "/dev/stdout", "/dev/stderr"})
 
 
-def parse_bind_options(custom_binds: list[str] | None) -> dict[str, str]:
-    """Map normalized guest destination path -> mount options string.
-
-    Only entries that actually specify options are included. The guest path
-    is normalized to a leading-slash, no-trailing-slash form so it can be
-    matched against resolved bind targets by the caller.
-    """
-    options_map: dict[str, str] = {}
-    if not custom_binds:
-        return options_map
-    for spec in custom_binds:
-        _src, dst, opts = _split_bind_spec(spec)
-        if not opts:
-            continue
-        norm_dst = "/" + dst.strip("/")
-        options_map[norm_dst] = opts
-    return options_map
+def _protected_bind_path(path: str) -> bool:
+    return path in _PROTECTED_BIND_PATHS or any(
+        path == protected or path.startswith(protected + "/") for protected in _PROTECTED_BIND_TREES
+    )
 
 
-def merge_bind_specs(live_specs: list[str], own_specs: list[str]) -> tuple[list[str], list[str]]:
-    """Union a live container's bind specs with this session's own.
+def select_custom_binds(rootfs: str, own: list[str], live: dict[str, str] | None = None) -> dict[str, str]:
+    """Select one custom bind spec per resolved target, keeping live claims."""
+    def resolve(specs: list[str]) -> dict[str, str]:
+        resolved = {}
+        for spec in specs:
+            src, dst, options = _split_bind_spec(spec)
+            if not os.path.exists(src):
+                log.warning("Custom bind source does not exist: %s (skipping)", src)
+                continue
+            try:
+                target = resolve_rootfs_path(rootfs, dst)
+            except OSError as exc:
+                log.warning("Custom bind destination %r could not be resolved: %s", dst, exc)
+                continue
+            requested = os.path.normpath("/" + dst.lstrip("/"))
+            effective = "/" + os.path.relpath(target, rootfs).strip("/") if target != rootfs else "/"
+            if _protected_bind_path(requested) or _protected_bind_path(effective):
+                log.warning("Custom bind destination %r conflicts with a protected mount", dst)
+                continue
+            resolved[target] = f"{os.path.realpath(src)}:{effective}:{options}"
+        return resolved
 
-    Returns ``(merged, dropped)``. A live spec is kept verbatim, since its
-    mount already exists and cannot be re-made under a running session, so an
-    own spec asking for a guest destination a differing live spec holds is
-    dropped rather than merged: one path, one mount. Two own specs may still
-    share a destination, which get_bindings() resolves by letting the last win.
-    """
-    merged = list(live_specs)
-    claimed = {"/" + _split_bind_spec(spec)[1].strip("/"): spec for spec in live_specs}
-    dropped: list[str] = []
-    for spec in own_specs:
-        held = claimed.get("/" + _split_bind_spec(spec)[1].strip("/"))
-        if held == spec:
-            continue
-        if held is not None:
-            dropped.append(spec)
-            continue
-        merged.append(spec)
-    return merged, dropped
+    selected = dict(live or {})
+    for target, spec in resolve(own).items():
+        if target not in selected:
+            selected[target] = spec
+        elif selected[target] != spec:
+            log.warning("An active session already binds this destination, ignoring %r", spec)
+    return selected
 
 
 @dataclass
@@ -530,6 +513,7 @@ def get_bindings(
     display_auth_binds: list[str] | None = None,
     display_socket_binds: list[str] | None = None,
     custom_binds: list[str] | None = None,
+    resolved_custom_binds: dict[str, str] | None = None,
     login_home: str = "/root",
     login_user: str = "root",
     dist_type: str = "normal",
@@ -539,8 +523,8 @@ def get_bindings(
     """Assemble all (source, target_in_rootfs) bind mounts based on configurations.
 
     Returns:
-        (resolved_binds, rslave_targets), where *rslave_targets* lists the
-        absolute guest paths whose propagation is set to rslave after binding.
+        Bind pairs ordered parent first, and display targets that need a
+        recursive bind even when they live outside `/run`.
 
     /dev and /sys are never in the list: every mode mounts fresh
     pseudo-filesystems from get_special_mounts(), and the caller's failure
@@ -552,19 +536,7 @@ def get_bindings(
     if use_namespaces is None:
         use_namespaces = isolated
 
-    # Maximum isolation binds NOTHING from the host: even /dev and /sys are
-    # escape vectors. The container relies entirely on the fresh
-    # pseudo-filesystems from get_special_mounts().
     if max_isolation:
-        # Exception: under a userns the kernel refuses a fresh sysfs, so /sys
-        # is exposed as a recursive rslave bind of the host tree (the only
-        # /sys mount the kernel permits here).
-        if use_userns:
-            try:
-                sys_dst = resolve_rootfs_path(rootfs, "/sys")
-            except OSError:
-                sys_dst = os.path.join(rootfs, "sys")
-            return ([("/sys", sys_dst)], [sys_dst])
         return ([], [])
 
     if minimal:
@@ -676,60 +648,25 @@ def get_bindings(
                 binds.append((src, dst))
                 bound_dsts.add(norm_dst)
 
-    # A custom bind overrides a system bind on destination conflict, matching
-    # Docker/Podman --volume semantics. Individual device nodes under /dev are
-    # allowed (Docker's --device): the fresh tmpfs /dev carries only the six
-    # default nodes, so a host node the guest needs (a serial adapter, a GPU
-    # node) has to come in through a bind.
-    _critical_guest_paths = frozenset({"/dev", "/proc", "/sys"})
-
-    if custom_binds:
-        for b in custom_binds:
-            if ":" in b:
-                src, dst = b.split(":", 1)
-            else:
-                src, dst = b, b
-
-            if not os.path.exists(src):
-                log.warning("Custom bind source does not exist: %s (skipping)", src)
-                continue
-
-            norm_dst = "/" + dst.strip("/")
-
-            # Never override critical pseudo-filesystem mounts; single device
-            # nodes under /dev are the documented exception.
-            if norm_dst in _critical_guest_paths or any(
-                norm_dst.startswith(cp + "/") for cp in _critical_guest_paths if cp != "/dev"
-            ):
-                log.warning(
-                    "Custom bind destination '%s' conflicts with a critical system mount, ignoring. Cannot override %s.",
-                    dst,
-                    norm_dst,
-                )
-                continue
-
-            prev_len = len(binds)
-            binds = [
-                (s, d)
-                for s, d in binds
-                if ("/" + d.strip("/")) != norm_dst and not ("/" + d.strip("/")).startswith(norm_dst + "/")
-            ]
-            if len(binds) < prev_len:
-                log.info(
-                    "Custom bind '%s:%s' overrides default system mount for '%s'",
-                    src,
-                    dst,
-                    norm_dst,
-                )
-
-            binds.append((src, dst))
-
-    resolved_binds = []
+    selected = resolved_custom_binds if resolved_custom_binds is not None else select_custom_binds(rootfs, custom_binds or [])
+    resolved_binds = {}
+    recursive_targets = []
     for src, dst in binds:
         try:
             resolved_dst = resolve_rootfs_path(rootfs, dst)
-        except OSError:
-            resolved_dst = os.path.join(rootfs, dst.lstrip("/"))
-        resolved_binds.append((src, resolved_dst))
+        except OSError as exc:
+            log.warning("Bind destination %r could not be resolved: %s", dst, exc)
+            continue
+        if _protected_bind_path("/" + os.path.relpath(resolved_dst, rootfs).strip("/")) or resolved_dst == rootfs:
+            log.warning("Bind destination %r conflicts with a protected mount", dst)
+            continue
+        if any(resolved_dst == target or resolved_dst.startswith(target + os.sep) for target in selected):
+            continue
+        resolved_binds[resolved_dst] = src
+        if os.path.join(rootfs, dst.lstrip("/")) in rslave_targets:
+            recursive_targets.append(resolved_dst)
 
-    return resolved_binds, rslave_targets
+    for target, spec in selected.items():
+        resolved_binds[target] = _split_bind_spec(spec)[0]
+    ordered = sorted(resolved_binds, key=lambda target: target.count(os.sep))
+    return [(resolved_binds[target], target) for target in ordered], recursive_targets

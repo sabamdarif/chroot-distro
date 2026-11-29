@@ -251,7 +251,7 @@ and then `/`. An unavailable explicit login directory falls back to `/`.
 
 Hostname, DNS and environment profile updates require access to the installed rootfs mount. Mounts covering the update paths, including a live Termux exec self-bind over the rootfs, or unavailable mount IDs can cause updates to be skipped. A skipped profile update can leave the previous snippet in effect.
 
-Every mode mounts fresh pseudo-filesystems instead of binding the host's: a minimal `/dev`, fresh `/dev/pts`, `/dev/shm` and `/proc`, and a read-only `/sys`, following Docker's defaults (`/proc/kcore` and `/proc/keys` masked, `/proc/sys` read-only). When the kernel or SELinux refuses one, the host tree is bound with a warning.
+Every mode attempts a minimal `/dev`, fresh `/dev/pts`, `/dev/shm` and `/proc`, and a read-only `/sys`. The guest masks paths such as `/proc/kcore` and `/proc/keys` and makes `/proc/sys` read-only. If the kernel or SELinux refuses fresh mounts, `/sys` can use a recursive read-only host bind and `/dev/pts` can use the host instance. A refused `/dev` uses the host bind in the default and namespace-only modes or the guest's own directory in maximum isolation. Child targets on a host `/dev` bind must already exist. A login requires a fresh `/proc`.
 
 Single-instance devpts kernels share the host's `/dev/pts` with the guest. When chroot-distro supplies the guest's `/dev`, it creates a legacy `/dev/ptmx` device so guest programs can allocate pseudoterminals.
 
@@ -259,7 +259,7 @@ On Termux, Android mounts `/data` with `nosuid`, so a default login binds the co
 
 On rooted Android, `login` and `run` prepare the app cache for Termux guests unless isolated. Cache creation stays on the installed rootfs mount and resolves links within the guest. Login and run continue if cache setup stops because a mount hides the rootfs or a cache path component, mount IDs are unavailable, or a directory cannot be created.
 
-A second `login` to a busy container joins the running session and adds whatever extra `--bind`/`--shared-*`/`--env` it asks for, so no `unmount` is needed to bring a folder in. Conflicting `--bind` destinations are ignored with a warning; `--isolated` and `CD_USE_NS` cannot be turned on for a container that is already running.
+A second `login` to a busy container joins the running session and can add `--bind`, `--shared-*` and `--env` settings. A bind that conflicts with or would cover a live mount is skipped with a warning. The new session must use the running container's isolation mode. During setup, parent binds are mounted before child binds, and the last custom bind for a destination supplies its options. The guest root and protected pseudo-filesystem paths cannot be replaced with `--bind`.
 
 Login can create a missing home, and the first `login` or `run` can create
 missing image volume directories before session mounts. Creation stays on

@@ -469,7 +469,7 @@ def test_failed_install_can_be_removed(store, monkeypatch):
     monkeypatch.setattr(remove.session, "clear_mount_options", Mock())
     monkeypatch.setattr(remove.namespace, "get_live_holder", lambda _: None)
     monkeypatch.setattr(remove.mount_manager, "unmount_all", Mock())
-    monkeypatch.setattr(remove.mount_manager, "get_active_mounts", lambda _: [])
+    monkeypatch.setattr(remove.mount_manager, "get_active_mounts", lambda _, **kw: [])
     remove.command_remove(SimpleNamespace(container_name="box"))
     assert not rootfs.parent.exists()
 

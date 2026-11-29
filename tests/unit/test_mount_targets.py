@@ -6,6 +6,7 @@ host-write hole the walk refuses. These tests build real trees on disk and
 exercise the walk and the verify helpers directly, without any mount(2).
 """
 
+import errno
 import os
 import stat
 
@@ -129,6 +130,27 @@ def test_unlink_mount_target_removes_stub(tmp_path):
     assert not (root / "a" / "b" / "stub").exists()
     # the made parents stay; only the leaf is rolled back
     assert (root / "a" / "b").is_dir()
+
+
+def test_failed_bind_options_detach_new_mount_and_remove_its_stub(tmp_path, monkeypatch):
+    root = tmp_path / "rootfs"
+    root.mkdir()
+    calls = []
+    monkeypatch.setattr(mt, "native_mount", lambda *args: calls.append("bind"))
+
+    def remount(*args, **kwargs):
+        raise OSError(errno.EPERM, "remount refused")
+
+    def detach(target, *, lazy):
+        assert lazy and os.readlink(target) == str(root / "stub")
+        calls.append("detach")
+
+    monkeypatch.setattr(mt, "remount_bind", remount)
+    monkeypatch.setattr(mt, "native_umount", detach)
+    with pytest.raises(OSError, match="remount refused"):
+        mt.bind_mount_fd("/source", str(root), ["stub"], want="any", options="ro")
+    assert calls == ["bind", "detach"]
+    assert not (root / "stub").exists()
 
 
 def test_unlink_mount_target_will_not_follow_a_swapped_name(tmp_path):

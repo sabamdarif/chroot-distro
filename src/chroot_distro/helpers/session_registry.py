@@ -29,6 +29,7 @@ import time
 
 from chroot_distro import dirfd
 from chroot_distro.atomic import atomic_write
+from chroot_distro.exceptions import ChrootDistroError
 from chroot_distro.paths import open_sessions_dir
 
 log = logging.getLogger(__name__)
@@ -147,7 +148,34 @@ def active_sessions() -> list[dict]:
     return sessions
 
 
-def _read_session(directory_fd: int, name: str) -> dict | None:
+def has_active_session(container: str) -> bool:
+    """Check for a locked reservation, surfacing unreadable registry state."""
+    try:
+        directory_fd = open_sessions_dir()
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError) as exc:
+        raise ChrootDistroError(f"Cannot read session reservations: {exc}") from exc
+    try:
+        for name in os.listdir(directory_fd):
+            if name.startswith(".") or not name.endswith(".json"):
+                continue
+            record = _read_session(directory_fd, name, strict=True)
+            if record is None:
+                continue
+            owner = record.get("container")
+            if not isinstance(owner, str):
+                raise ValueError("session reservation has no container name")
+            if owner == container:
+                return True
+        return False
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ChrootDistroError(f"Cannot read session reservations: {exc}") from exc
+    finally:
+        os.close(directory_fd)
+
+
+def _read_session(directory_fd: int, name: str, *, strict: bool = False) -> dict | None:
     """Read a locked record, or prune an unlocked inode that still has its name."""
     fd = None
     try:
@@ -156,6 +184,8 @@ def _read_session(directory_fd: int, name: str) -> dict | None:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError as exc:
             if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                if strict:
+                    raise
                 return None
         else:
             if os.path.samestat(original, dirfd.lstat_at(directory_fd, name)):
@@ -164,10 +194,18 @@ def _read_session(directory_fd: int, name: str) -> dict | None:
         with open(fd, "rb", closefd=False) as fh:
             payload = fh.read(_RECORD_LIMIT + 1)
         if len(payload) > _RECORD_LIMIT:
+            if strict:
+                raise ValueError("session reservation exceeds the size limit")
             return None
         data = json.loads(payload)
+        if strict and not isinstance(data, dict):
+            raise ValueError("invalid session reservation")
         return data if isinstance(data, dict) else None
+    except FileNotFoundError:
+        return None
     except (OSError, ValueError, RecursionError):
+        if strict:
+            raise
         return None
     finally:
         if fd is not None:
