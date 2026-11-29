@@ -232,7 +232,7 @@ def test_create_holder_success(mock_alive, mock_remove, mock_filter, mock_create
     assert holder.launcher_pid == 554
     assert holder.ns_flags == CLONE_NEWNS | CLONE_NEWPID
     mock_create.assert_called_once_with(
-        CLONE_NEWNS | CLONE_NEWPID, rootfs="/tmp/rootfs", id_map=None, foreground=None, idmap_tree_fd=-1
+        CLONE_NEWNS | CLONE_NEWPID, rootfs="/tmp/rootfs", id_map=None, idmap_tree_fd=-1
     )
 
 

@@ -70,34 +70,6 @@ def test_parked_holder_closes_host_descriptors_before_chroot(tmp_path, monkeypat
                 pass
 
 
-def test_foreground_holder_keeps_descriptors_until_foreground_setup(tmp_path, monkeypatch):
-    from chroot_distro.syscalls import chroot
-
-    directory_fd = os.open(tmp_path, os.O_RDONLY)
-    ready_r, ready_w = os.pipe()
-    sweep = Mock()
-    monkeypatch.setattr(chroot, "_close_fds_above", sweep)
-    monkeypatch.setattr(unshare, "libc_mount", lambda *args: None)
-    foreground = object()
-    error = RuntimeError("stop before exec")
-
-    def execute(fg):
-        assert fg is foreground
-        os.fstat(directory_fd)
-        raise error
-
-    monkeypatch.setattr(unshare, "_exec_foreground", execute)
-    try:
-        with pytest.raises(RuntimeError) as exc:
-            unshare._run_holder(ready_w, None, foreground=foreground)
-        assert exc.value is error
-        assert os.read(ready_r, 1) == b"K"
-        sweep.assert_not_called()
-    finally:
-        os.close(ready_r)
-        os.close(directory_fd)
-
-
 # ── probe_namespace_support: aggregates supported bits from child exit codes ──────
 def test_probe_namespace_support_reports_supported():
     # Fork returns a fake child pid; waitpid reports exit 0 (supported).

@@ -15,21 +15,17 @@ chroots itself, which closes the `chroot /proc/1/root` escape a namespace whose 
 1 sits on the host root would leave open. It then parks forever as a functioning
 PID 1: it reaps the orphans that reparent to it, and it exits on the SIGTERM the
 teardown paths send (a plain PID 1 ignores both, which is why a sleeping PID 1
-accumulates zombies and only ever dies by SIGKILL). With a `ForegroundExec` it
-instead execs the session's own command, so that command *is* PID 1 and the
-namespaces end when it does.
+accumulates zombies and only ever dies by SIGKILL). The holder owns the
+namespace lifetime across foreground and detached sessions.
 
 Parked holders close inherited descriptors after idmap setup and before chroot,
 while the host's procfs is available to kernels without close_range. Only stdio
 and the readiness pipe survive until readiness is reported.
 
-Two synchronisation channels are not optional. A pipe carries the holder's host PID
-back out, since a PID inside a new namespace means nothing to the parent. And the
-foreground exec waits for its own go byte, separate from the holder-wide readiness
-byte, because the parent mounts into the namespace only after the holder is up and
-the command has to see those mounts.
+A pipe carries the holder's host PID back out. A PID inside a new namespace
+means nothing to the parent.
 
-A user namespace needs a third: uid_map and gid_map can only be written from
+A user namespace needs another pipe: uid_map and gid_map can only be written from
 outside, and the child must not proceed until they exist, so the parent writes them
 and then sends `M`.
 
@@ -41,7 +37,6 @@ sysctls and the caller's own privileges.
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import logging
 import os
 import signal
@@ -180,42 +175,12 @@ class HolderPids(typing.NamedTuple):
     launcher: int
 
 
-@dataclasses.dataclass(frozen=True)
-class ForegroundExec:
-    """What a holder becomes instead of sleeping forever.
-
-    A holder that execs the session's own command is how the command gets to be
-    PID 1 of the namespace it runs in, so the namespace dies with it. It has to
-    wait to be told the mounts are up, which is what *go_fd* is for: the parent
-    writes one byte there once it has finished the setup the command depends on.
-
-    The chroot waits for that byte too, rather than being the holder-wide one
-    :func:`create_holder_process` takes: the parent mounts into this namespace
-    after the holder is up, and the command has to see those mounts.
-    """
-
-    go_fd: int
-    rootfs: str
-    command: list[str]
-    env: dict[str, str] | None = None
-    stdio_fd: int = -1
-    stdio_master_fd: int = -1
-    uid: int | None = None
-    gid: int | None = None
-    groups: list[int] | None = None
-    workdir: str = "/"
-    fallback_workdir: str | None = None
-    drop_caps: bool = False
-    no_new_privs: bool = False
-
-
 def create_holder_process(
     flags: int,
     *,
     rootfs: str | None = None,
     ready_fd: int = -1,
     id_map: tuple[str, str] | None = None,
-    foreground: ForegroundExec | None = None,
     idmap_tree_fd: int = -1,
 ) -> HolderPids:
     """Create a long-lived process that holds namespaces open.
@@ -224,9 +189,6 @@ def create_holder_process(
     ``chroot``\\ s into *rootfs* for maximum isolation, and then parks
     forever, reaping whatever reparents to it.  Other processes can later
     join its namespaces via ``/proc/<pid>/ns/*``.
-
-    With *foreground* the holder execs that command instead of sleeping, once
-    the parent writes the go byte; see :class:`ForegroundExec`.
 
     With *idmap_tree_fd* (Tier B) the rootfs is served through an idmapped
     mount: the parent sets ``MOUNT_ATTR_IDMAP`` on the detached clone after
@@ -252,8 +214,7 @@ def create_holder_process(
     When ``CLONE_NEWPID`` is included in *flags* an extra fork is
     performed so the actual holder becomes PID 1 inside the new PID
     namespace.  The intermediate "launcher" process waits for the holder
-    to signal readiness, sends the holder's host PID back to the parent,
-    and then exits.
+    to signal readiness, sends its host PID back, and reaps the holder on exit.
 
     Args:
         flags: ``CLONE_NEW*`` bitmask for ``unshare(2)``.
@@ -261,7 +222,6 @@ def create_holder_process(
             holder calls ``os.chroot(rootfs)`` followed by ``os.chdir('/')``.
         ready_fd: File descriptor to write the ready byte to.  When set
             to ``-1`` (the default) an internal pipe is created.
-        foreground: When given, what the holder execs instead of sleeping.
         idmap_tree_fd: Detached ``open_tree(CLONE)`` fd of *rootfs*. The
             parent idmaps it and the holder stacks it over *rootfs* before
             the chroot; the holder closes it either way.
@@ -474,26 +434,12 @@ def create_holder_process(
                 os._exit(1)
 
     if flags & CLONE_NEWPID:
-        from chroot_distro.syscalls.chroot import _RELAY_SIGNALS, _wait_for_child_with_signals
-
         # Fork again so the grandchild becomes PID 1 in the new PID
         # namespace; sync_r/sync_w carry its readiness signal back here.
         sync_r, sync_w = os.pipe()
 
-        previous_mask = None
-        if foreground is not None:
-            os.setsid()
-            previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _RELAY_SIGNALS)
-
         grandchild_pid = os.fork()
         if grandchild_pid > 0:
-            # Launcher: only the holder is to hold the terminal open, or the
-            # relay would never see the session end.
-            if foreground is not None:
-                for fd in (foreground.stdio_fd, foreground.stdio_master_fd):
-                    if fd >= 0:
-                        with contextlib.suppress(OSError):
-                            os.close(fd)
             os.close(sync_w)
             if idmap_r >= 0:
                 os.close(idmap_r)
@@ -514,12 +460,6 @@ def create_holder_process(
                     os.write(pid_w, str(grandchild_pid).encode())
             os.close(pid_w)
 
-            if previous_mask is not None:
-                os._exit(_wait_for_child_with_signals(grandchild_pid, restore_sigmask=previous_mask))
-
-            # A sleeping holder only ever leaves by SIGTERM or SIGKILL; a
-            # foreground one exits with the session's own status, and this
-            # process is what the parent waits on.
             status = 0
             with contextlib.suppress(ChildProcessError):
                 _, status = os.waitpid(grandchild_pid, 0)
@@ -530,12 +470,10 @@ def create_holder_process(
         # Grandchild - this is the actual holder (PID 1).
         os.close(sync_r)
         os.close(pid_w)
-        if previous_mask is not None:
-            signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-        _run_holder(sync_w, rootfs, foreground, idmap_r=idmap_r, idmap_tree_fd=idmap_tree_fd)
+        _run_holder(sync_w, rootfs, idmap_r=idmap_r, idmap_tree_fd=idmap_tree_fd)
     else:
         # No PID namespace: the launcher itself is the holder.
-        _run_holder(pid_w, rootfs, foreground, idmap_r=idmap_r, idmap_tree_fd=idmap_tree_fd)
+        _run_holder(pid_w, rootfs, idmap_r=idmap_r, idmap_tree_fd=idmap_tree_fd)
 
     # Should never be reached.
     os._exit(1)
@@ -560,11 +498,7 @@ def _reap_children(*_args: object) -> None:
 def _install_holder_signals() -> None:
     """Make the sleeping holder a functioning PID 1: reap, and exit on SIGTERM.
 
-    Only for the sleeping shape: a foreground holder execs the session's
-    command, whose own wait semantics and signal handling must stay intact.
-    Installed in the holder itself (the grandchild), never in the launcher,
-    whose blocking ``waitpid(grandchild_pid, 0)`` a ``waitpid(-1, WNOHANG)``
-    here would starve.
+    The launcher has its own waitpid for the holder and needs no SIGCHLD handler.
     """
     signal.signal(signal.SIGCHLD, _reap_children)
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
@@ -624,21 +558,16 @@ def _stack_idmapped_rootfs(idmap_r: int, idmap_tree_fd: int, rootfs: str) -> Non
 def _run_holder(
     notify_fd: int,
     rootfs: str | None,
-    foreground: ForegroundExec | None = None,
     *,
     idmap_r: int = -1,
     idmap_tree_fd: int = -1,
 ) -> None:
     """Execute the holder loop: set propagation, chroot, signal, then wait.
 
-    This function never returns - it sleeps forever, execs *foreground*'s
-    command, or calls ``os._exit``.
 
     Args:
         notify_fd: File descriptor to write the readiness byte to.
         rootfs: Optional root filesystem to ``chroot`` into.
-        foreground: What to exec once the parent gives the go-ahead, instead
-            of sleeping.
         idmap_r: Read end of the idmap handshake; stacked with
             *idmap_tree_fd* before the chroot when set.
         idmap_tree_fd: Detached clone of *rootfs* to stack idmapped.
@@ -649,10 +578,9 @@ def _run_holder(
     if rootfs is not None and idmap_r >= 0 and idmap_tree_fd >= 0:
         _stack_idmapped_rootfs(idmap_r, idmap_tree_fd, rootfs)
 
-    if foreground is None:
-        from chroot_distro.syscalls.chroot import _close_fds_above
+    from chroot_distro.syscalls.chroot import _close_fds_above
 
-        _close_fds_above((notify_fd,))
+    _close_fds_above((notify_fd,))
 
     if rootfs is not None:
         try:
@@ -670,9 +598,6 @@ def _run_holder(
     finally:
         os.close(notify_fd)
 
-    if foreground is not None:
-        _exec_foreground(foreground)
-
     # Parking is the point: the namespaces live as long as this process does.
     # PEP 475 restarts the sleep across every SIGCHLD the reaper wakes for.
     _install_holder_signals()
@@ -683,57 +608,6 @@ def _run_holder(
     except (KeyboardInterrupt, SystemExit) as exc:
         log.debug("Holder process interrupted: %s", exc)
     os._exit(0)
-
-
-def _exec_foreground(fg: ForegroundExec) -> None:
-    """Wait for the go byte, then become *fg*'s command. Never returns.
-
-    Already inside the namespaces; what is left is the terminal, the root, the
-    identity, and the exec.
-    """
-    from chroot_distro.syscalls.chroot import (
-        _close_fds_above,
-        _report_guest_launch_failure,
-        _setup_child_pty,
-        _try_exec,
-        enter_chroot,
-    )
-
-    try:
-        go = os.read(fg.go_fd, 1)
-    except OSError:
-        go = b""
-    finally:
-        with contextlib.suppress(OSError):
-            os.close(fg.go_fd)
-
-    if go != b"\n":
-        # The parent gave up on the setup this command depends on.
-        os._exit(1)
-
-    try:
-        if fg.stdio_fd >= 0:
-            _setup_child_pty(fg.stdio_master_fd, fg.stdio_fd)
-        else:
-            os.setsid()
-
-        _close_fds_above(())
-
-        enter_chroot(
-            fg.rootfs,
-            uid=fg.uid,
-            gid=fg.gid,
-            groups=fg.groups,
-            workdir=fg.workdir,
-            fallback_workdir=fg.fallback_workdir,
-            drop_caps=fg.drop_caps,
-            no_new_privs=fg.no_new_privs,
-        )
-
-        _try_exec(fg.command, fg.env if fg.env is not None else dict(os.environ))
-    except BaseException as exc:
-        _report_guest_launch_failure(exc)
-        os._exit(127)
 
 
 def _reap_child(pid: int) -> None:

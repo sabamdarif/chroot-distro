@@ -81,7 +81,6 @@ from chroot_distro.syscalls.nsenter import (
 )
 from chroot_distro.syscalls.umount import native_umount
 from chroot_distro.syscalls.unshare import (
-    ForegroundExec,
     create_holder_process,
 )
 from chroot_distro.syscalls.unshare import (
@@ -130,7 +129,7 @@ ISOLATION_TIER_CAPDROP = "C"
 # What it does not buy: the idmap cancels the userns translation, so a file
 # the guest creates lands on disk as the same uid it appears to be inside
 # (container root mints host-uid-0 files). Scope: only the chrooted sleeping
-# holder (max isolation); foreground and CD_USE_NS holders keep Tier A, since
+# holder (max isolation); CD_USE_NS holders keep Tier A, since
 # host binds would appear nobody-owned under a subordinate map.
 _TIER_B_ROOTFS_IDMAP_READY = True
 
@@ -617,11 +616,6 @@ class NamespaceHolder:
     ns_flags: int  # CLONE_NEW* bitmask
     container_name: str
     launcher_pid: int = -1
-    master_fd: int = -1
-    # True only for a holder that execs the session's command itself (a
-    # ForegroundExec). A plain parked holder also has a live launcher_pid,
-    # so that alone cannot tell the two apart.
-    is_foreground: bool = False
 
     def _live_ns_flags(self) -> int:
         """Return ns_flags minus any namespace not openable right now."""
@@ -835,7 +829,6 @@ def get_live_holder(container_name: str, *, state_fd: int | None = None) -> Name
 def _create_holder(
     container_name: str,
     flags: int,
-    foreground: ForegroundExec | None = None,
     rootfs: str | None = None,
     id_map: tuple[str, str] | None = None,
     *,
@@ -844,18 +837,13 @@ def _create_holder(
     """Create a new namespace holder process.
 
     *rootfs* makes the holder chroot itself before it starts holding (maximum
-    isolation, so ``/proc/<pid>/root`` cannot reach the host); *foreground*
-    makes it exec the session's own command once the caller says the mounts are
-    ready, instead of parking. They are alternatives: a foreground holder does
-    its own chroot after that go-ahead.
+    isolation, so ``/proc/<pid>/root`` stays inside that rootfs).
 
     *id_map* is the ``(uid_map, gid_map)`` to write when *flags* include
     ``CLONE_NEWUSER``; when omitted it defaults to this host's tier map.
     """
     with _state_dir(container_name, state_fd=state_fd, create=True) as fd:
         _remove_holder_state(container_name, state_fd=fd)
-
-        self_chroot_holder = bool(rootfs) or foreground is not None
 
         idmap_tree_fd = -1
         if id_map is None and (flags & CLONE_NEWUSER):
@@ -877,7 +865,6 @@ def _create_holder(
                 flags,
                 rootfs=rootfs,
                 id_map=id_map,
-                foreground=foreground,
                 idmap_tree_fd=idmap_tree_fd,
             )
         except HolderIdmapError as exc:
@@ -896,7 +883,6 @@ def _create_holder(
                     flags,
                     rootfs=rootfs,
                     id_map=resolve_userns_map(ISOLATION_TIER_USERNS),
-                    foreground=foreground,
                     idmap_tree_fd=-1,
                 )
             except (OSError, RuntimeError) as exc2:
@@ -931,7 +917,7 @@ def _create_holder(
             payload = f"{holder_pid}\n"
             if start_time is not None:
                 payload += f"{start_time}\n"
-            if self_chroot_holder:
+            if rootfs:
                 payload += "custom\n"
             _write_state(fd, "holder.pid", payload)
             _write_holder_flags(container_name, flags, state_fd=fd)
@@ -943,8 +929,6 @@ def _create_holder(
                 ns_flags=flags,
                 container_name=container_name,
                 launcher_pid=launcher_pid,
-                master_fd=foreground.stdio_master_fd if foreground is not None else -1,
-                is_foreground=foreground is not None,
             )
 
         except BaseException:
@@ -978,7 +962,6 @@ def _spawn_holder(
     *,
     rootfs: str | None,
     id_map: tuple[str, str] | None,
-    foreground: ForegroundExec | None,
     idmap_tree_fd: int,
 ) -> tuple[int, int]:
     """Call create_holder_process, closing the clone fd on ordinary failure.
@@ -991,7 +974,6 @@ def _spawn_holder(
             flags,
             rootfs=rootfs,
             id_map=id_map,
-            foreground=foreground,
             idmap_tree_fd=idmap_tree_fd,
         )
     except (OSError, RuntimeError):
@@ -1003,7 +985,6 @@ def _spawn_holder(
 
 def acquire_holder(
     container_name: str,
-    foreground: ForegroundExec | None = None,
     rootfs: str | None = None,
     id_map: tuple[str, str] | None = None,
     *,
@@ -1015,7 +996,7 @@ def acquire_holder(
         if existing is not None:
             return existing
         flags = probe_unshare_flags()
-        return _create_holder(container_name, flags, foreground=foreground, rootfs=rootfs, id_map=id_map, state_fd=fd)
+        return _create_holder(container_name, flags, rootfs=rootfs, id_map=id_map, state_fd=fd)
 
 
 def release_holder(container_name: str, *, state_fd: int | None = None) -> None:

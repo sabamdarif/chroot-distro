@@ -102,7 +102,7 @@ def test_first_session_prepares_image_volume_before_mounts(session_setup, monkey
     args.user = f"{os.geteuid()}:{os.getegid()}"
     manifest = {"image_config": {"config": {"Volumes": {"/image/volume": {}}}}}
     (root.parent / "manifest.json").write_text(json.dumps(manifest))
-    holder = (SimpleNamespace(pid=1234, launcher_pid=1234, is_foreground=False, _live_ns_flags=lambda: 0)
+    holder = (SimpleNamespace(pid=1234, launcher_pid=1234, _live_ns_flags=lambda: 0)
               if namespaced else None)
     login.namespace.should_use_namespaces.return_value = namespaced
     monkeypatch.setattr(login.namespace, "acquire_holder", Mock(return_value=holder))
@@ -293,7 +293,7 @@ def test_joining_session_preserves_live_session(session_setup, monkeypatch):
     (data / "sessions").write_text("1")
     login.session.get_active_chroot_pids.return_value = [1234]
     login.namespace.should_use_namespaces.return_value = True
-    holder = SimpleNamespace(pid=1234, is_foreground=False, _live_ns_flags=lambda: 0)
+    holder = SimpleNamespace(pid=1234, _live_ns_flags=lambda: 0)
     monkeypatch.setattr(login.namespace, "get_live_holder", Mock(return_value=holder))
     monkeypatch.setattr(login.namespace, "release_holder", Mock())
     monkeypatch.setattr(login, "_prepare_guest_directories", Mock())
@@ -365,7 +365,7 @@ def test_parked_holder_forwards_no_new_privs(session_setup, monkeypatch, command
     from chroot_distro.commands import run
 
     login, _, data = session_setup
-    holder = SimpleNamespace(pid=1234, is_foreground=False, _live_ns_flags=Mock(return_value=0))
+    holder = SimpleNamespace(pid=1234, _live_ns_flags=Mock(return_value=0))
     acquire = Mock(return_value=holder)
     reuse = Mock(return_value=holder)
     login.namespace.should_use_namespaces.return_value = True
@@ -2094,7 +2094,7 @@ class _FakeTime:
         self.now += seconds
 
 
-def test_reap_session_processes_sigterms_and_spares_exiting_pids(monkeypatch):
+def test_reap_session_processes_sigterms_and_spares_exiting_pids(monkeypatch, tmp_path):
     import chroot_distro.commands.login as login_mod
 
     killed = []
@@ -2105,7 +2105,8 @@ def test_reap_session_processes_sigterms_and_spares_exiting_pids(monkeypatch):
         return [111, 222] if seq["n"] == 1 else []
 
     monkeypatch.setattr(login_mod.session, "get_active_chroot_pids", fake_pids)
-    monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    monkeypatch.setattr(login_mod, "open_container_rootfs", lambda name: os.open(tmp_path, os.O_DIRECTORY))
+    monkeypatch.setattr(login_mod, "_signal_rootfs_process", lambda pid, sig, root: killed.append((pid, sig)))
     monkeypatch.setattr(login_mod, "_time", _FakeTime())
 
     login_mod._reap_session_processes("debian")
@@ -2113,12 +2114,13 @@ def test_reap_session_processes_sigterms_and_spares_exiting_pids(monkeypatch):
     assert killed == [(111, signal.SIGTERM), (222, signal.SIGTERM)]
 
 
-def test_reap_session_processes_sigkills_survivors(monkeypatch):
+def test_reap_session_processes_sigkills_survivors(monkeypatch, tmp_path):
     import chroot_distro.commands.login as login_mod
 
     killed = []
     monkeypatch.setattr(login_mod.session, "get_active_chroot_pids", lambda name: [333])
-    monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    monkeypatch.setattr(login_mod, "open_container_rootfs", lambda name: os.open(tmp_path, os.O_DIRECTORY))
+    monkeypatch.setattr(login_mod, "_signal_rootfs_process", lambda pid, sig, root: killed.append((pid, sig)))
     monkeypatch.setattr(login_mod, "_time", _FakeTime())
 
     login_mod._reap_session_processes("debian")
@@ -2126,7 +2128,7 @@ def test_reap_session_processes_sigkills_survivors(monkeypatch):
     assert killed == [(333, signal.SIGTERM), (333, signal.SIGKILL)]
 
 
-def test_reap_session_processes_excludes_pid_and_skips_when_empty(monkeypatch):
+def test_reap_session_processes_excludes_pid_and_skips_when_empty(monkeypatch, tmp_path):
     import chroot_distro.commands.login as login_mod
 
     killed = []
@@ -2137,7 +2139,8 @@ def test_reap_session_processes_excludes_pid_and_skips_when_empty(monkeypatch):
         return [111, 222] if seq["n"] == 1 else []
 
     monkeypatch.setattr(login_mod.session, "get_active_chroot_pids", fake_pids)
-    monkeypatch.setattr(os, "kill", lambda pid, sig: killed.append((pid, sig)))
+    monkeypatch.setattr(login_mod, "open_container_rootfs", lambda name: os.open(tmp_path, os.O_DIRECTORY))
+    monkeypatch.setattr(login_mod, "_signal_rootfs_process", lambda pid, sig, root: killed.append((pid, sig)))
     monkeypatch.setattr(login_mod, "_time", _FakeTime())
 
     # The holder pid stays out of the sweep: it must survive the unmount.
@@ -2203,23 +2206,68 @@ def test_termux_run_keeps_path_override_out_of_persistent_profile(session_setup,
     assert profile.read_text() == "# existing login profile\n"
 
 
-@pytest.mark.parametrize(("requested", "available", "refresh"), [
-    (False, False, True),
-    (True, True, False),
-    (True, False, False),
+@pytest.mark.parametrize(("image_path", "override", "bind", "expected"), [
+    (None, None, "auto", "/usr/lib/wsl/lib"),
+    ("/image/lib", None, "auto", "/image/lib:/usr/lib/wsl/lib"),
+    ("/usr/lib/wsl/lib", None, "auto", "/usr/lib/wsl/lib"),
+    ("/image/lib", "", "auto", ""),
+    ("/image/lib", None, "override", "/image/lib"),
+    (None, None, "none", None),
 ])
-def test_guest_loader_refresh_respects_requested_namespaces(session_setup, monkeypatch, requested, available, refresh):
+def test_wsl_loader_path_follows_automatic_binds(session_setup, monkeypatch, image_path, override, bind, expected):
     login, args, _ = session_setup
-    login.namespace.should_use_namespaces.return_value = requested
-    login.isolation.probe_isolation.return_value = SimpleNamespace(missing_mandatory=not available, has_userns=False)
+    root = Path(login.container_rootfs("demo"))
+    image_env = [] if image_path is None else [f"LD_LIBRARY_PATH={image_path}"]
+    (root.parent / "manifest.json").write_text(json.dumps({"image_config": {"config": {"Env": image_env}}}))
+    if override is not None:
+        args.env = [f"LD_LIBRARY_PATH={override}"]
+
+    source = login.WSL_LIB_ROOT if bind == "auto" else "/another/wsl"
+    binds = [(source, str(root / "usr/lib/wsl"))] if bind != "none" else []
     monkeypatch.setattr(login, "detect_nvidia_gpu", Mock(return_value=True))
-    monkeypatch.setattr(login, "is_wsl", Mock(return_value=False))
-    monkeypatch.setattr(login, "run_ldconfig_in_chroot", Mock())
-    monkeypatch.setattr(login.bindings, "get_bindings", Mock(return_value=([], [])))
-    holder = SimpleNamespace(pid=1234, is_foreground=False, _live_ns_flags=lambda: 0)
-    monkeypatch.setattr(login.namespace, "acquire_holder", Mock(return_value=holder))
+    monkeypatch.setattr(login, "is_wsl", Mock(return_value=True))
+    monkeypatch.setattr(login, "setup_ldconfig_for_wsl", Mock())
+    monkeypatch.setattr(login.bindings, "get_bindings", Mock(return_value=(binds, [])))
+
+    login._command_login_inner_once("demo", args)
+
+    env = login.chroot_and_run.call_args.kwargs["env"]
+    assert env.get("LD_LIBRARY_PATH") == expected
+    assert login.setup_ldconfig_for_wsl.called == (bind == "auto")
+    assert login.bindings.get_bindings.call_args.kwargs["nvidia_integration"]
+
+
+def test_first_namespaced_run_joins_the_parked_holder(session_setup, monkeypatch):
+    login, args, _ = session_setup
+    args._run_inner = ["/bin/sh", "-c", "exit 42"]
+    login.namespace.should_use_namespaces.return_value = True
+    holder = SimpleNamespace(pid=1234, _live_ns_flags=lambda: login.namespace.CLONE_NEWPID)
+    acquire = Mock(return_value=holder)
+    monkeypatch.setattr(login.namespace, "acquire_holder", acquire)
     monkeypatch.setattr(login.namespace, "release_holder", Mock())
     monkeypatch.setattr(login.isolation, "finalize_holder", Mock())
-    login._command_login_inner_once("demo", args)
-    assert login.run_ldconfig_in_chroot.called == refresh
-    assert login.bindings.get_bindings.call_args.kwargs["nvidia_integration"]
+    login.enter_and_run_with_pty.return_value = 42
+
+    with pytest.raises(SystemExit) as exc:
+        login._command_login_inner_once("demo", args)
+    assert exc.value.code == 42
+    assert acquire.call_args.kwargs == {"rootfs": None, "state_fd": ANY}
+    assert login.enter_and_run_with_pty.call_args.args == (1234, login.namespace.CLONE_NEWPID, args._run_inner)
+    login.chroot_and_run.assert_not_called()
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="requires procfs")
+@pytest.mark.parametrize("matching", [True, False])
+def test_signal_rootfs_process_checks_identity_through_proc_descriptor(monkeypatch, tmp_path, matching):
+    from chroot_distro.commands import login
+
+    seen = []
+
+    def send(fd, signum):
+        seen.append(signum)
+        assert os.path.samestat(os.stat("root", dir_fd=fd), os.stat("/"))
+
+    monkeypatch.setattr(signal, "pidfd_send_signal", send, raising=False)
+    monkeypatch.setattr(os, "kill", lambda *args: pytest.fail("signal used a numeric PID"))
+    login._signal_rootfs_process(os.getpid(), signal.SIGTERM, os.stat("/" if matching else tmp_path))
+    assert seen == ([signal.SIGTERM] if matching else [])

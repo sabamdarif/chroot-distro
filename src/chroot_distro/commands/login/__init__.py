@@ -56,19 +56,16 @@ CLONE_NEWNS gets chroot-only, each with a warning naming the protection lost.
 Because `--isolated` binds nothing at all, `--bind` and the `--shared-*` flags are
 reported as ignored rather than quietly dropped.
 
-Entering has four forms: `chroot_and_run` when there is no holder, waiting on a
-foreground holder that execs the command itself (entering one would hang the
-session forever), `enter_and_run_with_pty` into a parked holder, and
-`spawn_detached` for `--detach`. The no-new-privileges flag applies to the
-child that runs the command, including when it joins a parked holder.
+A parked holder keeps namespaces alive across sessions. Foreground commands
+use `chroot_and_run` or `enter_and_run_with_pty`, and each waits for its own
+descendants before teardown. `spawn_detached` starts detached runs. The
+no-new-privileges flag also applies when a command joins a holder.
 
 Detached output uses a validated append descriptor under pinned runtime storage.
 Startup failures close resources before the shared teardown; after a successful
 fork, parent cleanup and diagnostics must leave the child's session standing.
 
 Foreground PTY output failures reach dispatch after session teardown and lock release.
-Command display uses a parked holder. It balances the temporary session
-under the setup lock before writing the command to stdout.
 """
 
 import contextlib
@@ -138,10 +135,10 @@ from chroot_distro.helpers.display import (
 from chroot_distro.helpers.isolation import resolve_isolated, safe_hostname
 from chroot_distro.helpers.namespace import NamespaceError
 from chroot_distro.helpers.nvidia import (
+    WSL_LIB_ROOT,
     detect_nvidia_gpu,
     is_wsl,
     nvidia_env_vars,
-    run_ldconfig_in_chroot,
     setup_ldconfig_for_wsl,
 )
 from chroot_distro.helpers.rootfs import ensure_hosts_entry, write_resolv_conf
@@ -164,9 +161,9 @@ from chroot_distro.paths import (
     open_container_log,
     open_container_rootfs,
 )
+from chroot_distro.syscalls.capabilities import mkdir_as
 from chroot_distro.syscalls.chroot import PtyOutputError, chroot_and_run, enter_chroot, spawn_detached
 from chroot_distro.syscalls.nsenter import enter_and_run_with_pty
-from chroot_distro.syscalls.unshare import ForegroundExec
 
 log = logging.getLogger(__name__)
 
@@ -178,6 +175,18 @@ _safe_hostname = safe_hostname
 # Grace periods of the exit sweep, matching kill.py's escalation.
 _REAP_TERM_GRACE_SECS = 1.0
 _REAP_KILL_WAIT_SECS = 2.0
+
+
+def _signal_rootfs_process(pid: int, signum: int, root_stat: os.stat_result) -> None:
+    send_signal = getattr(_signal, "pidfd_send_signal", None)
+    if send_signal is None:
+        return
+    proc_fd = os.open(f"/proc/{pid}", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if os.path.samestat(root_stat, os.stat("root", dir_fd=proc_fd)):
+            send_signal(proc_fd, signum)
+    finally:
+        os.close(proc_fd)
 
 
 def _reap_session_processes(container_name: str, *, exclude_pid: int | None = None) -> list[int]:
@@ -206,22 +215,29 @@ def _reap_session_processes(container_name: str, *, exclude_pid: int | None = No
     pids = _sweep_pids()
     if not pids:
         return []
-    for pid in pids:
-        with contextlib.suppress(OSError):
-            os.kill(pid, _signal.SIGTERM)
-    deadline = _time.monotonic() + _REAP_TERM_GRACE_SECS
-    while _time.monotonic() < deadline and _sweep_pids():
-        _time.sleep(0.05)
-    survivors = _sweep_pids()
-    if not survivors:
-        return []
-    for pid in survivors:
-        with contextlib.suppress(OSError):
-            os.kill(pid, _signal.SIGKILL)
-    deadline = _time.monotonic() + _REAP_KILL_WAIT_SECS
-    while _time.monotonic() < deadline and _sweep_pids():
-        _time.sleep(0.05)
-    return _sweep_pids()
+    try:
+        root_fd = open_container_rootfs(container_name)
+    except OSError:
+        return pids
+
+    try:
+        root_stat = os.fstat(root_fd)
+        for signum, delay in (
+            (_signal.SIGTERM, _REAP_TERM_GRACE_SECS),
+            (_signal.SIGKILL, _REAP_KILL_WAIT_SECS),
+        ):
+            for pid in pids:
+                with contextlib.suppress(OSError):
+                    _signal_rootfs_process(pid, signum, root_stat)
+            deadline = _time.monotonic() + delay
+            while _time.monotonic() < deadline:
+                if not _sweep_pids():
+                    return []
+                _time.sleep(0.05)
+            pids = _sweep_pids()
+        return pids
+    finally:
+        os.close(root_fd)
 
 
 def _exit_teardown(container_name: str, rootfs: str, holder, sess_handle) -> None:
@@ -672,14 +688,14 @@ def _translate_host_path_to_guest(host_path: str, rootfs: str, resolved_binds: l
 
 
 def _create_missing_guest_directory(
-    root_fd: int, guest_path: str, uid: int, gid: int, mode: int, *, follow_leaf: bool
+    root_fd: int, guest_path: str, uid: int, gid: int, *, home: bool
 ) -> None:
     if not guest_path.startswith("/") or "\0" in guest_path:
         raise ValueError("expected an absolute guest path")
     path = [part for part in guest_path.split("/") if part not in ("", ".")]
     if not path:
         return
-    if follow_leaf:
+    if home:
         parts = safe_resolve_parts_at(root_fd, path)
     else:
         if ".." in path:
@@ -691,14 +707,12 @@ def _create_missing_guest_directory(
     if not parts:
         return
 
-    parent_fd = dirfd.descend_at(root_fd, parts[:-1], same_mount=True)
+    parent_fd = dirfd.descend_at(root_fd, parts[:-1], create=home, mkdir_mode=0o755, same_mount=True)
     try:
         if dirfd.exists_at(parent_fd, parts[-1]):
             return
-        if (uid, gid) != (os.geteuid(), os.getegid()) or os.fstat(parent_fd).st_gid != gid:
-            raise PermissionError(errno.EPERM, "create the directory with the guest's owner and group first")
         with contextlib.suppress(FileExistsError):
-            os.mkdir(parts[-1], mode, dir_fd=parent_fd)
+            mkdir_as(parent_fd, parts[-1], 0o700 if home else 0o755, uid, gid)
     finally:
         os.close(parent_fd)
 
@@ -711,7 +725,7 @@ def _prepare_guest_directories(container_name: str, paths: list[str], uid: int, 
             return
         for guest_path in paths:
             try:
-                _create_missing_guest_directory(root_fd, guest_path, uid, gid, 0o700 if home else 0o755, follow_leaf=home)
+                _create_missing_guest_directory(root_fd, guest_path, uid, gid, home=home)
             except (OSError, ValueError) as exc:
                 warn(f"cannot create guest directory {quote_path(guest_path)}: {quote_path(str(exc))}")
 
@@ -859,7 +873,7 @@ def _command_login_inner_once(container_name: str, args) -> None:
     # name its drivers.
     has_nvidia = False
     want_mesa = False
-    if not IS_TERMUX and not minimal and not max_isolation:
+    if not IS_TERMUX and not minimal and not skip_extra_mounts:
         has_nvidia = detect_nvidia_gpu()
         want_mesa = not has_nvidia
 
@@ -1064,15 +1078,25 @@ def _command_login_inner_once(container_name: str, args) -> None:
     if login_wd:
         login_wd = _translate_host_path_to_guest(login_wd, rootfs, resolved_binds)
 
-    if has_nvidia and is_wsl():
-        with _open_setup_rootfs(container_name) as root_fd:
-            if root_fd is not None:
-                setup_ldconfig_for_wsl(root_fd)
-
     if has_nvidia:
         for key, val in nvidia_env_vars().items():
             if key not in user_keys:
                 child_env[key] = val
+
+        if is_wsl():
+            try:
+                wsl_target = resolve_rootfs_path(rootfs, WSL_LIB_ROOT)
+            except OSError:
+                wsl_target = None
+            if (WSL_LIB_ROOT, wsl_target) in resolved_binds:
+                with _open_setup_rootfs(container_name) as root_fd:
+                    if root_fd is not None:
+                        setup_ldconfig_for_wsl(root_fd)
+                if "LD_LIBRARY_PATH" not in user_keys:
+                    current = child_env.get("LD_LIBRARY_PATH", "")
+                    wsl_lib = f"{WSL_LIB_ROOT}/lib"
+                    if wsl_lib not in current.split(":"):
+                        child_env["LD_LIBRARY_PATH"] = f"{current}:{wsl_lib}" if current else wsl_lib
 
     fallback_workdir = None
     if run_inner is None:
@@ -1091,22 +1115,6 @@ def _command_login_inner_once(container_name: str, args) -> None:
     )
 
     holder = None
-    pipe_w = None
-    master_fd = -1
-
-    def _abandon_holder_fds() -> None:
-        """Close the go pipe and the session terminal after a failed setup.
-
-        The go byte is never coming, and a foreground holder reads the closed
-        pipe as the parent having given up.
-        """
-        nonlocal pipe_w, master_fd
-        for fd in (pipe_w, master_fd):
-            if fd is not None and fd >= 0:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-        pipe_w = None
-        master_fd = -1
 
     resolved_bind_options: dict[str, str] = {}
     for guest_dst, opts in bind_options_map.items():
@@ -1155,58 +1163,11 @@ def _command_login_inner_once(container_name: str, args) -> None:
         if sess_count == 1:
             try:
                 if use_namespaces:
-                    # A detached run must use the plain holder + nsenter: the
-                    # synchronized foreground holder execs the command itself,
-                    # so it can't be backgrounded. A foreground run uses the
-                    # foreground holder even under max isolation, because it
-                    # chroots into the rootfs itself (_exec_foreground's
-                    # enter_chroot) before execing, so the command is PID 1 and
-                    # the chroot /proc/1/root escape stays closed.
-                    _detach_run = getattr(args, "detach", False) and run_inner is not None
-                    if run_inner is not None and not _detach_run:
-                        from chroot_distro.syscalls.chroot import _copy_terminal_size
-
-                        pipe_r, pipe_w = os.pipe()
-                        slave_fd = -1
-                        if os.isatty(0):
-                            master_fd, slave_fd = os.openpty()
-                            _copy_terminal_size(0, master_fd)
-                        try:
-                            holder = namespace.acquire_holder(
-                                container_name,
-                                state_fd=state_fd,
-                                foreground=ForegroundExec(
-                                    go_fd=pipe_r,
-                                    rootfs=chroot_config.rootfs,
-                                    command=chroot_config.command,
-                                    env=child_env,
-                                    stdio_fd=slave_fd,
-                                    stdio_master_fd=master_fd,
-                                    uid=chroot_config.uid,
-                                    gid=chroot_config.gid,
-                                    groups=chroot_config.groups,
-                                    workdir=chroot_config.workdir,
-                                    fallback_workdir=chroot_config.fallback_workdir,
-                                    drop_caps=not has_userns,
-                                    no_new_privs=no_new_privs,
-                                ),
-                            )
-                        finally:
-                            os.close(pipe_r)
-                            if slave_fd >= 0:
-                                os.close(slave_fd)
-                        if holder.launcher_pid < 0:
-                            # A holder was already running, so nothing is going
-                            # to exec the command; the session runs it itself.
-                            _abandon_holder_fds()
-                    else:
-                        # Under max isolation the holder chroots before
-                        # sleeping, so /proc/<pid>/root cannot reach the host.
-                        holder = namespace.acquire_holder(
-                            container_name,
-                            rootfs=rootfs if (max_isolation and use_namespaces) else None,
-                            state_fd=state_fd,
-                        )
+                    holder = namespace.acquire_holder(
+                        container_name,
+                        rootfs=rootfs if max_isolation else None,
+                        state_fd=state_fd,
+                    )
                     isolation.finalize_holder(holder, container_name, hostname=hostname_arg, state_fd=state_fd)
                 else:
                     namespace.write_isolation_mode(container_name, namespace.ISOLATION_MODE_HOST, state_fd=state_fd)
@@ -1222,7 +1183,6 @@ def _command_login_inner_once(container_name: str, args) -> None:
                     chroot_config.gid or 0,
                 )
             except BaseException as exc:
-                _abandon_holder_fds()
                 with contextlib.suppress(Exception):
                     mount_manager.unmount_all(rootfs, holder=holder)
                 if holder is not None:
@@ -1256,7 +1216,6 @@ def _command_login_inner_once(container_name: str, args) -> None:
                     best_effort_sources=bindings.best_effort_bind_sources(),
                 )
             except Exception as e:
-                _abandon_holder_fds()
                 with contextlib.suppress(Exception):
                     mount_manager.unmount_all(rootfs, holder=holder)
                 if holder is not None:
@@ -1310,7 +1269,6 @@ def _command_login_inner_once(container_name: str, args) -> None:
                         best_effort_sources=bindings.best_effort_bind_sources(),
                     )
             except Exception as e:
-                _abandon_holder_fds()
                 with contextlib.suppress(Exception):
                     mount_manager.unmount_all(rootfs, holder=holder)
                 if holder is not None:
@@ -1327,9 +1285,6 @@ def _command_login_inner_once(container_name: str, args) -> None:
                 crit_error(f"Failed to apply special mounts: {e}")
                 sys.exit(1)
 
-            if has_nvidia and not use_ns_requested:
-                run_ldconfig_in_chroot(rootfs)
-
             if image_ports:
                 from chroot_distro.message import log_info
 
@@ -1337,14 +1292,6 @@ def _command_login_inner_once(container_name: str, args) -> None:
 
             session.save_mount_options(container_name, current_opts, state_fd=state_fd)
 
-            # The foreground holder blocks on this pipe until the mounts exist.
-            if pipe_w is not None:
-                try:
-                    os.write(pipe_w, b"\n")
-                    os.close(pipe_w)
-                    pipe_w = None
-                except OSError as exc:
-                    log.warning("Failed to trigger mount namespace holder process: %s", exc)
         else:
             # Not the first session: an existing mount cannot be re-made under a
             # live session, so only the isolation level is refused and only what
@@ -1452,63 +1399,45 @@ def _command_login_inner_once(container_name: str, args) -> None:
         )
         return
 
-    exit_code = 0
-
-    # Only a foreground holder execs the command itself and exits through its
-    # launcher. A sleeping holder (isolated login, CD_USE_NS) also has a live
-    # launcher_pid but never execs it, so it must be entered below to run the
-    # command; waiting on its launcher here would hang the session forever.
-    if holder is not None and holder.is_foreground:
-        supervised = holder.pid != holder.launcher_pid
-        try:
-            from chroot_distro.syscalls.chroot import _pty_relay, _wait_for_child_with_signals
-
-            if holder.master_fd >= 0:
-                exit_code = _pty_relay(holder.master_fd, holder.launcher_pid, supervised=supervised)
-            else:
-                exit_code = _wait_for_child_with_signals(holder.launcher_pid, supervised=supervised)
-        finally:
-            _exit_teardown(container_name, rootfs, holder, _sess_handle)
-    else:
-        try:
-            if holder is None:
-                exit_code = chroot_and_run(
+    try:
+        if holder is None:
+            exit_code = chroot_and_run(
+                chroot_config.rootfs,
+                chroot_config.command,
+                uid=chroot_config.uid,
+                gid=chroot_config.gid,
+                groups=chroot_config.groups,
+                workdir=chroot_config.workdir,
+                fallback_workdir=chroot_config.fallback_workdir,
+                env=child_env,
+                drop_caps=not has_userns,
+                no_new_privs=no_new_privs,
+            ).returncode
+        else:
+            # The chroot is the child's own last step, after setns(2) and
+            # the capability drop.
+            def _enter() -> None:
+                enter_chroot(
                     chroot_config.rootfs,
-                    chroot_config.command,
                     uid=chroot_config.uid,
                     gid=chroot_config.gid,
                     groups=chroot_config.groups,
                     workdir=chroot_config.workdir,
                     fallback_workdir=chroot_config.fallback_workdir,
-                    env=child_env,
-                    drop_caps=not has_userns,
                     no_new_privs=no_new_privs,
-                ).returncode
-            else:
-                # The chroot is the child's own last step, after setns(2) and
-                # the capability drop.
-                def _enter() -> None:
-                    enter_chroot(
-                        chroot_config.rootfs,
-                        uid=chroot_config.uid,
-                        gid=chroot_config.gid,
-                        groups=chroot_config.groups,
-                        workdir=chroot_config.workdir,
-                        fallback_workdir=chroot_config.fallback_workdir,
-                        no_new_privs=no_new_privs,
-                        regain_ids=True,
-                    )
-
-                exit_code = enter_and_run_with_pty(
-                    holder.pid,
-                    holder._live_ns_flags(),
-                    chroot_config.command,
-                    env=child_env,
-                    drop_caps=not has_userns,
-                    setup=_enter,
+                    regain_ids=True,
                 )
-        finally:
-            _exit_teardown(container_name, rootfs, holder, _sess_handle)
+
+            exit_code = enter_and_run_with_pty(
+                holder.pid,
+                holder._live_ns_flags(),
+                chroot_config.command,
+                env=child_env,
+                drop_caps=not has_userns,
+                setup=_enter,
+            )
+    finally:
+        _exit_teardown(container_name, rootfs, holder, _sess_handle)
 
     if exit_code:
         # Map signal death (negative code) to the shell's 128+signal.

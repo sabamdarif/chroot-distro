@@ -704,18 +704,52 @@ def test_login_refuses_invalid_passwd_uid(container_store, account_files, uid):
         login._resolve_login_user("box", "demo")
 
 
-def test_home_creation_checks_owner_and_follows_guest_alias(container_store, monkeypatch):
+def test_home_creation_builds_missing_parents_and_follows_guest_alias(container_store):
     root = container_store
-    (root / "homes").mkdir()
     (root / "home").symlink_to("/homes")
     uid, gid = os.geteuid(), os.getegid()
-    login._prepare_guest_directories("box", ["/home/other", "/missing/leaf"], uid + 1, gid, home=True)
-    assert not (root / "homes/other").exists()
-    assert not (root / "missing").exists()
-    login._prepare_guest_directories("box", ["/home/demo"], uid, gid, home=True)
-    info = (root / "homes/demo").stat()
+    login._prepare_guest_directories("box", ["/home/nested/demo"], uid, gid, home=True)
+
+    assert stat.S_IMODE((root / "homes/nested").stat().st_mode) == 0o755
+    info = (root / "homes/nested/demo").stat()
     assert stat.S_IMODE(info.st_mode) == 0o700
     assert (info.st_uid, info.st_gid) == (uid, gid)
+
+
+def test_home_creation_uses_selected_ids_before_mkdir(container_store, monkeypatch):
+    from chroot_distro.syscalls import capabilities
+
+    parent = container_store / "home"
+    parent.mkdir()
+    uid, gid = os.geteuid() + 1, os.getegid() + 1
+    caller = os.getpid()
+    changes = []
+    original_mkdir = os.mkdir
+
+    def prctl(option, *args):
+        changes.append((option, *args))
+        return 0
+
+    def mkdir(name, mode, *, dir_fd):
+        assert os.getpid() != caller
+        assert os.path.samestat(os.fstat(dir_fd), parent.stat())
+        assert changes == [
+            (capabilities.PR_GET_SECUREBITS,),
+            (capabilities.PR_SET_SECUREBITS, capabilities.SECBIT_NO_SETUID_FIXUP),
+            ("gid", gid),
+            ("uid", uid),
+            (capabilities.PR_SET_DUMPABLE, 0),
+        ]
+        original_mkdir(name, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(capabilities, "libc_prctl", prctl)
+    monkeypatch.setattr(os, "setegid", lambda value: changes.append(("gid", value)))
+    monkeypatch.setattr(os, "seteuid", lambda value: changes.append(("uid", value)))
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    login._prepare_guest_directories("box", ["/home/demo"], uid, gid, home=True)
+
+    assert (parent / "demo").is_dir()
+    assert changes == []
 
 
 def test_termux_owner_uses_pinned_guest_home_or_host_app_owner(container_store, monkeypatch):
