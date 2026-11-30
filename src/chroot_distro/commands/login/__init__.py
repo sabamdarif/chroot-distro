@@ -46,12 +46,10 @@ A Termux rootfs is a separate shape rather than a variant: the session runs
 because Termux executables are commonly mode 700 and a mismatched uid cannot run
 them. On Android, cache setup creates directories only on the guest rootfs mount.
 
-Isolation degrades rather than failing, twice over. A max-isolation setup that
-dies on an Android kernel (SELinux, usually) raises `_MaxIsolationFallback` and
-the login is retried once in the old isolated mode, and a kernel without
-CLONE_NEWNS gets chroot-only, each with a warning naming the protection lost.
-Because `--isolated` binds nothing at all, `--bind` and the `--shared-*` flags are
-reported as ignored rather than quietly dropped.
+An Android kernel refusal can lead to one retry with an unchrooted holder.
+A missing mount namespace uses a chroot with a warning. Maximum isolation
+keeps its sharing restrictions in both cases. The authenticated holder
+determines namespace entry and capability drops.
 
 A parked holder keeps namespaces alive across sessions. Foreground commands
 use `chroot_and_run` or `enter_and_run_with_pty`, and each waits for its own
@@ -158,6 +156,7 @@ from chroot_distro.paths import (
     open_container_log,
     open_container_rootfs,
 )
+from chroot_distro.syscalls._constants import CLONE_NEWUSER
 from chroot_distro.syscalls.capabilities import mkdir_as
 from chroot_distro.syscalls.chroot import PtyOutputError, chroot_and_run, enter_chroot, spawn_detached
 from chroot_distro.syscalls.nsenter import enter_and_run_with_pty
@@ -249,6 +248,8 @@ def _exit_teardown(container_name: str, rootfs: str, holder, sess_handle) -> Non
     with session.lock(container_name) as state_fd:
         if sess_handle is not None:
             sess_handle.close()
+        if not namespace.generation_matches(container_name, holder, state_fd=state_fd):
+            return
         sess_count = session.decrement(container_name, state_fd=state_fd)
         if sess_count != 0:
             return
@@ -267,8 +268,9 @@ def _exit_teardown(container_name: str, rootfs: str, holder, sess_handle) -> Non
         mount_manager.unmount_all(rootfs, holder=holder)
         session.clear_mount_options(container_name, state_fd=state_fd)
         if holder is not None:
-            namespace.release_holder(container_name, state_fd=state_fd)
-        namespace.clear_isolation_mode(container_name, state_fd=state_fd)
+            namespace.release_holder(container_name, holder, state_fd=state_fd)
+        else:
+            namespace.clear_isolation_mode(container_name, state_fd=state_fd)
 
 
 def command_login(args) -> None:
@@ -648,11 +650,9 @@ def _command_login_inner(container_name: str, args) -> None:
     except _MaxIsolationFallback as exc:
         warn(
             "Maximum isolation could not be set up on this Android kernel "
-            f"({exc}). Falling back to the standard isolated mode (host /dev, "
-            "/sys and /proc are bound, with namespaces where the kernel "
-            "supports them). This is the pre-existing --isolated behaviour and "
-            "is NOT fully escape-proof on Android. Use a Linux host whose "
-            "kernel supports namespaces for maximum isolation."
+            f"({exc}). Retrying with an unchrooted namespace holder. "
+            "The guest still skips the extra host binds. The kernel may require "
+            "host devpts or sysfs mounts."
         )
         args._disable_max_isolation = True
         _command_login_inner_once(container_name, args)
@@ -761,6 +761,14 @@ def _open_setup_rootfs(container_name: str) -> Iterator[int | None]:
 
 
 def _prepare_login(container_name: str, args, state_fd: int, manifest, image_config, image_env):
+    isolated = resolve_isolated(args)
+    minimal = getattr(args, "minimal", False)
+    if minimal and isolated:
+        raise ChrootDistroError("--minimal cannot be combined with --isolated or CD_USE_ISOLATION.")
+    skip_extra_mounts = isolated
+    use_ns_requested = namespace.should_use_namespaces(isolated)
+    max_isolation = isolated and not getattr(args, "_disable_max_isolation", False)
+
     rootfs = container_rootfs(container_name)
 
     dist_type = _detect_dist_type(rootfs)
@@ -783,23 +791,11 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
     image_workdir = runtime_string(image_config, "WorkingDir") if default_workdir else None
     image_shell = next(iter(runtime_string_list(image_config, "Shell")), None) if run_inner is None else None
     _ensure_guest_arch_runnable(container_path, rootfs, claimed_arch=manifest_arch(manifest))
-    # `--isolated` or CD_USE_ISOLATION=1; CD_USE_NS (namespace-only) is
-    # handled separately by should_use_namespaces().
-    isolated = resolve_isolated(args)
-    minimal = getattr(args, "minimal", False)
-    # `--isolated` skips the extra host mounts AND uses namespaces; CD_USE_NS
-    # keeps every mount, so this tracks only the real flag.
-    skip_extra_mounts = isolated
-    use_ns_requested = namespace.should_use_namespaces(isolated)
-    # `--isolated` binds NOTHING from the host. `_disable_max_isolation` is
-    # set when max isolation fails mid-setup on Android (SELinux); the retry
-    # then runs the old isolated mode (host /dev, /sys, /proc bound again).
-    max_isolation = isolated and not getattr(args, "_disable_max_isolation", False)
     use_shared_home = getattr(args, "shared_home", False)
     shared_tmp = getattr(args, "shared_tmp", False)
     shared_display = getattr(args, "shared_display", False)
 
-    if max_isolation:
+    if isolated:
         disabled = []
         if use_shared_home:
             disabled.append("--shared-home")
@@ -835,7 +831,7 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
     # session's own view out of step with the container's real mounts.
     live_opts = session.live_mount_options(container_name, state_fd=state_fd)
     live_custom_binds = {}
-    if live_opts is not None and not max_isolation:
+    if live_opts is not None and not isolated and not minimal:
         shared_display = shared_display or bool(live_opts.get("shared_display"))
         shared_tmp = shared_tmp or bool(live_opts.get("shared_tmp"))
         use_shared_home = use_shared_home or bool(live_opts.get("shared_home"))
@@ -1027,10 +1023,8 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
                 warn(
                     "Mount namespace (CLONE_NEWNS) is not supported on this "
                     "kernel. This is the minimum requirement for namespace "
-                    "isolation. Falling back to chroot-only maximum isolation "
-                    "(no host paths bound, but without namespace isolation the "
-                    "container is NOT fully escape-proof, e.g. via "
-                    "/proc/<pid>/root)."
+                    "isolation. Continuing with a chroot and restricted host sharing. "
+                    "The guest shares the host PID and mount namespaces."
                 )
             else:
                 warn(
@@ -1044,7 +1038,7 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
         rootfs=rootfs,
         minimal=minimal,
         isolated=skip_extra_mounts,
-        max_isolation=max_isolation and use_namespaces,
+        max_isolation=isolated,
         use_namespaces=use_namespaces,
         use_userns=has_userns,
         shared_home=use_shared_home,
@@ -1103,7 +1097,7 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
 
     resolved_bind_options = {target: bindings._split_bind_spec(spec)[2] for target, spec in custom_binds.items()}
 
-    if max_isolation:
+    if isolated:
         session_env = {}
     elif run_inner is not None:
         # A `run` inherits the recorded env but never adds to it: --env given to
@@ -1121,6 +1115,7 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
         "shared_home": use_shared_home,
         "use_namespaces": use_namespaces,
         "isolated": max_isolation,
+        "minimal": minimal,
         "custom_env": session_env,
     }
 
@@ -1131,6 +1126,7 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
             use_namespaces=use_namespaces,
             host_mounts_exist=host_mounts_exist,
             max_isolation=max_isolation and use_namespaces,
+            state_fd=state_fd,
         )
     except NamespaceError as exc:
         crit_error(str(exc))
@@ -1144,9 +1140,10 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
         if sess_count == 1:
             if use_namespaces:
                 holder = namespace.acquire_holder(
-                    container_name, rootfs=rootfs if max_isolation else None, state_fd=state_fd
+                    container_name, rootfs=rootfs if max_isolation else None, state_fd=state_fd, target_rootfs=rootfs
                 )
                 isolation.finalize_holder(holder, container_name, hostname=hostname_arg, state_fd=state_fd)
+                has_userns = bool(holder.ns_flags & CLONE_NEWUSER)
             else:
                 namespace.write_isolation_mode(container_name, namespace.ISOLATION_MODE_HOST, state_fd=state_fd)
             with contextlib.suppress(MountError):
@@ -1178,7 +1175,7 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
 
             try:
                 host_dev = isolation.apply_special_mounts(
-                    rootfs, holder, max_isolation=max_isolation and use_namespaces, minimal=minimal, use_userns=has_userns
+                    rootfs, holder, max_isolation=isolated, minimal=minimal, use_userns=has_userns
                 ) is True
             except (OSError, RuntimeError) as exc:
                 if _can_fall_back_to_old_isolated(max_isolation, args):
@@ -1191,20 +1188,23 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
                 ))
         else:
             stored = live_opts or session.load_mount_options(container_name, state_fd=state_fd) or {}
-            if stored and (
-                max_isolation != bool(stored.get("isolated")) or use_namespaces != bool(stored.get("use_namespaces"))
-            ):
+            if (minimal and not stored) or (stored and (
+                max_isolation != bool(stored.get("isolated"))
+                or use_namespaces != bool(stored.get("use_namespaces"))
+                or minimal != bool(stored.get("minimal"))
+            )):
                 raise NamespaceError(
                     f"Container '{container_name}' is running with a different isolation mode. "
                     f"Run '{PROGRAM_NAME} unmount {container_name}' first."
                 )
             if use_namespaces:
-                holder = namespace.get_live_holder(container_name, state_fd=state_fd)
-                if holder is None or (max_isolation and not namespace.holder_is_max_isolation(container_name, state_fd=state_fd)):
+                holder = namespace.get_live_holder(container_name, state_fd=state_fd, target_rootfs=rootfs)
+                if holder is None or (holder.record is not None and holder.record.maximum != max_isolation):
                     raise NamespaceError(
                         f"Container '{container_name}' has no compatible namespace holder. "
                         f"Run '{PROGRAM_NAME} unmount {container_name}' first."
                     )
+                has_userns = bool(holder.ns_flags & CLONE_NEWUSER)
 
             rootfs_real = os.path.realpath(rootfs)
             active_mounts = {
@@ -1257,9 +1257,10 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
                 mount_manager.unmount_all(rootfs, holder=holder)
             if holder is not None:
                 with contextlib.suppress(Exception):
-                    namespace.release_holder(container_name, state_fd=state_fd)
-            with contextlib.suppress(Exception):
-                namespace.clear_isolation_mode(container_name, state_fd=state_fd)
+                    namespace.release_holder(container_name, holder, state_fd=state_fd)
+            else:
+                with contextlib.suppress(Exception):
+                    namespace.clear_isolation_mode(container_name, state_fd=state_fd)
         else:
             for target in reversed(added):
                 with contextlib.suppress(Exception):
@@ -1326,8 +1327,9 @@ def _command_login_inner_once(container_name: str, args) -> None:
                     groups=chroot_config.groups,
                     workdir=chroot_config.workdir,
                     fallback_workdir=chroot_config.fallback_workdir,
+                    drop_caps=not has_userns,
                     no_new_privs=no_new_privs,
-                    regain_ids=True,
+                    regain_ids=has_userns,
                 )
 
             exit_code = enter_and_run_with_pty(
@@ -1335,8 +1337,8 @@ def _command_login_inner_once(container_name: str, args) -> None:
                 holder._live_ns_flags(),
                 chroot_config.command,
                 env=child_env,
-                drop_caps=not has_userns,
                 setup=_enter,
+                join=lambda flags: holder.enter(flags, regain_ids=False),
             )
     finally:
         _exit_teardown(container_name, rootfs, holder, _sess_handle)
@@ -1374,14 +1376,13 @@ def _run_detached(
             extra_fds = (session_handle.fileno(),) if session_handle is not None else ()
             ns_flags = holder._live_ns_flags() if holder is not None else 0
             holder_pid = holder.pid if holder is not None else -1
-            from chroot_distro.syscalls._constants import CLONE_NEWPID, CLONE_NEWUSER
+            from chroot_distro.syscalls._constants import CLONE_NEWPID
 
             drop_caps = not bool(ns_flags & CLONE_NEWUSER)
 
             def _join_holder() -> None:
-                from chroot_distro.syscalls.nsenter import enter_namespaces
-
-                enter_namespaces(holder_pid, ns_flags, regain_ids=False)
+                assert holder is not None
+                holder.enter(ns_flags, regain_ids=False)
 
             def _become_guest() -> None:
                 enter_chroot(
@@ -1393,7 +1394,7 @@ def _run_detached(
                     fallback_workdir=chroot_config.fallback_workdir,
                     drop_caps=drop_caps,
                     no_new_privs=no_new_privs,
-                    regain_ids=holder_pid > 0,
+                    regain_ids=bool(ns_flags & CLONE_NEWUSER),
                 )
 
             child_pid = spawn_detached(

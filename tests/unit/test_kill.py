@@ -1,10 +1,17 @@
 import signal
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 
 from chroot_distro.commands.kill import command_kill
 from chroot_distro.parser import build_parser
+
+
+@pytest.fixture(autouse=True)
+def mock_clear_isolation_mode(monkeypatch):
+    from chroot_distro.commands import kill
+
+    monkeypatch.setattr(kill.namespace, "clear_isolation_mode", MagicMock())
 
 
 def test_parser_kill():
@@ -82,7 +89,7 @@ def test_kill_standard_unmount_success(
 
     mock_lock_instance.acquire.assert_called_once()
     mock_native_umount.assert_called_once_with("/mock/containers/ubuntu/rootfs/proc", lazy=False, force=False)
-    mock_session.reset.assert_called_once_with("ubuntu")
+    mock_session.reset.assert_called_once_with("ubuntu", state_fd=ANY)
     mock_log.assert_any_call("Container 'ubuntu' successfully killed and unmounted.")
     mock_lock_instance.release.assert_called_once()
 
@@ -128,7 +135,7 @@ def test_kill_lazy_unmount_success(
             call("/mock/containers/ubuntu/rootfs/proc", lazy=True, force=False),
         ]
     )
-    mock_session.reset.assert_called_once_with("ubuntu")
+    mock_session.reset.assert_called_once_with("ubuntu", state_fd=ANY)
     mock_log.assert_any_call("Container 'ubuntu' successfully killed and unmounted.")
 
 
@@ -201,7 +208,7 @@ def test_kill_process_then_unmount(
     command_kill(args)
 
     mock_kill.assert_called_once_with(1000, signal.SIGTERM)
-    mock_session.reset.assert_called_once_with("ubuntu")
+    mock_session.reset.assert_called_once_with("ubuntu", state_fd=ANY)
     mock_log.assert_any_call("Container 'ubuntu' successfully killed and unmounted.")
 
 

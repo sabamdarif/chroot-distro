@@ -167,3 +167,22 @@ def test_legacy_pid_scan_reaches_later_children_and_signals_only_the_waitable_pi
     foreground._reap_descendants(-1)
 
     assert sent == [(live_pid, signal.SIGKILL)]
+
+
+def test_deferred_mount_namespace_is_retried_after_user_namespace():
+    order = []
+
+    def fake_setns(fd, nstype):
+        order.append(nstype)
+        if len(order) == 1:
+            raise PermissionError("mount namespace needs its owning user namespace")
+
+    with (
+        patch("os.open", return_value=99),
+        patch("os.close"),
+        patch.object(nsenter, "py_setns", side_effect=fake_setns),
+        patch.object(nsenter, "_regain_mapped_root"),
+    ):
+        nsenter.enter_namespaces(42, CLONE_NEWNS | CLONE_NEWUSER)
+
+    assert order == [CLONE_NEWNS, CLONE_NEWUSER, CLONE_NEWNS]

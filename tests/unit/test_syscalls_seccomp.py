@@ -20,11 +20,10 @@ def test_build_filter_x86_64_shape():
     prog = _program(fprog)
     # First instruction loads seccomp_data.arch (offset 4).
     assert prog[0].code == seccomp.BPF_LD_W_ABS and prog[0].k == 4
-    # Three arch compares (x86_64, i386, x32), then the first chain's nr load.
+    # Two arch compares (x86_64 and i386), then the first chain's nr load.
     assert prog[1].k == seccomp._AUDIT_ARCH_X86_64
     assert prog[2].k == seccomp._AUDIT_ARCH_I386
-    assert prog[3].k == seccomp._AUDIT_ARCH_X32
-    assert prog[4].code == seccomp.BPF_LD_W_ABS and prog[4].k == 0
+    assert prog[3].code == seccomp.BPF_LD_W_ABS and prog[3].k == 0
     # Last instruction is the ALLOW return.
     assert prog[fprog.len - 1].code == seccomp.BPF_RET_K
     assert prog[fprog.len - 1].k == seccomp.SECCOMP_RET_ALLOW
@@ -56,10 +55,10 @@ def test_arch_chain_dispatches_and_falls_through():
     prog = _program(fprog)
     # insn 1 (X86_64): miss falls to insn 2 (the I386 compare).
     assert 1 + 1 + prog[1].jf == 2
-    # insn 3 (X32, the last compare): miss jumps to the final ALLOW.
-    assert 3 + 1 + prog[3].jf == fprog.len - 1
+    # insn 2 (I386, the last compare): miss jumps to the final ALLOW.
+    assert 2 + 1 + prog[2].jf == fprog.len - 1
     # A match lands on a chain's load-nr (code LD, k=0), never on a return.
-    for i in (1, 2, 3):
+    for i in (1, 2):
         target = i + 1 + prog[i].jt
         assert prog[target].code == seccomp.BPF_LD_W_ABS and prog[target].k == 0
 
@@ -76,6 +75,15 @@ def _run(prog, arch, nr):
         elif code == seccomp.BPF_JMP_JEQ_K:
             # Jump offsets count from the next instruction.
             pc += 1 + (jt if a == k else jf)
+            continue
+        elif code == seccomp._BPF_JMP_JSET_K:
+            pc += 1 + (jt if a & k else jf)
+            continue
+        elif code == seccomp._BPF_JMP_JGE_K:
+            pc += 1 + (jt if a >= k else jf)
+            continue
+        elif code == seccomp._BPF_JMP_JGT_K:
+            pc += 1 + (jt if a > k else jf)
             continue
         elif code == seccomp.BPF_RET_K:
             return k
@@ -119,11 +127,15 @@ def test_compat_arch_is_judged_with_compat_numbers():
     assert ret == seccomp.SECCOMP_RET_ERRNO | 1
     ret = _run(prog, seccomp._AUDIT_ARCH_I386, 250)
     assert ret == seccomp.SECCOMP_RET_ALLOW
-    # The x32 ABI shares the 64-bit numbers.
-    ret = _run(prog, seccomp._AUDIT_ARCH_X32, 425)
-    assert ret == seccomp.SECCOMP_RET_ERRNO | 1
-    ret = _run(prog, seccomp._AUDIT_ARCH_X32, 39)
-    assert ret == seccomp.SECCOMP_RET_ALLOW
+    assert _run(prog, seccomp._AUDIT_ARCH_I386, 320) == seccomp.SECCOMP_RET_ALLOW
+
+
+def test_x86_64_filter_refuses_x32_and_legacy_reserved_range():
+    prog = _decoded(seccomp.build_filter("x86_64"))
+    for nr in (seccomp._X32_SYSCALL_BIT | 39, 512, 547):
+        assert _run(prog, seccomp._AUDIT_ARCH_X86_64, nr) == seccomp.SECCOMP_RET_ERRNO | 1
+    for nr in (511, 548):
+        assert _run(prog, seccomp._AUDIT_ARCH_X86_64, nr) == seccomp.SECCOMP_RET_ALLOW
 
 
 # ── the per-arch table ─────────────────────────────────────────────────────────

@@ -349,7 +349,7 @@ def _userns_knob_caps() -> list["_Capability"]:
 
 def _isolation_tier_status() -> tuple[str, str] | None:
     """Return (value, level) for the --isolated tier, using the same probe
-    as ``login`` so the report and the real run agree."""
+    as diagnostics. Login tests idmapping against the actual rootfs."""
     try:
         from chroot_distro.helpers import namespace
 
@@ -368,9 +368,9 @@ def _isolation_tier_status() -> tuple[str, str] | None:
     tier = result.isolation_tier
     value = descriptions.get(tier, tier)
     if tier != "B" and result.idmapped_mounts:
-        value += "; idmapped mounts available but not applied (no chrooted holder)"
+        value += ". No shared subordinate UID and GID allocation for root"
     elif tier != "C" and not result.idmapped_mounts:
-        value += "; idmapped mounts unavailable"
+        value += ". The tmpfs idmapping probe failed"
     if not result.userns_mounts_ok:
         value += "; userns present but mounts rejected inside it"
     return value, levels.get(tier, "info")

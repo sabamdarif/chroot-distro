@@ -59,15 +59,21 @@ def _read_stop_signal(container_name: str) -> int:
         return signal.SIGTERM
 
 
-def _wait_until_gone(container_name: str, timeout: float) -> list[int]:
+def _active_pids(container_name: str, holder: namespace.NamespaceHolder | None) -> list[int]:
+    return [pid for pid in session.get_active_chroot_pids(container_name) if holder is None or pid != holder.pid]
+
+
+def _wait_until_gone(
+    container_name: str, timeout: float, holder: namespace.NamespaceHolder | None = None
+) -> list[int]:
     """Poll for active chroot PIDs until none remain or *timeout* elapses."""
     deadline = time.time() + timeout
     while time.time() < deadline:
-        remaining = session.get_active_chroot_pids(container_name)
+        remaining = _active_pids(container_name, holder)
         if not remaining:
             return []
         time.sleep(0.1)
-    return session.get_active_chroot_pids(container_name)
+    return _active_pids(container_name, holder)
 
 
 def command_kill(args) -> None:
@@ -103,126 +109,125 @@ def command_kill(args) -> None:
         crit_error(f"container '{container_name}' is not installed.")
         sys.exit(1)
 
-    holder = namespace.get_live_holder(container_name)
-
-    active_pids = session.get_active_chroot_pids(container_name)
-    active_mounts = mount_manager.get_active_mounts(rootfs_dir, holder=holder, include_root=holder is None)
-    if not active_pids and holder is None and not active_mounts:
-        log_info(f"Container '{container_name}' is not running.")
-        return
-
-    def run_umount(target_path: str, *, lazy: bool = False, force: bool = False) -> bool:
-        try:
-            if holder is not None:
-                holder.do_umount(target_path, lazy=lazy, force=force)
-            else:
-                from chroot_distro.syscalls.umount import native_umount
-
-                native_umount(target_path, lazy=lazy, force=force)
-            return True
-        except Exception as exc:
-            log_info(f"Unmount of {target_path} failed: {exc}")
-            return False
-
     lock = ContainerLock(container_name, exclusive=True, command="kill")
     acquired = lock.acquire()
     if not acquired:
         log_info(f"Container '{container_name}' is busy (active sessions exist). Forcing cleanup...")
 
-    survivors: list[int] = []
-
     try:
-        active_mounts = mount_manager.get_active_mounts(rootfs_dir, holder=holder)
-        if active_mounts:
-            log_info("Attempting standard unmount of active mount points...")
-            for m in active_mounts:
-                run_umount(m)
+        with session.lock(container_name) as state_fd:
+            holder = namespace.get_live_holder(container_name, state_fd=state_fd)
 
-        active_mounts = mount_manager.get_active_mounts(rootfs_dir, holder=holder)
-        if active_mounts:
-            log_info("Some mounts remain busy. Attempting lazy unmount...")
-            for m in active_mounts:
-                run_umount(m, lazy=True)
+            active_pids = _active_pids(container_name, holder)
+            active_mounts = mount_manager.get_active_mounts(rootfs_dir, holder=holder, include_root=holder is None)
+            if not active_pids and holder is None and not active_mounts:
+                log_info(f"Container '{container_name}' is not running.")
+                return
 
-        active_pids = session.get_active_chroot_pids(container_name)
-        active_mounts = mount_manager.get_active_mounts(rootfs_dir, holder=holder)
-        if active_pids or active_mounts:
-            if active_pids:
-                log_info(
-                    f"Killing {len(active_pids)} process(es) in container '{container_name}' (PIDs: {active_pids})..."
-                )
-                for pid in active_pids:
-                    with contextlib.suppress(OSError):
-                        os.kill(pid, stop_signal)
+            def run_umount(target_path: str, *, lazy: bool = False, force: bool = False) -> bool:
+                try:
+                    if holder is not None:
+                        holder.do_umount(target_path, lazy=lazy, force=force)
+                    else:
+                        from chroot_distro.syscalls.umount import native_umount
 
-                remaining = _wait_until_gone(container_name, _SIGTERM_GRACE_SECS)
-                if remaining:
-                    log_info(f"Processes {remaining} did not exit; sending SIGKILL...")
-                    for pid in remaining:
-                        with contextlib.suppress(OSError):
-                            os.kill(pid, signal.SIGKILL)
-                    remaining = _wait_until_gone(container_name, _SIGKILL_WAIT_SECS)
-                    if remaining:
-                        warn(f"Some processes could not be killed: {remaining}")
-                        survivors = remaining
+                        native_umount(target_path, lazy=lazy, force=force)
+                    return True
+                except Exception as exc:
+                    log_info(f"Unmount of {target_path} failed: {exc}")
+                    return False
 
-            if not acquired:
-                acquired = lock.acquire()
+            survivors: list[int] = []
 
             active_mounts = mount_manager.get_active_mounts(rootfs_dir, holder=holder)
             if active_mounts:
-                log_info("Retrying standard unmount after killing processes...")
+                log_info("Attempting standard unmount of active mount points...")
                 for m in active_mounts:
                     run_umount(m)
 
+            active_mounts = mount_manager.get_active_mounts(rootfs_dir, holder=holder)
+            if active_mounts:
+                log_info("Some mounts remain busy. Attempting lazy unmount...")
+                for m in active_mounts:
+                    run_umount(m, lazy=True)
+
+            active_pids = _active_pids(container_name, holder)
+            active_mounts = mount_manager.get_active_mounts(rootfs_dir, holder=holder)
+            if active_pids or active_mounts:
+                if active_pids:
+                    log_info(
+                        f"Killing {len(active_pids)} process(es) in container '{container_name}' (PIDs: {active_pids})..."
+                    )
+                    for pid in active_pids:
+                        with contextlib.suppress(OSError):
+                            os.kill(pid, stop_signal)
+
+                    remaining = _wait_until_gone(container_name, _SIGTERM_GRACE_SECS, holder)
+                    if remaining:
+                        log_info(f"Processes {remaining} did not exit; sending SIGKILL...")
+                        for pid in remaining:
+                            with contextlib.suppress(OSError):
+                                os.kill(pid, signal.SIGKILL)
+                        remaining = _wait_until_gone(container_name, _SIGKILL_WAIT_SECS, holder)
+                        if remaining:
+                            warn(f"Some processes could not be killed: {remaining}")
+                            survivors = remaining
+
+                if not acquired:
+                    acquired = lock.acquire()
+
                 active_mounts = mount_manager.get_active_mounts(rootfs_dir, holder=holder)
                 if active_mounts:
-                    log_info("Retrying lazy unmount after killing processes...")
+                    log_info("Retrying standard unmount after killing processes...")
                     for m in active_mounts:
-                        run_umount(m, lazy=True)
+                        run_umount(m)
 
-        active_mounts = mount_manager.get_active_mounts(rootfs_dir, holder=holder)
-        if active_mounts:
-            log_info("Some mounts still remain. Attempting forceful unmount...")
-            for m in active_mounts:
-                run_umount(m, force=True)
+                    active_mounts = mount_manager.get_active_mounts(rootfs_dir, holder=holder)
+                    if active_mounts:
+                        log_info("Retrying lazy unmount after killing processes...")
+                        for m in active_mounts:
+                            run_umount(m, lazy=True)
 
             active_mounts = mount_manager.get_active_mounts(rootfs_dir, holder=holder)
             if active_mounts:
-                active_pids = session.get_active_chroot_pids(container_name)
+                log_info("Some mounts still remain. Attempting forceful unmount...")
+                for m in active_mounts:
+                    run_umount(m, force=True)
+
+                active_mounts = mount_manager.get_active_mounts(rootfs_dir, holder=holder)
+                if active_mounts:
+                    active_pids = _active_pids(container_name, holder)
+                    crit_error(
+                        f"Failed to kill and unmount container '{container_name}'.\n"
+                        f"Remaining active mounts:\n" + "\n".join(f"  - {m}" for m in active_mounts) + "\n"
+                        f"Remaining active process PIDs: {active_pids if active_pids else 'None'}"
+                    )
+                    sys.exit(1)
+
+            session.reset(container_name, state_fd=state_fd)
+            session.clear_mount_options(container_name, state_fd=state_fd)
+            if holder is not None:
+                namespace.release_holder(container_name, holder, state_fd=state_fd)
+            else:
+                namespace.clear_isolation_mode(container_name, state_fd=state_fd)
+
+            mount_manager.release_rootfs_exec(rootfs_dir)
+            if mount_manager.get_active_mounts(rootfs_dir, include_root=True):
+                crit_error(f"Active mounts remain at or under the rootfs of container '{container_name}'.")
+                sys.exit(1)
+
+            # The SIGKILL survivors are re-read from /proc rather than trusted: one
+            # that was in uninterruptible sleep then may well be gone by now.
+            if survivors:
+                survivors = _active_pids(container_name, holder)
+            if survivors:
                 crit_error(
-                    f"Failed to kill and unmount container '{container_name}'.\n"
-                    f"Remaining active mounts:\n" + "\n".join(f"  - {m}" for m in active_mounts) + "\n"
-                    f"Remaining active process PIDs: {active_pids if active_pids else 'None'}"
+                    f"Unmounted container '{container_name}', but processes {survivors} "
+                    f"survived SIGKILL and are still inside its rootfs."
                 )
                 sys.exit(1)
 
-        session.reset(container_name)
-        session.clear_mount_options(container_name)
-        if holder is not None:
-            namespace.release_holder(container_name)
-
-        # A holder killed from outside leaves its mode file behind, so this
-        # cannot sit inside the holder gate above.
-        namespace.clear_isolation_mode(container_name)
-
-        mount_manager.release_rootfs_exec(rootfs_dir)
-        if mount_manager.get_active_mounts(rootfs_dir, include_root=True):
-            crit_error(f"Active mounts remain at or under the rootfs of container '{container_name}'.")
-            sys.exit(1)
-
-        # The SIGKILL survivors are re-read from /proc rather than trusted: one
-        # that was in uninterruptible sleep then may well be gone by now.
-        if survivors:
-            survivors = session.get_active_chroot_pids(container_name)
-        if survivors:
-            crit_error(
-                f"Unmounted container '{container_name}', but processes {survivors} "
-                f"survived SIGKILL and are still inside its rootfs."
-            )
-            sys.exit(1)
-
-        log_info(f"Container '{container_name}' successfully killed and unmounted.")
+            log_info(f"Container '{container_name}' successfully killed and unmounted.")
 
     finally:
         if acquired:

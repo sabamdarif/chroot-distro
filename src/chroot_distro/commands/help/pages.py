@@ -27,35 +27,25 @@ from chroot_distro.constants import (
 
 _ISOLATED_OPT = (
     "--isolated",
-    "Maximum isolation: bind NOTHING from the host plus Linux namespace "
-    "isolation (mount, PID, UTS, IPC via unshare/nsenter). /sys is the one "
-    "exception, and only for a session with a user namespace: the kernel "
-    "refuses that session a fresh sysfs, so the host tree is bound there "
-    "instead. The host /dev and /proc are never bound; the container gets a "
-    "fresh procfs and a fresh tmpfs /dev (null, zero, tty, random, urandom, "
-    "full) instead. The namespace holder (PID 1) is itself chrooted into the "
-    "rootfs and the procfs is mounted with hidepid=2, so there is no host path "
-    "to escape through (e.g. 'chroot /proc/1/root' no longer reaches the "
-    "host). Needs the mount namespace; where the kernel lacks it the login "
-    "degrades to chroot-only isolation with a warning and loses that "
-    "protection. Sharing flags "
-    "(--shared-home, --shared-tmp, --shared-display, --bind) are ignored and a "
-    "warning is printed, since they would expose a host path. "
-    "Use CD_USE_NS=1 instead if you want namespace isolation but keep the "
-    "default mounts. --isolate is an alias. There is no network namespace.",
+    "Request separate mount, PID, UTS and IPC namespaces and a chrooted "
+    "holder. Sharing flags (--shared-home, --shared-tmp, --shared-display, "
+    "--bind) are ignored. USB mounts are skipped. "
+    "Sysfs and devpts can fall back to host mounts. A missing mount "
+    "namespace falls back to a chroot with restricted sharing and a "
+    "warning. Use CD_USE_NS=1 to keep the regular bind set with namespaces. "
+    "--isolate is an alias. There is no network namespace.",
 )
 _MINIMAL_OPT = (
     "--minimal",
-    "Bare minimum chroot: only the fresh pseudo-filesystems (a tmpfs /dev, "
-    "procfs, read-only sysfs, /dev/pts and /dev/shm) and nothing bound from "
-    "the host. Stripped guest environment. "
-    "Mutually exclusive with --isolated.",
+    "Use only the pseudo-filesystem mount set and a stripped guest "
+    "environment. Kernel refusals can require host pseudo-filesystem binds. "
+    "Overrides CD_USE_NS. Cannot be combined with --isolated or CD_USE_ISOLATION=1.",
 )
 _NO_NEW_PRIVS_OPT = (
     "--no-new-privs",
-    "Set PR_SET_NO_NEW_PRIVS, so a setuid binary inside the container cannot "
-    "gain privileges. Off by default, because it breaks sudo, su and setuid "
-    "ping in the guest. CD_NO_NEW_PRIVS=1 is the environment equivalent.",
+    "Require PR_SET_NO_NEW_PRIVS to block privileges gained through setuid "
+    "binaries or file capabilities. Kernel refusal stops the command. "
+    "CD_NO_NEW_PRIVS=1 is the environment equivalent.",
 )
 
 HELP_PAGES: dict[str, dict[str, typing.Any]] = {

@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
-from unittest.mock import mock_open, patch
+from unittest.mock import Mock, mock_open, patch
+
+import pytest
 
 from chroot_distro.commands.login import bindings
+from chroot_distro.exceptions import ChrootDistroError
 from chroot_distro.helpers import isolation
+from chroot_distro.exceptions import ChrootDistroError
 from chroot_distro.helpers import isolation_warnings as iw
 from chroot_distro.helpers import namespace as ns
 from chroot_distro.syscalls import unshare
@@ -18,8 +22,24 @@ def test_resolve_userns_map_identity_for_tier_a():
     assert ns.resolve_userns_map(ns.ISOLATION_TIER_USERNS) == ("0 0 65536\n", "0 0 65536\n")
 
 
-def test_resolve_userns_map_subordinate_for_tier_b():
-    assert ns.resolve_userns_map(ns.ISOLATION_TIER_REMAP) == ("0 100000 65536\n", "0 100000 65536\n")
+def test_resolve_userns_map_uses_intersection_of_root_ranges(monkeypatch):
+    monkeypatch.delenv("CD_SUBID_BASE", raising=False)
+    monkeypatch.setattr(ns, "IS_TERMUX", False)
+    ranges = Mock(side_effect=[[(100000, 190000)], [(110000, 180000)]])
+    monkeypatch.setattr(ns, "_root_subid_ranges", ranges)
+    assert ns.resolve_userns_map(ns.ISOLATION_TIER_REMAP) == ("0 110000 65536\n", "0 110000 65536\n")
+
+
+def test_termux_without_an_explicit_range_uses_identity(monkeypatch):
+    monkeypatch.delenv("CD_SUBID_BASE", raising=False)
+    monkeypatch.setattr(ns, "IS_TERMUX", True)
+    assert ns.resolve_userns_map(ns.ISOLATION_TIER_REMAP) == ("0 0 65536\n", "0 0 65536\n")
+
+
+def test_local_allocations_require_root_and_valid_id_bounds(tmp_path):
+    config = tmp_path / "subuid"
+    config.write_bytes(b"root:100000:65536\n0:222222:70000\nuser:300000:90000\nroot:4294967295:65536\n")
+    assert ns._root_subid_ranges(str(config)) == [(100000, 165536), (222222, 292222)]
 
 
 def test_subid_base_env_override(monkeypatch):
@@ -27,9 +47,11 @@ def test_subid_base_env_override(monkeypatch):
     assert ns.resolve_userns_map(ns.ISOLATION_TIER_REMAP) == ("0 200000 65536\n", "0 200000 65536\n")
 
 
-def test_subid_base_ignores_bad_value(monkeypatch):
-    monkeypatch.setenv("CD_SUBID_BASE", "not-a-number")
-    assert ns.resolve_userns_map(ns.ISOLATION_TIER_REMAP) == ("0 100000 65536\n", "0 100000 65536\n")
+@pytest.mark.parametrize("base", ["not-a-number", "0", "4294901760"])
+def test_subid_base_rejects_out_of_range_values(monkeypatch, base):
+    monkeypatch.setenv("CD_SUBID_BASE", base)
+    with pytest.raises(ChrootDistroError, match="CD_SUBID_BASE"):
+        ns.resolve_userns_map(ns.ISOLATION_TIER_REMAP)
 
 
 # ── setgroups handling in _write_id_mappings ─────────────────────────────────

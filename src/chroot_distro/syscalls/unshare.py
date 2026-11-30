@@ -17,16 +17,14 @@ teardown paths send (a plain PID 1 ignores both, which is why a sleeping PID 1
 accumulates zombies and only ever dies by SIGKILL). The holder owns the
 namespace lifetime across foreground and detached sessions.
 
-Parked holders close inherited descriptors after idmap setup and before chroot,
-while the host's procfs is available to kernels without close_range. Only stdio
-and the readiness pipe survive until readiness is reported.
+The launcher starts a separate session. The holder closes inherited
+descriptors before chroot, while host procfs is available on older kernels.
+Both processes close inherited stdio before parking.
 
-A pipe carries the holder's host PID back out. A PID inside a new namespace
-means nothing to the parent.
-
-A user namespace needs another pipe: uid_map and gid_map can only be written from
-outside, and the child must not proceed until they exist, so the parent writes them
-and then sends `M`.
+A socketpair carries map requests and the holder's host PID. The launcher
+keeps the PID reserved until the caller acknowledges readiness. On abort the
+launcher kills and reaps its own child. A parent-death signal covers an
+abruptly terminated launcher.
 
 `probe_namespace_support` forks a throw-away child per bit rather than trusting a
 kernel version, because whether a flag works depends on the kernel config, the
@@ -38,7 +36,9 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import select
 import signal
+import socket
 import time
 import typing
 
@@ -52,7 +52,9 @@ from chroot_distro.syscalls._constants import (
     MS_SLAVE,
 )
 from chroot_distro.syscalls._libc import (
+    check_syscall,
     libc_mount,
+    libc_prctl,
     py_unshare,
 )
 
@@ -177,6 +179,11 @@ class HolderPids(typing.NamedTuple):
     launcher: int
 
 
+_START_TIMEOUT = 10.0
+_PID_WIDTH = 10
+_PR_SET_PDEATHSIG = 1
+
+
 def create_holder_process(
     flags: int,
     *,
@@ -184,271 +191,98 @@ def create_holder_process(
     ready_fd: int = -1,
     id_map: tuple[str, str] | None = None,
     idmap_tree_fd: int = -1,
+    control_fd: int = -1,
+    on_ready: typing.Callable[[int], None] | None = None,
 ) -> HolderPids:
-    """Create a long-lived process that holds namespaces open.
+    """Start a parked holder and acknowledge only after verifying its host PID.
 
-    The holder process calls ``unshare(2)`` with *flags*, optionally
-    ``chroot``\\ s into *rootfs* for maximum isolation, and then parks
-    forever, reaping whatever reparents to it.  Other processes can later
-    join its namespaces via ``/proc/<pid>/ns/*``.
-
-    With *idmap_tree_fd* (Tier B) the rootfs is served through an idmapped
-    mount: the parent sets ``MOUNT_ATTR_IDMAP`` on the detached clone after
-    the user namespace is mapped, and the holder ``move_mount``\\ s it stacked
-    over *rootfs* before chrooting. The split is a kernel constraint:
-    ``mount_setattr`` needs CAP_SYS_ADMIN in the userns that owns the
-    filesystem (the initial one), while ``move_mount`` must run in the
-    destination mount namespace. Requires *id_map* (a mapped userns) and a
-    *rootfs*; both are the caller's job.
-
-    Synchronisation
-    ~~~~~~~~~~~~~~~
-    The holder (or launcher) signals readiness and communicates the holder's
-    host PID to the parent using an internal pipe.
-
-    * If *ready_fd* ≥ 0 the byte ``b'K'`` is also written there.
-    * With *idmap_tree_fd*, an ``b'I'`` byte (idmap applied) is written to a
-      third pipe after the maps: the holder stacks the clone only then, so it
-      never chroots into an unmapped tree.
-
-    PID namespace handling
-    ~~~~~~~~~~~~~~~~~~~~~~
-    When ``CLONE_NEWPID`` is included in *flags* an extra fork is
-    performed so the actual holder becomes PID 1 inside the new PID
-    namespace.  The intermediate "launcher" process waits for the holder
-    to signal readiness, sends its host PID back, and reaps the holder on exit.
-
-    Args:
-        flags: ``CLONE_NEW*`` bitmask for ``unshare(2)``.
-        rootfs: Optional path to a root filesystem.  When given the
-            holder calls ``os.chroot(rootfs)`` followed by ``os.chdir('/')``.
-        ready_fd: File descriptor to write the ready byte to.  When set
-            to ``-1`` (the default) an internal pipe is created.
-        idmap_tree_fd: Detached ``open_tree(CLONE)`` fd of *rootfs*. The
-            parent idmaps it and the holder stacks it over *rootfs* before
-            the chroot; the holder closes it either way.
-
-    Returns:
-        The holder's host PID and this process's own child's PID; see
-        :class:`HolderPids`.
-
-    Raises:
-        OSError: If ``unshare(2)`` or ``fork(2)`` fails, or if the
-            holder process exits before signalling readiness.
-        RuntimeError: If the holder fails to start.
-        HolderIdmapError: If *idmap_tree_fd* was given but the idmap could
-            not be applied; the clone fd is left for the caller to close.
+    The caller owns the idmap clone until successful return. The holder
+    inherits its own copy of the optional control FIFO across the fork.
     """
-    # Pipe to send the actual holder's host PID back to the parent.
-    pid_r, pid_w = os.pipe()
-
-    # A user namespace needs a second pipe for id-mapping synchronisation:
-    # the parent writes 'M' after writing uid/gid maps, and the child waits
-    # for it before proceeding.
-    has_userns = bool(flags & CLONE_NEWUSER)
-    map_r = map_w = -1
-    if has_userns:
-        map_r, map_w = os.pipe()
-
-    # Tier B: a third pipe for the idmap handshake ('I' = idmap applied).
-    idmap_r = idmap_w = -1
-    if idmap_tree_fd >= 0:
-        idmap_r, idmap_w = os.pipe()
-
-    launcher_pid = os.fork()
-    if launcher_pid > 0:
-        # ---- Original (parent) process ----
-        os.close(pid_w)
-        if map_r >= 0:
-            os.close(map_r)  # Parent only writes map_w.
-        if idmap_r >= 0:
-            os.close(idmap_r)  # Parent only writes idmap_w.
-
-        if has_userns:
-            # The child unshares CLONE_NEWUSER and reports its PID, which
-            # is what the mappings below are written against.
+    parent, child = socket.socketpair()
+    with parent, child:
+        launcher = os.fork()
+        if launcher == 0:
+            parent.close()
             try:
-                data = os.read(pid_r, 64)
-            except OSError:
-                data = b""
+                os.setsid()
+                _launch_holder(child, flags, rootfs, idmap_tree_fd, control_fd)
+            except BaseException:
+                log.debug("namespace launcher failed", exc_info=True)
+            os._exit(1)
 
-            if not data:
-                os.close(pid_r)
-                if map_w >= 0:
-                    os.close(map_w)
-                if idmap_w >= 0:
-                    os.close(idmap_w)
-                _reap_child(launcher_pid)
-                raise RuntimeError("namespace holder process failed to start (no readiness signal received)")
-
-            decoded = data.decode().strip()
-
-            if decoded == "P":
-                os.close(pid_r)
-                if map_w >= 0:
-                    os.close(map_w)
-                if idmap_w >= 0:
-                    os.close(idmap_w)
-                _reap_child(launcher_pid)
-                raise MountError("Could not stop propagation from the new mount namespace")
-
-            if decoded.startswith("MAP:"):
-                try:
-                    child_pid = int(decoded.split(":")[1])
-                except (IndexError, ValueError) as exc:
-                    os.close(pid_r)
-                    if map_w >= 0:
-                        os.close(map_w)
-                    if idmap_w >= 0:
-                        os.close(idmap_w)
-                    _reap_child(launcher_pid)
-                    raise RuntimeError(f"Invalid MAP request from child: {decoded!r}") from exc
-
-                try:
-                    _write_id_mappings(child_pid, id_map)
-                except OSError as exc:
-                    log.warning("Failed to write id mappings for pid %d: %s", child_pid, exc)
-
-                if map_w >= 0:
-                    with contextlib.suppress(OSError):
-                        os.write(map_w, b"M")
-                    os.close(map_w)
-                    map_w = -1
-
-                if idmap_w >= 0:
-                    # The idmap needs a mapped user namespace, so it goes
-                    # after the 'M'. EOF (not b'I') tells the holder to give
-                    # up rather than chroot into an unmapped tree.
+        child.close()
+        try:
+            deadline = time.monotonic() + _START_TIMEOUT
+            status = _read_startup(parent.fileno(), 1, deadline)
+            if status == b"U":
+                _write_id_mappings(launcher, id_map)
+                if idmap_tree_fd >= 0:
                     try:
-                        _apply_idmap_to_clone(idmap_tree_fd, child_pid)
-                        with contextlib.suppress(OSError):
-                            os.write(idmap_w, b"I")
+                        _apply_idmap_to_clone(idmap_tree_fd, launcher)
                     except OSError as exc:
-                        raise HolderIdmapError(
-                            f"mount_setattr(MOUNT_ATTR_IDMAP) on the rootfs clone failed: {exc}"
-                        ) from exc
-                    finally:
-                        os.close(idmap_w)
-                        idmap_w = -1
-
-                try:
-                    data2 = os.read(pid_r, 32)
-                except OSError:
-                    data2 = b""
-                os.close(pid_r)
-
-                if not data2:
-                    _reap_child(launcher_pid)
-                    raise RuntimeError("namespace holder failed after id mapping")
-                if data2 == b"P":
-                    _reap_child(launcher_pid)
-                    raise MountError("Could not stop propagation from the new mount namespace")
-
-                try:
-                    holder_pid = int(data2.decode().strip())
-                except ValueError as exc:
-                    _reap_child(launcher_pid)
-                    raise RuntimeError(f"holder sent invalid PID after mapping: {data2!r}") from exc
-            else:
-                # Child decided not to use user namespace (fallback).
-                os.close(pid_r)
-                if map_w >= 0:
-                    os.close(map_w)
-                    map_w = -1
-                if idmap_w >= 0:
-                    # No user namespace, so the Tier B map is off the table;
-                    # EOF makes the holder proceed without the idmapped rootfs.
-                    os.close(idmap_w)
-                    idmap_w = -1
-                try:
-                    holder_pid = int(decoded)
-                except ValueError as exc:
-                    _reap_child(launcher_pid)
-                    raise RuntimeError(f"namespace holder sent invalid PID: {data!r}") from exc
-        else:
-            try:
-                data = os.read(pid_r, 32)
-            finally:
-                os.close(pid_r)
-
-            if not data:
-                _reap_child(launcher_pid)
-                raise RuntimeError("namespace holder process failed to start (no readiness signal received)")
-            if data == b"P":
-                _reap_child(launcher_pid)
+                        raise HolderIdmapError(f"could not idmap the rootfs clone: {exc}") from exc
+                os.write(parent.fileno(), b"M")
+                status = _read_startup(parent.fileno(), 1, deadline)
+            if status == b"P":
                 raise MountError("Could not stop propagation from the new mount namespace")
+            if status == b"I":
+                raise HolderIdmapError("could not attach the idmapped rootfs in the mount namespace")
+            if status != b"H":
+                raise RuntimeError("namespace holder exited before readiness")
+            payload = b""
+            while len(payload) < _PID_WIDTH:
+                chunk = _read_startup(parent.fileno(), _PID_WIDTH - len(payload), deadline)
+                if not chunk:
+                    raise RuntimeError("namespace holder did not send a complete PID")
+                payload += chunk
+            holder = int(payload) if payload.isdigit() else 0
+            if holder <= 1 or (holder != launcher and not flags & CLONE_NEWPID):
+                raise RuntimeError("namespace holder sent an invalid PID")
+            if on_ready is not None:
+                on_ready(holder)
+            os.write(parent.fileno(), b"A")
+        except BaseException:
+            parent.close()
+            _cancel_launcher(launcher)
+            raise
 
-            try:
-                holder_pid = int(data.decode().strip())
-            except ValueError as exc:
-                _reap_child(launcher_pid)
-                raise RuntimeError(f"namespace holder process sent invalid PID: {data!r}") from exc
+    if idmap_tree_fd >= 0:
+        os.close(idmap_tree_fd)
+    if ready_fd >= 0:
+        with contextlib.suppress(OSError):
+            os.write(ready_fd, b"K")
+    return HolderPids(holder, launcher)
 
-        if ready_fd >= 0:
-            try:
-                os.write(ready_fd, b"K")
-            except OSError:
-                log.exception("failed to write to caller ready_fd")
 
-        return HolderPids(holder=holder_pid, launcher=launcher_pid)
+def _read_startup(fd: int, size: int, deadline: float) -> bytes:
+    poll = select.poll()
+    poll.register(fd, select.POLLIN)
+    if not poll.poll(max(0, int((deadline - time.monotonic()) * 1000))):
+        raise TimeoutError("namespace holder readiness timed out")
+    return os.read(fd, size)
 
-    # ---- Launcher (child) process ----
-    os.close(pid_r)
-    if map_w >= 0:
-        os.close(map_w)  # Child only reads map_r.
-    if idmap_w >= 0:
-        os.close(idmap_w)  # Child only reads idmap_r.
 
+def _launch_holder(
+    link: socket.socket, flags: int, rootfs: str | None, idmap_tree_fd: int, control_fd: int
+) -> None:
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     try:
         py_unshare(flags)
     except OSError:
-        if has_userns:
-            log.warning(
-                "unshare with CLONE_NEWUSER failed; retrying without user "
-                "namespace. Container root will have real host capabilities."
-            )
-            flags &= ~CLONE_NEWUSER
-            has_userns = False
-            if map_r >= 0:
-                os.close(map_r)
-                map_r = -1
-            if idmap_r >= 0:
-                os.close(idmap_r)
-                idmap_r = -1
-            if idmap_tree_fd >= 0:
-                with contextlib.suppress(OSError):
-                    os.close(idmap_tree_fd)
-                idmap_tree_fd = -1
-            try:
-                py_unshare(flags)
-            except OSError:
-                log.exception("unshare failed in launcher (second attempt)")
-                os._exit(1)
-        else:
-            log.exception("unshare failed in launcher")
-            os._exit(1)
+        if not flags & CLONE_NEWUSER:
+            raise
+        flags &= ~CLONE_NEWUSER
+        log.warning("Could not create the user namespace. Retrying without it.")
+        if idmap_tree_fd >= 0:
+            os.close(idmap_tree_fd)
+            idmap_tree_fd = -1
+        py_unshare(flags)
 
-    if has_userns:
-        # Tell the parent our PID so it can write uid/gid mappings.
-        launcher_pid_val = os.getpid()
-        try:
-            os.write(pid_w, f"MAP:{launcher_pid_val}\n".encode())
-        except OSError:
-            log.exception("failed to send MAP request to parent")
-            os._exit(1)
-
-        if map_r >= 0:
-            try:
-                signal_byte = os.read(map_r, 1)
-            except OSError:
-                signal_byte = b""
-            finally:
-                os.close(map_r)
-                map_r = -1
-
-            if signal_byte != b"M":
-                log.error("Parent did not confirm id mapping write")
-                os._exit(1)
+    if flags & CLONE_NEWUSER:
+        os.write(link.fileno(), b"U")
+        if os.read(link.fileno(), 1) != b"M":
+            return
 
     if flags & CLONE_NEWNS:
         for mode in (MS_PRIVATE, MS_SLAVE):
@@ -458,54 +292,80 @@ def create_holder_process(
             except OSError:
                 continue
         else:
-            with contextlib.suppress(OSError):
-                os.write(pid_w, b"P")
+            os.write(link.fileno(), b"P")
+            return
+
+    if idmap_tree_fd >= 0:
+        try:
+            if rootfs is None:
+                raise HolderIdmapError("missing rootfs for idmapped mount")
+            _stack_idmapped_rootfs(idmap_tree_fd, rootfs)
+        except (OSError, HolderIdmapError):
+            os.write(link.fileno(), b"I")
+            return
+        finally:
+            os.close(idmap_tree_fd)
+
+    if not flags & CLONE_NEWPID:
+        _run_holder(link.fileno(), rootfs, control_fd=control_fd, acknowledgement=link)
+        return
+
+    with contextlib.ExitStack() as stack:
+        ready_r, ready_w = os.pipe()
+        stack.callback(os.close, ready_r)
+        stack.callback(os.close, ready_w)
+        parent_r, parent_w = os.pipe2(os.O_NONBLOCK)
+        stack.callback(os.close, parent_r)
+        stack.callback(os.close, parent_w)
+        holder = os.fork()
+        if holder == 0:
+            link.close()
+            os.close(ready_r)
+            os.close(parent_w)
+            try:
+                check_syscall(libc_prctl(_PR_SET_PDEATHSIG, signal.SIGKILL), "prctl(PR_SET_PDEATHSIG)")
+                try:
+                    os.read(parent_r, 1)
+                except BlockingIOError:
+                    os.close(parent_r)
+                    _run_holder(ready_w, rootfs, control_fd=control_fd)
+            finally:
+                os._exit(1)
+
+        # No waitpid until the caller has pinned the reported process.
+        os.close(ready_w)
+        os.close(parent_r)
+        try:
+            if os.read(ready_r, 1) != b"K":
+                return
+            os.write(link.fileno(), b"H" + f"{holder:010d}".encode("ascii"))
+            if os.read(link.fileno(), 1) == b"A":
+                link.close()
+                from chroot_distro.syscalls.chroot import _close_fds_above
+
+                _close_fds_above((parent_w,))
+                _close_holder_stdio(parent_w)
+                os.waitpid(holder, 0)
+                os._exit(0)
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(holder, signal.SIGKILL)
+            _reap_child(holder)
             os._exit(1)
 
-    if flags & CLONE_NEWPID:
-        # Fork again so the grandchild becomes PID 1 in the new PID
-        # namespace; sync_r/sync_w carry its readiness signal back here.
-        sync_r, sync_w = os.pipe()
 
-        grandchild_pid = os.fork()
-        if grandchild_pid > 0:
-            os.close(sync_w)
-            if idmap_r >= 0:
-                os.close(idmap_r)
-                idmap_r = -1
-            if idmap_tree_fd >= 0:
-                with contextlib.suppress(OSError):
-                    os.close(idmap_tree_fd)
-                idmap_tree_fd = -1
-            try:
-                ready_signal = os.read(sync_r, 1)
-            except OSError:
-                ready_signal = b""
-            finally:
-                os.close(sync_r)
-
-            if ready_signal == b"K":
-                with contextlib.suppress(OSError):
-                    os.write(pid_w, str(grandchild_pid).encode())
-            os.close(pid_w)
-
-            status = 0
-            with contextlib.suppress(ChildProcessError):
-                _, status = os.waitpid(grandchild_pid, 0)
-            if os.WIFEXITED(status):
-                os._exit(os.WEXITSTATUS(status))
-            os._exit(128 + os.WTERMSIG(status) if os.WIFSIGNALED(status) else 1)
-
-        # Grandchild - this is the actual holder (PID 1).
-        os.close(sync_r)
-        os.close(pid_w)
-        _run_holder(sync_w, rootfs, idmap_r=idmap_r, idmap_tree_fd=idmap_tree_fd)
-    else:
-        # No PID namespace: the launcher itself is the holder.
-        _run_holder(pid_w, rootfs, idmap_r=idmap_r, idmap_tree_fd=idmap_tree_fd, ready=str(os.getpid()).encode())
-
-    # Should never be reached.
-    os._exit(1)
+def _cancel_launcher(pid: int) -> None:
+    """Give the launcher time to reap its own child after a startup abort."""
+    for _ in range(20):
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0] == pid:
+                return
+        except ChildProcessError:
+            return
+        time.sleep(0.01)
+    with contextlib.suppress(ProcessLookupError):
+        os.kill(pid, signal.SIGKILL)
+    _reap_child(pid)
 
 
 def _reap_children(*_args: object) -> None:
@@ -552,89 +412,55 @@ def _apply_idmap_to_clone(idmap_tree_fd: int, userns_pid: int) -> None:
             os.close(userns_fd)
 
 
-def _stack_idmapped_rootfs(idmap_r: int, idmap_tree_fd: int, rootfs: str) -> None:
-    """Wait for the 'I' byte and stack the idmapped clone over *rootfs*.
-
-    Runs in the holder, after the propagation is private and before the
-    chroot: ``move_mount`` must land in the destination mount namespace, and
-    every later mount (specials, binds) must land on top of the idmapped
-    layer. EOF instead of ``b'I'`` means the parent could not idmap the
-    clone; a Tier B map without an idmapped rootfs would show the rootfs as
-    nobody-owned, so the holder refuses to continue.
-    """
+def _stack_idmapped_rootfs(idmap_tree_fd: int, rootfs: str) -> None:
+    """Attach the detached clone after mapping and stopping mount propagation."""
     from chroot_distro.syscalls import idmap
 
-    try:
-        byte = os.read(idmap_r, 1)
-    except OSError:
-        byte = b""
-    finally:
-        with contextlib.suppress(OSError):
-            os.close(idmap_r)
-    try:
-        if byte == b"I":
-            idmap.move_mount(idmap_tree_fd, "", -100, rootfs, idmap.MOVE_MOUNT_F_EMPTY_PATH)
-            return
-        log.error("holder: no idmap confirmation for %s; refusing to chroot", rootfs)
-    except OSError:
-        log.exception("holder: stacking the idmapped rootfs at %s failed", rootfs)
-    finally:
-        with contextlib.suppress(OSError):
-            os.close(idmap_tree_fd)
-    os._exit(1)
+    idmap.move_mount(idmap_tree_fd, "", -100, rootfs, idmap.MOVE_MOUNT_F_EMPTY_PATH)
 
 
 def _run_holder(
     notify_fd: int,
     rootfs: str | None,
     *,
-    idmap_r: int = -1,
-    idmap_tree_fd: int = -1,
-    ready: bytes = b"K",
+    control_fd: int = -1,
+    acknowledgement: socket.socket | None = None,
 ) -> None:
-    """Execute the holder loop: attach the rootfs, chroot, signal, then wait.
-
-
-    Args:
-        notify_fd: File descriptor to write the readiness byte to.
-        rootfs: Optional root filesystem to ``chroot`` into.
-        idmap_r: Read end of the idmap handshake; stacked with
-            *idmap_tree_fd* before the chroot when set.
-        idmap_tree_fd: Detached clone of *rootfs* to stack idmapped.
-    """
-    if rootfs is not None and idmap_r >= 0 and idmap_tree_fd >= 0:
-        _stack_idmapped_rootfs(idmap_r, idmap_tree_fd, rootfs)
-
+    """Chroot if requested, report readiness and park until shutdown."""
     from chroot_distro.syscalls.chroot import _close_fds_above
 
-    _close_fds_above((notify_fd,))
-
+    _close_fds_above(tuple(fd for fd in (notify_fd, control_fd) if fd >= 0))
     if rootfs is not None:
-        try:
-            os.chroot(rootfs)
-            os.chdir("/")
-        except OSError:
-            log.exception("chroot into %s failed", rootfs)
-            os._exit(1)
+        os.chroot(rootfs)
+        os.chdir("/")
 
-    try:
-        os.write(notify_fd, ready)
-    except OSError:
-        log.exception("failed to write readiness signal")
-        os._exit(1)
-    finally:
-        os.close(notify_fd)
-
-    # Parking is the point: the namespaces live as long as this process does.
-    # PEP 475 restarts the sleep across every SIGCHLD the reaper wakes for.
     _install_holder_signals()
-    log.debug("holder process %d parking with zombie reaping", os.getpid())
-    try:
+    if acknowledgement is None:
+        try:
+            os.write(notify_fd, b"K")
+        finally:
+            os.close(notify_fd)
+    else:
+        os.write(notify_fd, b"H" + f"{os.getpid():010d}".encode("ascii"))
+        if os.read(notify_fd, 1) != b"A":
+            os._exit(1)
+        acknowledgement.close()
+
+    _close_holder_stdio(control_fd)
+    if control_fd >= 0:
+        while os.read(control_fd, 1) not in (b"", b"Q"):
+            pass
+    else:
         while True:
-            time.sleep(2147483647)
-    except (KeyboardInterrupt, SystemExit) as exc:
-        log.debug("Holder process interrupted: %s", exc)
+            signal.pause()
     os._exit(0)
+
+
+def _close_holder_stdio(keep: int) -> None:
+    for fd in range(3):
+        if fd != keep:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def _reap_child(pid: int) -> None:

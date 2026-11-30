@@ -46,7 +46,6 @@ from chroot_distro.syscalls._constants import (
     NS_FILE_MAP,
 )
 from chroot_distro.syscalls._libc import py_setns
-from chroot_distro.syscalls.capabilities import clear_ambient_caps, drop_bounding_caps
 
 log = logging.getLogger(__name__)
 
@@ -105,7 +104,10 @@ def check_ns_accessible(pid: int, nstype: int) -> bool:
     return True
 
 
-def enter_namespaces(target_pid: int, namespaces: int, *, regain_ids: bool = True) -> None:
+def enter_namespaces(
+    target_pid: int, namespaces: int, *, regain_ids: bool = True, proc_fd: int | None = None,
+    namespace_ids: dict[int, tuple[int, int]] | None = None,
+) -> None:
     """Enter one or more namespaces of *target_pid*.
 
     For each bit set in *namespaces*, the corresponding
@@ -142,8 +144,14 @@ def enter_namespaces(target_pid: int, namespaces: int, *, regain_ids: bool = Tru
     fds: dict[int, int] = {}
     try:
         for nstype in requested:
-            path = _ns_path(target_pid, nstype)
-            fds[nstype] = os.open(path, os.O_RDONLY)
+            if proc_fd is None:
+                fds[nstype] = os.open(_ns_path(target_pid, nstype), os.O_RDONLY)
+            else:
+                fds[nstype] = os.open(f"ns/{NS_FILE_MAP[nstype]}", os.O_RDONLY, dir_fd=proc_fd)
+            if namespace_ids is not None:
+                info = os.fstat(fds[nstype])
+                if (info.st_dev, info.st_ino) != namespace_ids.get(nstype):
+                    raise ProcessLookupError("namespace holder changed during entry")
 
         entered: set[int] = set()
 
@@ -165,6 +173,10 @@ def enter_namespaces(target_pid: int, namespaces: int, *, regain_ids: bool = Tru
                     target_pid,
                     exc,
                 )
+
+        if CLONE_NEWUSER in requested:
+            py_setns(fds[CLONE_NEWUSER], CLONE_NEWUSER)
+            entered.add(CLONE_NEWUSER)
 
         for nstype in requested:
             if nstype in entered:
@@ -218,6 +230,9 @@ def call_in_namespaces(
     namespaces: int,
     fn: typing.Callable[..., bytes | None],
     prepare: typing.Callable[[], int] | None = None,
+    *,
+    proc_fd: int | None = None,
+    namespace_ids: dict[int, tuple[int, int]] | None = None,
 ) -> bytes | None:
     """Run *fn* inside *target_pid*'s namespaces and return what it produced.
 
@@ -244,7 +259,12 @@ def call_in_namespaces(
         rootfs_fd = -1
         try:
             os.close(read_fd)
-            enter_namespaces(target_pid, namespaces, regain_ids=prepare is None)
+            if proc_fd is None:
+                enter_namespaces(target_pid, namespaces, regain_ids=prepare is None)
+            else:
+                enter_namespaces(
+                    target_pid, namespaces, regain_ids=prepare is None, proc_fd=proc_fd, namespace_ids=namespace_ids
+                )
             if prepare is not None:
                 rootfs_fd = prepare()
                 _regain_mapped_root()
@@ -316,14 +336,14 @@ def enter_and_run_with_pty(
     fork_for_pid: bool = True,
     drop_caps: bool = False,
     setup: typing.Callable[[], None] | None = None,
+    join: typing.Callable[[int], None] | None = None,
     escalate: typing.Callable[[], None] | None = None,
 ) -> int:
     """Enter namespaces via native ``setns(2)`` and exec *command* with a PTY.
 
-    *setup* runs in the child once it is in the namespaces and has dropped what
-    it is going to drop, immediately before the exec. It is how a caller puts
-    the child somewhere this module knows nothing about (a chroot, an identity)
-    without handing over an argv for a binary that would do it.
+    *setup* runs in the guest child after namespace entry, immediately before
+    exec. When supplied, it owns the chroot, guest privileges and identity.
+    *join* can pin and verify a managed holder before each namespace entry.
 
     *escalate* is the caller's force-exit for a stuck wait, passed to the
     relay and the signal-aware wait unchanged.
@@ -340,26 +360,27 @@ def enter_and_run_with_pty(
 
     Returns the child's exit code (0-255).
     """
-    from chroot_distro.syscalls.chroot import _set_no_new_privs, _try_exec, should_set_no_new_privs
+    from chroot_distro.syscalls.chroot import _apply_guest_privileges, _try_exec
     from chroot_distro.syscalls.foreground import run_foreground
-    from chroot_distro.syscalls.seccomp import install_guest_filter
 
     join_pid = fork_for_pid and bool(namespaces & CLONE_NEWPID)
     worker_flags = namespaces & ~CLONE_NEWPID if join_pid else namespaces
 
+    def _join(flags: int) -> None:
+        if join is None:
+            enter_namespaces(target_pid, flags, regain_ids=False)
+        else:
+            join(flags)
+
     def _enter_pid() -> None:
-        enter_namespaces(target_pid, CLONE_NEWPID, regain_ids=False)
+        _join(CLONE_NEWPID)
 
     def _launch() -> None:
         # The chroot path can require the host UID until the chroot completes.
-        enter_namespaces(target_pid, worker_flags, regain_ids=False)
-        if drop_caps:
-            drop_bounding_caps()
-            clear_ambient_caps()
-        if should_set_no_new_privs():
-            _set_no_new_privs()
-        install_guest_filter()
-        if setup is not None:
+        _join(worker_flags)
+        if setup is None:
+            _apply_guest_privileges(drop_caps=drop_caps)
+        else:
             setup()
         _try_exec(command, env if env is not None else dict(os.environ))
 

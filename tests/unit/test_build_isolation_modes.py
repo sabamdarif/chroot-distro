@@ -122,13 +122,12 @@ def run_holder_step(monkeypatch):
     def run(flags, script):
         env = dict(os.environ)
 
-        def record_entry(pid, namespaces, *, regain_ids):
+        def record_entry(namespaces, *, regain_ids):
             assert namespaces == flags and not regain_ids
             env["JOINER_PID"] = str(os.getpid())
 
-        monkeypatch.setattr(nsenter, "enter_namespaces", record_entry)
         monkeypatch.setattr(run_step, "enter_chroot", lambda *args, **kwargs: None)
-        holder = SimpleNamespace(pid=1, _live_ns_flags=lambda: flags)
+        holder = SimpleNamespace(pid=1, _live_ns_flags=lambda: flags, enter=record_entry)
         config = ChrootConfig(rootfs="/", command=[sys.executable, "-c", script])
         return run_step._run_in_holder(holder, config, env)
 
@@ -252,7 +251,7 @@ def test_namespace_session_holder_not_chrooted_and_default_binds(tmp_path):
         with isolation.namespace_session("key", str(tmp_path)) as h:
             assert h is holder
         # Not chrooted: acquire_holder called without rootfs=.
-        acquire.assert_called_once_with("key", state_fd=ANY)
+        acquire.assert_called_once_with("key", state_fd=ANY, target_rootfs=str(tmp_path))
         # Default mount set: isolated/max_isolation off, namespaces on.
         gb_kwargs = gb.call_args.kwargs
         assert gb_kwargs["isolated"] is False
@@ -330,3 +329,25 @@ def test_engine_default_mode_is_none(tmp_path):
         emulator=None,
     )
     assert eng.isolation_mode == "none"
+
+
+@pytest.mark.parametrize("wrapper", [isolation.namespace_session, isolation.max_isolation_session])
+def test_guest_namespace_error_propagates_through_isolation_context(tmp_path, wrapper):
+    holder = MagicMock(ns_flags=CLONE_NEWNS)
+    failure = NamespaceError("guest namespace operation failed")
+    with (
+        patch.object(isolation, "probe_isolation", return_value=_probe()),
+        patch.object(isolation.namespace, "acquire_holder", return_value=holder),
+        patch.object(isolation, "finalize_holder"),
+        patch.object(isolation, "write_resolv_conf"),
+        patch.object(isolation, "apply_special_mounts"),
+        patch.object(isolation.mount_manager, "unmount_all"),
+        patch.object(isolation, "_teardown") as teardown,
+        patch("chroot_distro.commands.login.bindings.get_bindings", return_value=([], [])),
+        pytest.raises(NamespaceError) as raised,
+    ):
+        with wrapper("key", str(tmp_path)) as active:
+            assert active is holder
+            raise failure
+    assert raised.value is failure
+    teardown.assert_called_once()

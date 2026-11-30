@@ -36,8 +36,8 @@ it needs the privilege, and the keyring it denies must already be joined.
 `spawn_detached` clears close-on-exec on `keep_fds` deliberately: a caller passing
 a lock descriptor needs the flock to survive the exec, since that is what goes on
 signalling that the session is alive. Everything else is closed before the exec:
-a descriptor the child does not need is a way out of the rootfs (a holder's
-go-pipe or PTY master still names a host file), so each forked child runs
+a descriptor the child does not need is a way out of the rootfs (a session's
+PTY master still names a host file), so each forked child runs
 `_close_fds_above` between its own setup and the exec.
 
 `_try_exec` retries through the binary's own PT_INTERP when a direct execve fails
@@ -63,9 +63,9 @@ import time
 import typing
 
 from chroot_distro.syscalls._constants import PR_SET_NO_NEW_PRIVS
-from chroot_distro.syscalls._libc import get_libc, libc_prctl, syscall_libc
+from chroot_distro.syscalls._libc import check_syscall, get_libc, libc_prctl, syscall_libc
 from chroot_distro.syscalls.capabilities import clear_ambient_caps, drop_bounding_caps
-from chroot_distro.syscalls.seccomp import install_guest_filter
+from chroot_distro.syscalls.seccomp import install_guest_filter, should_install_seccomp
 
 log = logging.getLogger(__name__)
 
@@ -172,9 +172,7 @@ def _set_no_new_privs() -> None:
     Off by default on purpose: it breaks sudo, su and setuid ping inside the
     guest, and a distro-in-a-chroot that cannot run those is a support trap.
     """
-    result = libc_prctl(PR_SET_NO_NEW_PRIVS, 1)
-    if result != 0:
-        log.debug("PR_SET_NO_NEW_PRIVS failed: %d", result)
+    check_syscall(libc_prctl(PR_SET_NO_NEW_PRIVS, 1), "prctl(PR_SET_NO_NEW_PRIVS)")
 
 
 def _join_session_keyring() -> None:
@@ -197,12 +195,26 @@ def _join_session_keyring() -> None:
         result = libc.syscall(
             ctypes.c_long(nr),
             ctypes.c_int(KEYCTL_JOIN_SESSION_KEYRING),
-            ctypes.c_char_p(f"_ses.{os.getpid()}".encode()),
+            ctypes.c_char_p(None),
         )
         if result == -1:
             raise OSError(ctypes.get_errno(), "keyctl(2)")
     except OSError as exc:
         log.debug("fresh session keyring unavailable, keeping inherited: %s", exc)
+
+
+def _apply_guest_privileges(*, drop_caps: bool, no_new_privs: bool = False) -> None:
+    from chroot_distro.message import warn
+
+    if no_new_privs or should_set_no_new_privs():
+        _set_no_new_privs()
+    if drop_caps:
+        for failure in drop_bounding_caps():
+            warn(failure)
+        if not clear_ambient_caps():
+            warn("Could not clear ambient capabilities.")
+    if should_install_seccomp() and not install_guest_filter():
+        warn("Could not install the guest seccomp filter. Running without the chroot-distro filter.")
 
 
 def enter_chroot(
@@ -245,14 +257,7 @@ def enter_chroot(
 
     _join_session_keyring()
 
-    if no_new_privs or should_set_no_new_privs():
-        _set_no_new_privs()
-
-    if drop_caps:
-        drop_bounding_caps()
-        clear_ambient_caps()
-
-    install_guest_filter()
+    _apply_guest_privileges(drop_caps=drop_caps, no_new_privs=no_new_privs)
 
     if groups is not None:
         os.setgroups(groups)
