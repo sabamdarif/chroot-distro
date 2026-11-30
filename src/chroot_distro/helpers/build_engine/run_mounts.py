@@ -434,6 +434,9 @@ def run_mount_session(
 
             host_tgt = _host_target(rootfs, target_abs)
             _record_missing(rootfs, host_tgt, created)
+            from chroot_distro.helpers.holder_state import refuse_shared_authority
+
+            refuse_shared_authority(src)
             mount_manager.safe_mount(src, host_tgt, rootfs=rootfs, holder=holder, options="ro" if ro else "")
             mounted.append(host_tgt)
 

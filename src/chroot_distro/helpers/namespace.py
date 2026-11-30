@@ -27,17 +27,11 @@ translation), so it is a containment upgrade, not a filesystem-integrity one.
 B applies to the chrooted sleeping holder only; A is kept where host binds
 must stay usable.
 
-Holder state lives in `data/<name>/`. The pid file carries the process start time
-next to the PID, because a PID is reused; a mismatch makes lookup ignore the
-record. The flags file is a hex bitmask, and a file written before 2.9 holds
-unshare(1)-style strings instead, which is why the reverse maps in
-`syscalls/_constants.py` still exist.
-
-State operations borrow the session directory pin or open it through the guarded
-platform-anchor walk. Reads accept bounded, singly linked regular files; writes
-replace entries atomically, and cleanup stays under the same pin. Lookup never
-deletes stale records. These guards do not authenticate ordinary records or
-serialize concurrent holder generations in the same directory.
+Holder state in the guest-visible data directory is diagnostic. The protected
+host record owns one generation, and a shutdown FIFO lets callers stop it on
+old kernels. Acquisition and teardown serialize on the pinned data-directory
+inode. Namespace entry verifies the record and opens namespace descriptors
+relative to the same procfs directory so a reused PID cannot redirect entry.
 
 Work in the holder's view goes through `holder.call` and the `do_*` methods: a
 fork, setns(2), and then ordinary stdlib calls. Nothing execs a tool inside the
@@ -51,15 +45,15 @@ import errno
 import functools
 import logging
 import os
-import signal
-import time
+import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from chroot_distro import dirfd
 from chroot_distro.atomic import atomic_write
-from chroot_distro.constants import PROGRAM_NAME
+from chroot_distro.constants import IS_TERMUX, PROGRAM_NAME
 from chroot_distro.exceptions import ChrootDistroError, MountError
+from chroot_distro.helpers import holder_state
 from chroot_distro.paths import open_container_data_dir
 from chroot_distro.syscalls._constants import (
     CLONE_NEWCGROUP,
@@ -77,10 +71,13 @@ from chroot_distro.syscalls._libc import libc_sethostname
 from chroot_distro.syscalls.mount import set_propagation
 from chroot_distro.syscalls.nsenter import (
     call_in_namespaces,
+    enter_namespaces,
     filter_accessible_namespaces,
 )
 from chroot_distro.syscalls.umount import native_umount
 from chroot_distro.syscalls.unshare import (
+    HolderIdmapError,
+    HolderPids,
     create_holder_process,
 )
 from chroot_distro.syscalls.unshare import (
@@ -119,68 +116,68 @@ ISOLATION_TIER_REMAP = "B"
 ISOLATION_TIER_USERNS = "A"
 ISOLATION_TIER_CAPDROP = "C"
 
-# Whether the idmapped-rootfs integration (Tier B) is wired into the holder's
-# chroot flow: the parent idmaps the detached rootfs clone (mount_setattr with
-# the holder's userns) and the holder stacks it over the rootfs before
-# chrooting, via the 'I' handshake in create_holder_process. What Tier B buys:
-# the guest's processes run as unprivileged subordinate host uids with
-# userns-scoped caps, and the rootfs needs no chown because the mount's idmap
-# (the guest's own userns) makes on-disk ownership appear unchanged inside.
-# What it does not buy: the idmap cancels the userns translation, so a file
-# the guest creates lands on disk as the same uid it appears to be inside
-# (container root mints host-uid-0 files). Scope: only the chrooted sleeping
-# holder (max isolation); CD_USE_NS holders keep Tier A, since
-# host binds would appear nobody-owned under a subordinate map.
-_TIER_B_ROOTFS_IDMAP_READY = True
-
 # Number of contiguous uids/gids mapped into the container's user namespace.
 # 65536 covers every uid a normal distro rootfs uses (root..nobody).
 _USERNS_MAP_SIZE = 65536
-# Default first host subordinate uid/gid for Tier B (overridable via env).
-_DEFAULT_SUBID_BASE = 100000
+_MAX_ID_END = (1 << 32) - 1
+_SUBID_LIMIT = 8 * 1024 * 1024
 
 
-def _subid_base() -> int:
-    """First host subordinate uid/gid for Tier B remapping.
+def _root_subid_ranges(path: str) -> list[tuple[int, int]]:
+    try:
+        with open(path, "rb") as stream:
+            data = stream.read(_SUBID_LIMIT + 1)
+    except OSError:
+        return []
+    if len(data) > _SUBID_LIMIT:
+        return []
+    ranges = []
+    for line in data.splitlines():
+        fields = line.strip().split(b":")
+        if len(fields) != 3 or fields[0] not in (b"root", b"0"):
+            continue
+        start, count = fields[1:]
+        if not all(value.isdigit() and len(value) <= 10 for value in (start, count)):
+            continue
+        base, size = int(start), int(count)
+        if base > 0 and size >= _USERNS_MAP_SIZE and base + size <= _MAX_ID_END:
+            ranges.append((base, base + size))
+    return sorted(ranges)
 
-    Overridable via ``CD_SUBID_BASE`` for hosts that reserve a different
-    subordinate range. Falls back to the default on any bad value.
-    """
+
+def _subid_base() -> int | None:
     raw = os.environ.get("CD_SUBID_BASE", "").strip()
     if raw:
-        try:
-            value = int(raw)
-            if value > 0:
-                return value
-        except ValueError:
-            log.debug("Ignoring invalid CD_SUBID_BASE=%r", raw)
-    return _DEFAULT_SUBID_BASE
+        if raw.isascii() and raw.isdecimal() and len(raw) <= 10:
+            base = int(raw)
+            if 0 < base <= _MAX_ID_END - _USERNS_MAP_SIZE:
+                return base
+        raise ChrootDistroError("CD_SUBID_BASE must start a positive range of 65536 Linux IDs.")
+    if IS_TERMUX:
+        return None
+    uids = iter(_root_subid_ranges("/etc/subuid"))
+    gids = iter(_root_subid_ranges("/etc/subgid"))
+    uid, gid = next(uids, None), next(gids, None)
+    while uid is not None and gid is not None:
+        base = max(uid[0], gid[0])
+        if min(uid[1], gid[1]) - base >= _USERNS_MAP_SIZE:
+            return base
+        if uid[1] <= gid[1]:
+            uid = next(uids, None)
+        else:
+            gid = next(gids, None)
+    return None
+
+
+def _userns_map(base: int) -> tuple[str, str]:
+    line = f"0 {base} {_USERNS_MAP_SIZE}\n"
+    return line, line
 
 
 def resolve_userns_map(tier: str) -> tuple[str, str]:
-    """Return the ``(uid_map, gid_map)`` bodies to write for *tier*.
-
-    Tier A uses an identity range (container uid 0..N to host uid 0..N) so the
-    root-owned rootfs stays usable while capabilities become namespace-scoped.
-    Tier B maps container uid 0 to a subordinate host base (e.g. 100000) so a
-    file created by container-root is owned by an unprivileged host uid; the
-    rootfs is kept usable via an idmapped mount, not a chown.
-    """
-    size = _USERNS_MAP_SIZE
-    if tier == ISOLATION_TIER_REMAP:
-        base = _subid_base()
-        line = f"0 {base} {size}\n"
-        return line, line
-    identity = f"0 0 {size}\n"
-    return identity, identity
-
-
-# argv values a pre-namespace-holder release started its `sleep` holder with;
-# _is_legacy_sleep_holder() recognises such a process so an old holder left
-# behind by an upgrade is still adopted and killed.
-HOLDER_SLEEP_SECONDS = "2147483647"
-_LEGACY_HOLDER_SLEEP_ARG = "infinity"
-_HOLDER_SLEEP_ARGS = frozenset({HOLDER_SLEEP_SECONDS, _LEGACY_HOLDER_SLEEP_ARG})
+    """Map guest IDs onto a reserved host range, or use an identity map."""
+    base = _subid_base() if tier == ISOLATION_TIER_REMAP else None
+    return _userns_map(base or 0)
 
 
 def use_ns_env_enabled() -> bool:
@@ -290,8 +287,10 @@ class NamespaceProbeResult:
     the capability-drop tier, and this flag lets the caller explain why."""
 
     idmapped_mounts: bool = False
-    """True when the kernel supports idmapped mounts (Linux 5.12+), enabling
-    Tier B (subordinate uid remap with a usable rootfs)."""
+    """Whether the disposable tmpfs idmap probe succeeded."""
+
+    subid_base: int | None = None
+    """First ID of an available host UID and GID range."""
 
     @property
     def has_userns(self) -> bool:
@@ -303,13 +302,13 @@ class NamespaceProbeResult:
         """Which isolation tier (A/B/C) this host will actually run."""
         if not self.has_userns:
             return ISOLATION_TIER_CAPDROP
-        if self.idmapped_mounts and _TIER_B_ROOTFS_IDMAP_READY:
+        if self.idmapped_mounts and self.subid_base is not None:
             return ISOLATION_TIER_REMAP
         return ISOLATION_TIER_USERNS
 
     def id_map(self) -> tuple[str, str]:
         """The ``(uid_map, gid_map)`` bodies for this host's tier."""
-        return resolve_userns_map(self.isolation_tier)
+        return _userns_map(self.subid_base or 0) if self.isolation_tier == ISOLATION_TIER_REMAP else _userns_map(0)
 
 
 def probe_and_report_namespaces() -> NamespaceProbeResult:
@@ -350,6 +349,7 @@ def probe_and_report_namespaces() -> NamespaceProbeResult:
         warnings=warnings,
         userns_mounts_ok=userns_mounts_ok,
         idmapped_mounts=idmapped,
+        subid_base=_subid_base() if idmapped else None,
     )
 
 
@@ -365,75 +365,47 @@ def emit_isolation_warnings(probe_result: NamespaceProbeResult) -> None:
     )
 
 
-def _userns_mount_probe_inner() -> bool:
-    """Create a disposable userns holder and run the real mounts through it."""
-    import tempfile
+def _userns_mount_probe_inner(proc: str, source: str) -> bool:
+    """Check proc and bind mounts through a disposable identity-mapped holder."""
+    from chroot_distro.syscalls.unshare import _cancel_launcher
 
     flags = CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID
-    id_map = resolve_userns_map(ISOLATION_TIER_USERNS)
+    control_r, control_w = os.pipe()
+    pids = None
     try:
-        holder_pid = create_holder_process(flags, id_map=id_map).holder
-    except (OSError, RuntimeError, MountError):
-        log.debug("userns smoke test: holder creation failed", exc_info=True)
-        return False
-    try:
-        if not _pid_alive(holder_pid):
+        pids = create_holder_process(flags, id_map=resolve_userns_map(ISOLATION_TIER_USERNS), control_fd=control_r)
+        host_userns = os.stat("/proc/self/ns/user")
+        if os.path.samestat(host_userns, os.stat(f"/proc/{pids.holder}/ns/user")):
             return False
-        live = filter_accessible_namespaces(holder_pid, flags)
-        if not (live & CLONE_NEWUSER):
+        live = filter_accessible_namespaces(pids.holder, flags)
+        if live != flags:
             return False
-        holder = NamespaceHolder(pid=holder_pid, ns_flags=live, container_name="__userns_probe__")
-        holder.do_mount_filesystem("proc", tempfile.mkdtemp(), [], "proc")
-        source = tempfile.mkdtemp()
+        holder = NamespaceHolder(pid=pids.holder, ns_flags=live, container_name="__userns_probe__")
+        holder.do_mount_filesystem("proc", proc, [], "proc")
         holder.do_bind_mount(source, source, [])
         return True
-    except (OSError, MountError):
-        log.debug("userns smoke test: mount rejected inside user namespace", exc_info=True)
+    except (OSError, RuntimeError, MountError):
+        log.debug("user namespace mount probe failed", exc_info=True)
         return False
     finally:
-        with contextlib.suppress(OSError):
-            os.kill(holder_pid, signal.SIGKILL)
+        os.close(control_r)
+        if pids is not None:
+            with contextlib.suppress(OSError):
+                os.write(control_w, b"Q")
+        os.close(control_w)
+        if pids is not None:
+            _cancel_launcher(pids.launcher)
 
 
 def _probe_userns_mounts_real() -> bool:
-    """Accurately test the production mount path under a user namespace.
+    """Keep probe scratch directories and mounts out of the caller's state."""
+    import tempfile
 
-    Some kernels allow ``unshare(CLONE_NEWUSER)`` but then reject the
-    container's ``proc``/bind mounts inside it (notably SELinux-restricted
-    Android), the failure that makes ``--isolated`` "mount nothing" once user
-    namespaces are on. This reproduces the *exact* production flow: a disposable
-    holder from :func:`create_holder_process` (proper PID 1 + identity uid/gid
-    map), then a fresh-proc mount and a bind mount through
-    :class:`NamespaceHolder` (the real setns-join path). Returns True only when
-    both succeed.
-
-    The whole probe runs inside a single disposable child so that the holder's
-    launcher/grandchild processes are reaped by it and never leak into the
-    caller; the caller reaps only that one child.
-    """
-    r, w = os.pipe()
-    pid = os.fork()
-    if pid == 0:
-        os.close(r)
-        result = b"0"
-        try:
-            result = b"1" if _userns_mount_probe_inner() else b"0"
-        except Exception:
-            result = b"0"
-        with contextlib.suppress(OSError):
-            os.write(w, result)
-        os._exit(0)
-
-    os.close(w)
-    try:
-        data = os.read(r, 1)
-    except OSError:
-        data = b""
-    finally:
-        os.close(r)
-    with contextlib.suppress(OSError, ChildProcessError):
-        os.waitpid(pid, 0)
-    return data == b"1"
+    with tempfile.TemporaryDirectory() as scratch:
+        proc, source = (os.path.join(scratch, name) for name in ("proc", "bind"))
+        os.mkdir(proc)
+        os.mkdir(source)
+        return _userns_mount_probe_inner(proc, source)
 
 
 @functools.lru_cache(maxsize=1)
@@ -446,9 +418,8 @@ def _userns_mounts_ok_cached() -> bool:
 def _idmapped_mounts_supported() -> bool:
     """Return True if the kernel supports idmapped mounts (Linux 5.12+).
 
-    Gate for Tier B (subordinate uid remap with a usable rootfs). Implemented
-    via a ``mount_setattr(MOUNT_ATTR_IDMAP)`` probe in Phase 2; until then this
-    reports False so hosts fall back to the identity-mapped Tier A.
+    This diagnostic measures tmpfs. The holder tests its actual rootfs
+    independently because filesystems gained support in different releases.
     """
     try:
         from chroot_distro.syscalls.idmap import idmapped_mounts_supported
@@ -487,65 +458,34 @@ def read_isolation_mode(container_name: str, *, state_fd: int | None = None) -> 
         return None
 
 
-def write_isolation_mode(container_name: str, mode: str, *, state_fd: int | None = None) -> None:
-    """Persist the isolation mode through the pinned state directory."""
-    with _state_dir(container_name, state_fd=state_fd, create=True) as fd:
+def write_isolation_mode(
+    container_name: str, mode: str, *, state_fd: int | None = None, holder: NamespaceHolder | None = None
+) -> None:
+    """Persist the mode only for the current generation."""
+    with _state_dir(container_name, state_fd=state_fd, create=True) as fd, holder_state.transaction(fd):
+        if not generation_matches(container_name, holder, state_fd=fd):
+            raise ChrootDistroError(f"Namespace holder changed during setup for '{container_name}'.")
         _write_state(fd, "isolation.mode", mode)
 
 
 def clear_isolation_mode(container_name: str, *, state_fd: int | None = None) -> None:
-    """Drop the isolation mode without following a replaced parent."""
-    with contextlib.suppress(FileNotFoundError), _state_dir(container_name, state_fd=state_fd) as fd:
+    """Drop stale mode state only when there is no active holder generation."""
+    with (
+        contextlib.suppress(FileNotFoundError),
+        _state_dir(container_name, state_fd=state_fd) as fd,
+        holder_state.transaction(fd),
+    ):
+        try:
+            with holder_state.authority() as authority_fd:
+                name = holder_state.record_name(container_name, fd)
+                record = _load_record(authority_fd, name)
+                if _live_holder(container_name, record) is not None:
+                    return
+                if record is not None:
+                    _discard_record(authority_fd, name, record)
+        except FileNotFoundError:
+            pass
         _unlink_state(fd, "isolation.mode")
-
-
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    return True
-
-
-def _get_process_start_time(pid: int) -> float | None:
-    try:
-        return os.stat(f"/proc/{pid}").st_mtime
-    except OSError:
-        return None
-
-
-def _read_holder_pid(container_name: str, *, state_fd: int | None = None) -> int | None:
-    try:
-        with _state_dir(container_name, state_fd=state_fd) as fd:
-            raw = _read_state(fd, "holder.pid")
-    except FileNotFoundError:
-        return None
-    if not raw:
-        return None
-
-    pid: int | None = None
-    start_time: float | None = None
-    is_custom = False
-    try:
-        lines = raw.splitlines()
-        if lines:
-            pid = int(lines[0].strip())
-            if len(lines) > 1 and lines[1].strip():
-                start_time = float(lines[1].strip())
-            if len(lines) > 2 and lines[2].strip() == "custom":
-                is_custom = True
-    except ValueError:
-        return None
-
-    if pid is None or not _pid_alive(pid):
-        return None
-    if start_time is not None:
-        curr_start_time = _get_process_start_time(pid)
-        if curr_start_time is None or abs(curr_start_time - start_time) > 0.1:
-            return None
-    elif not is_custom and not _is_legacy_sleep_holder(pid):
-        return None
-    return pid
 
 
 def _read_holder_flags(container_name: str, *, state_fd: int | None = None) -> int:
@@ -581,27 +521,6 @@ def _remove_holder_state(container_name: str, *, state_fd: int | None = None) ->
             raise failure
 
 
-def _proc_comm(pid: int) -> str:
-    try:
-        with open(f"/proc/{pid}/comm") as fh:
-            return fh.read().strip()
-    except OSError:
-        return ""
-
-
-def _is_legacy_sleep_holder(pid: int) -> bool:
-    """Check if *pid* is a legacy ``sleep infinity`` namespace holder."""
-    if _proc_comm(pid) != "sleep":
-        return False
-    try:
-        with open(f"/proc/{pid}/cmdline") as fh:
-            cmdline = fh.read().replace("\0", " ")
-    except OSError:
-        return False
-    return bool(_HOLDER_SLEEP_ARGS.intersection(cmdline.split()))
-
-
-# Maps each unshare long flag to the /proc/<pid>/ns/<name> entry.
 def _read_proc_mounts() -> bytes:
     """The mount table as the caller's mount namespace sees it."""
     with open("/proc/mounts", "rb") as fh:
@@ -616,9 +535,32 @@ class NamespaceHolder:
     ns_flags: int  # CLONE_NEW* bitmask
     container_name: str
     launcher_pid: int = -1
+    record: holder_state.HolderRecord | None = None
+
+    @contextlib.contextmanager
+    def process(self) -> Iterator[int]:
+        """Pin and verify the process before opening any of its namespaces."""
+        fd = holder_state.open_process(self.pid)
+        try:
+            if self.record is not None:
+                holder_state.verify(fd, self.record)
+            yield fd
+        finally:
+            os.close(fd)
+
+    def enter(self, flags: int, *, regain_ids: bool = True) -> None:
+        if not flags:
+            return
+        if self.record is None:
+            enter_namespaces(self.pid, flags, regain_ids=regain_ids)
+            return
+        with self.process() as fd:
+            enter_namespaces(self.pid, flags, regain_ids=regain_ids, proc_fd=fd, namespace_ids=self.record.namespaces)
 
     def _live_ns_flags(self) -> int:
         """Return ns_flags minus any namespace not openable right now."""
+        if self.record is not None:
+            return self.record.flags
         live = filter_accessible_namespaces(self.pid, self.ns_flags)
         # Mount NS is essential: keep it even if the probe is inconclusive.
         if self.ns_flags & CLONE_NEWNS:
@@ -633,7 +575,15 @@ class NamespaceHolder:
         to say. *prepare* is :func:`call_in_namespaces`' pre-regain hook for
         mount-shaped work.
         """
-        return call_in_namespaces(self.pid, self._live_ns_flags(), fn, prepare=prepare)
+        if self.record is None:
+            return call_in_namespaces(self.pid, self._live_ns_flags(), fn, prepare=prepare)
+        try:
+            with self.process() as fd:
+                return call_in_namespaces(
+                    self.pid, self.record.flags, fn, prepare=prepare, proc_fd=fd, namespace_ids=self.record.namespaces
+                )
+        except (FileNotFoundError, ProcessLookupError):
+            return None
 
     def get_proc_mounts(self) -> str:
         """Read /proc/mounts from inside this holder's namespaces."""
@@ -666,14 +616,15 @@ class NamespaceHolder:
         child_pid = os.fork()
         if child_pid == 0:
             try:
-                from chroot_distro.syscalls.nsenter import _regain_mapped_root, enter_namespaces
+                from chroot_distro.syscalls.nsenter import _regain_mapped_root
 
-                enter_namespaces(self.pid, flags, regain_ids=False)
+                self.enter(flags, regain_ids=False)
                 from chroot_distro.helpers import mount_targets
 
                 rootfs_fd = mount_targets.open_rootfs_fd(rootfs)
                 try:
-                    _regain_mapped_root()
+                    if flags & CLONE_NEWUSER:
+                        _regain_mapped_root()
                     mount_targets.bind_mount_fd(
                         source,
                         rootfs,
@@ -705,9 +656,7 @@ class NamespaceHolder:
         child_pid = os.fork()
         if child_pid == 0:
             try:
-                from chroot_distro.syscalls.nsenter import enter_namespaces
-
-                enter_namespaces(self.pid, flags)
+                self.enter(flags)
             except BaseException:
                 os._exit(1)
             try:
@@ -748,14 +697,15 @@ class NamespaceHolder:
         child_pid = os.fork()
         if child_pid == 0:
             try:
-                from chroot_distro.syscalls.nsenter import _regain_mapped_root, enter_namespaces
+                from chroot_distro.syscalls.nsenter import _regain_mapped_root
 
-                enter_namespaces(self.pid, flags, regain_ids=False)
+                self.enter(flags, regain_ids=False)
                 from chroot_distro.helpers import mount_targets
 
                 rootfs_fd = mount_targets.open_rootfs_fd(rootfs)
                 try:
-                    _regain_mapped_root()
+                    if flags & CLONE_NEWUSER:
+                        _regain_mapped_root()
                     if flags & CLONE_NEWPID:
                         # Double-fork so that the process calling mount(2) is
                         # inside the new PID namespace (setns(2) on a PID
@@ -801,9 +751,7 @@ class NamespaceHolder:
         child_pid = os.fork()
         if child_pid == 0:
             try:
-                from chroot_distro.syscalls.nsenter import enter_namespaces
-
-                enter_namespaces(self.pid, flags)
+                self.enter(flags)
                 set_propagation(target, propagation)
                 os._exit(0)
             except Exception:
@@ -814,21 +762,55 @@ class NamespaceHolder:
             raise OSError(f"set_propagation({target}, {propagation:#x}) failed in namespace")
 
 
-def get_live_holder(container_name: str, *, state_fd: int | None = None) -> NamespaceHolder | None:
-    """Return an active holder without deleting stale records during lookup."""
+def _load_record(authority_fd: int, name: str) -> holder_state.HolderRecord | None:
     try:
-        with _state_dir(container_name, state_fd=state_fd) as fd:
-            pid = _read_holder_pid(container_name, state_fd=fd)
-            if pid is None:
-                return None
-            flags = _read_holder_flags(container_name, state_fd=fd)
-            flags = filter_accessible_namespaces(pid, flags)
-            if not (flags & CLONE_NEWNS):
-                log.debug("Holder %d has no accessible mount namespace; treating as dead", pid)
-                return None
-            return NamespaceHolder(pid=pid, ns_flags=flags, container_name=container_name)
+        return holder_state.load(authority_fd, name)
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        raise ChrootDistroError(f"Cannot read protected namespace holder state: {exc}") from exc
+
+
+def _live_holder(container: str, record: holder_state.HolderRecord | None) -> NamespaceHolder | None:
+    if record is None:
+        return None
+    holder = NamespaceHolder(record.pid, record.flags, container, record=record)
+    try:
+        with holder.process():
+            return holder
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def get_live_holder(
+    container_name: str, *, state_fd: int | None = None, target_rootfs: str | None = None
+) -> NamespaceHolder | None:
+    """Authenticate a holder before returning it, without deleting stale state."""
+    try:
+        with _state_dir(container_name, state_fd=state_fd) as fd, holder_state.authority() as authority_fd:
+            record = _load_record(authority_fd, holder_state.record_name(container_name, fd))
+            holder = _live_holder(container_name, record)
+            if holder is not None and record is not None and target_rootfs is not None:
+                _check_holder_rootfs(container_name, target_rootfs, record)
+            return holder
     except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise ChrootDistroError(f"Cannot verify namespace holder for '{container_name}': {exc}") from exc
+
+
+def generation_matches(container_name: str, holder: NamespaceHolder | None, *, state_fd: int) -> bool:
+    try:
+        with holder_state.authority() as fd:
+            current = _load_record(fd, holder_state.record_name(container_name, state_fd))
+    except FileNotFoundError:
+        current = None
+    except OSError as exc:
+        raise ChrootDistroError(f"Cannot verify namespace holder generation for '{container_name}': {exc}") from exc
+    return current == (holder.record if holder is not None else None)
+
+
+def _check_holder_rootfs(container: str, rootfs: str, record: holder_state.HolderRecord) -> None:
+    if holder_state.file_id(os.stat(rootfs)) != record.target:
+        raise ChrootDistroError(f"The root filesystem changed for container '{container}'.")
 
 
 def _create_holder(
@@ -837,113 +819,77 @@ def _create_holder(
     rootfs: str | None = None,
     id_map: tuple[str, str] | None = None,
     *,
-    state_fd: int | None = None,
+    state_fd: int,
+    authority_fd: int,
+    name: str,
+    target: tuple[int, int],
 ) -> NamespaceHolder:
-    """Create a new namespace holder process.
+    """Start and publish a new holder while the caller holds the transaction."""
+    generation = uuid.uuid4().hex
+    control = generation + ".fifo"
+    os.mkfifo(control, 0o600, dir_fd=authority_fd)
+    record = None
+    try:
+        control_fd = os.open(control, os.O_RDWR | os.O_NOFOLLOW, dir_fd=authority_fd)
+        with contextlib.ExitStack() as stack:
+            stack.callback(os.close, control_fd)
+            host_fd = os.open("/proc/self", os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, host_fd)
+            host_ids = holder_state.namespace_ids(host_fd, flags)
+            root_id = holder_state.file_id(os.stat(rootfs or "/"))
+            boot = holder_state.boot_id()
 
-    *rootfs* makes the holder chroot itself before it starts holding (maximum
-    isolation, so ``/proc/<pid>/root`` stays inside that rootfs).
+            def register(pid: int) -> None:
+                nonlocal record
+                proc_fd = holder_state.open_process(pid)
+                try:
+                    start = holder_state.start_ticks(proc_fd)
+                    if holder_state.file_id(os.stat("root", dir_fd=proc_fd)) != root_id:
+                        raise NamespaceError("Namespace holder entered an unexpected root filesystem.")
+                    actual = {
+                        bit: identity for bit, identity in holder_state.namespace_ids(proc_fd, flags).items()
+                        if bit in host_ids and identity != host_ids[bit]
+                    }
+                    if CLONE_NEWNS not in actual:
+                        raise NamespaceError("Namespace holder did not enter a separate mount namespace.")
+                    record = holder_state.HolderRecord(
+                        pid, start, boot, generation, root_id, target, actual,
+                        holder_state.file_id(os.fstat(control_fd)), rootfs is not None,
+                    )
+                finally:
+                    os.close(proc_fd)
 
-    *id_map* is the ``(uid_map, gid_map)`` to write when *flags* include
-    ``CLONE_NEWUSER``; when omitted it defaults to this host's tier map.
-    """
-    with _state_dir(container_name, state_fd=state_fd, create=True) as fd:
-        _remove_holder_state(container_name, state_fd=fd)
+                _write_state(state_fd, "holder.pid", f"{pid}\n{start}\n")
+                _write_holder_flags(container_name, record.flags, state_fd=state_fd)
+                if rootfs is not None:
+                    _write_state(state_fd, "holder.maxiso", "1")
+                holder_state.publish(authority_fd, name, record)
 
-        idmap_tree_fd = -1
-        if id_map is None and (flags & CLONE_NEWUSER):
-            use_remap = _TIER_B_ROOTFS_IDMAP_READY and _idmapped_mounts_supported() and rootfs is not None
-            tier = ISOLATION_TIER_REMAP if use_remap else ISOLATION_TIER_USERNS
-            id_map = resolve_userns_map(tier)
-            if use_remap and rootfs is not None:
-                idmap_tree_fd = _open_rootfs_clone(rootfs)
-                if idmap_tree_fd < 0:
-                    # No clone, no idmapped rootfs; the subordinate map without
-                    # it would show the rootfs as nobody-owned.
-                    id_map = resolve_userns_map(ISOLATION_TIER_USERNS)
+            tree_fd = -1
+            if id_map is None and flags & CLONE_NEWUSER:
+                base = _subid_base() if rootfs is not None else None
+                if rootfs is not None and base is not None:
+                    tree_fd = _open_rootfs_clone(rootfs)
+                id_map = _userns_map(base if base is not None and tree_fd >= 0 else 0)
 
-        from chroot_distro.syscalls.unshare import HolderIdmapError
-
-        try:
-            holder_pid, launcher_pid = _spawn_holder(
-                container_name,
-                flags,
-                rootfs=rootfs,
-                id_map=id_map,
-                idmap_tree_fd=idmap_tree_fd,
-            )
-        except HolderIdmapError as exc:
-            # The clone is still ours to close; the holder never stacked it.
-            if idmap_tree_fd >= 0:
-                with contextlib.suppress(OSError):
-                    os.close(idmap_tree_fd)
-                idmap_tree_fd = -1
-            log.warning(
-                "idmapped rootfs unavailable (%s); falling back to the identity user namespace map (Tier A).",
-                exc,
-            )
             try:
-                holder_pid, launcher_pid = _spawn_holder(
-                    container_name,
-                    flags,
-                    rootfs=rootfs,
-                    id_map=resolve_userns_map(ISOLATION_TIER_USERNS),
-                    idmap_tree_fd=-1,
+                pids = _spawn_holder(flags, rootfs, id_map, tree_fd, control_fd, on_ready=register)
+            except HolderIdmapError as exc:
+                log.warning("Idmapped rootfs unavailable (%s). Retrying with the identity user map.", exc)
+                pids = _spawn_holder(
+                    flags, rootfs, resolve_userns_map(ISOLATION_TIER_USERNS), -1, control_fd, on_ready=register
                 )
-            except (OSError, RuntimeError) as exc2:
-                raise NamespaceError(
-                    "Failed to create the isolation namespace holder. "
-                    f"Error: {exc2}. "
-                    "Isolation requires root with CAP_SYS_ADMIN and kernel "
-                    "support for the mount/PID/UTS/IPC namespaces; some Android "
-                    "kernels restrict this."
-                ) from exc2
-        except (OSError, RuntimeError) as exc:
-            raise NamespaceError(
-                "Failed to create the isolation namespace holder. "
-                f"Error: {exc}. "
-                "Isolation requires root with CAP_SYS_ADMIN and kernel support "
-                "for the mount/PID/UTS/IPC namespaces; some Android kernels "
-                "restrict this."
-            ) from exc
-
-        try:
-            if not _pid_alive(holder_pid):
-                raise NamespaceError("Namespace holder process exited immediately after creation.")
-
-            flags = filter_accessible_namespaces(holder_pid, flags)
-            if not (flags & CLONE_NEWNS):
-                raise NamespaceError(
-                    f"Namespace holder PID {holder_pid} exposes no mount namespace "
-                    "(/proc/<pid>/ns/mnt missing); isolation cannot proceed."
-                )
-
-            start_time = _get_process_start_time(holder_pid)
-            payload = f"{holder_pid}\n"
-            if start_time is not None:
-                payload += f"{start_time}\n"
-            if rootfs:
-                payload += "custom\n"
-            _write_state(fd, "holder.pid", payload)
-            _write_holder_flags(container_name, flags, state_fd=fd)
-            if rootfs:
-                _write_state(fd, "holder.maxiso", "1")
-
-            return NamespaceHolder(
-                pid=holder_pid,
-                ns_flags=flags,
-                container_name=container_name,
-                launcher_pid=launcher_pid,
-            )
-
-        except BaseException:
-            with contextlib.suppress(OSError):
-                os.kill(holder_pid, signal.SIGKILL)
-            with contextlib.suppress(OSError):
-                os.waitpid(launcher_pid, 0)
-            with contextlib.suppress(Exception):
-                _remove_holder_state(container_name, state_fd=fd)
-            raise
+            if record is None:
+                raise NamespaceError("Namespace holder did not publish its identity.")
+            return NamespaceHolder(pids.holder, record.flags, container_name, pids.launcher, record)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            if record is not None:
+                _unlink_state(authority_fd, name)
+            _unlink_state(authority_fd, control)
+        with contextlib.suppress(Exception):
+            _remove_holder_state(container_name, state_fd=state_fd)
+        raise
 
 
 def _open_rootfs_clone(rootfs: str) -> int:
@@ -962,30 +908,30 @@ def _open_rootfs_clone(rootfs: str) -> int:
 
 
 def _spawn_holder(
-    container_name: str,
     flags: int,
-    *,
     rootfs: str | None,
     id_map: tuple[str, str] | None,
-    idmap_tree_fd: int,
-) -> tuple[int, int]:
-    """Call create_holder_process, closing the clone fd on ordinary failure.
-
-    HolderIdmapError escapes untouched: the fd is left for _create_holder's
-    fallback to close, since it may still hold a usable (un-idmapped) clone.
-    """
+    tree_fd: int,
+    control_fd: int,
+    *,
+    on_ready: Callable[[int], None],
+) -> HolderPids:
     try:
         return create_holder_process(
-            flags,
-            rootfs=rootfs,
-            id_map=id_map,
-            idmap_tree_fd=idmap_tree_fd,
+            flags, rootfs=rootfs, id_map=id_map, idmap_tree_fd=tree_fd, control_fd=control_fd, on_ready=on_ready
         )
-    except (OSError, RuntimeError, MountError):
-        if idmap_tree_fd >= 0:
+    except BaseException as exc:
+        if tree_fd >= 0:
             with contextlib.suppress(OSError):
-                os.close(idmap_tree_fd)
+                os.close(tree_fd)
+        if isinstance(exc, (OSError, RuntimeError)) and not isinstance(exc, HolderIdmapError):
+            raise NamespaceError(f"Failed to start the namespace holder: {exc}") from exc
         raise
+
+
+def _discard_record(authority_fd: int, name: str, record: holder_state.HolderRecord) -> None:
+    _unlink_state(authority_fd, record.control)
+    _unlink_state(authority_fd, name)
 
 
 def acquire_holder(
@@ -994,40 +940,64 @@ def acquire_holder(
     id_map: tuple[str, str] | None = None,
     *,
     state_fd: int | None = None,
+    target_rootfs: str | None = None,
 ) -> NamespaceHolder:
-    """Reuse or create a holder under the same state-directory pin."""
-    with _state_dir(container_name, state_fd=state_fd, create=True) as fd:
-        existing = get_live_holder(container_name, state_fd=fd)
-        if existing is not None:
-            return existing
-        flags = probe_unshare_flags()
-        return _create_holder(container_name, flags, rootfs=rootfs, id_map=id_map, state_fd=fd)
-
-
-def release_holder(container_name: str, *, state_fd: int | None = None) -> None:
-    """Kill the namespace holder and remove state under the same directory pin."""
+    """Reuse or create a holder under the pinned directory's transaction."""
+    target_rootfs = target_rootfs or rootfs or "/"
     try:
-        with _state_dir(container_name, state_fd=state_fd) as fd:
+        with (
+            _state_dir(container_name, state_fd=state_fd, create=True) as fd,
+            holder_state.transaction(fd),
+            holder_state.authority(create=True) as authority_fd,
+        ):
+            name = holder_state.record_name(container_name, fd)
+            record = _load_record(authority_fd, name)
+            existing = _live_holder(container_name, record)
+            if existing is not None:
+                if record is None or record.maximum != (rootfs is not None):
+                    raise ChrootDistroError(f"Container '{container_name}' has a different isolation mode.")
+                _check_holder_rootfs(container_name, target_rootfs, record)
+                return existing
+            if record is not None:
+                _discard_record(authority_fd, name, record)
+            _remove_holder_state(container_name, state_fd=fd)
+            return _create_holder(
+                container_name, probe_unshare_flags(), rootfs, id_map, state_fd=fd, authority_fd=authority_fd,
+                name=name, target=holder_state.file_id(os.stat(target_rootfs)),
+            )
+    except OSError as exc:
+        raise ChrootDistroError(f"Cannot create protected namespace holder state for '{container_name}': {exc}") from exc
+
+
+def release_holder(
+    container_name: str, holder: NamespaceHolder | None = None, *, state_fd: int | None = None
+) -> None:
+    """Stop and clear the expected generation, including its mode marker."""
+    try:
+        with (
+            _state_dir(container_name, state_fd=state_fd) as fd,
+            holder_state.transaction(fd),
+            holder_state.authority() as authority_fd,
+        ):
+            name = holder_state.record_name(container_name, fd)
+            record = _load_record(authority_fd, name)
+            if record is None or holder is None or record != holder.record:
+                return
             try:
-                pid = _read_holder_pid(container_name, state_fd=fd)
-                if pid is not None:
-                    with contextlib.suppress(OSError):
-                        os.kill(pid, signal.SIGTERM)
-                    for _ in range(10):
-                        if not _pid_alive(pid):
-                            break
-                        time.sleep(0.05)
-                    if _pid_alive(pid):
-                        with contextlib.suppress(OSError):
-                            os.kill(pid, signal.SIGKILL)
-            except BaseException:
-                with contextlib.suppress(Exception):
-                    _remove_holder_state(container_name, state_fd=fd)
-                raise
-            else:
-                _remove_holder_state(container_name, state_fd=fd)
+                with holder.process() as proc_fd:
+                    holder_state.stop(authority_fd, proc_fd, record)
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+            if holder.launcher_pid > 1:
+                with contextlib.suppress(ChildProcessError):
+                    os.waitpid(holder.launcher_pid, 0)
+            _discard_record(authority_fd, name, record)
+            _remove_holder_state(container_name, state_fd=fd)
+            _unlink_state(fd, "isolation.mode")
     except FileNotFoundError:
-        return
+        pass
+    except OSError as exc:
+        raise ChrootDistroError(f"Cannot release namespace holder for '{container_name}': {exc}") from exc
 
 
 def make_mount_private(holder: NamespaceHolder) -> bool:
@@ -1087,28 +1057,25 @@ def check_isolation_conflicts(
     use_namespaces: bool,
     host_mounts_exist: bool,
     max_isolation: bool = False,
+    state_fd: int | None = None,
 ) -> None:
-    """Raise NamespaceError when isolated and non-isolated modes would mix."""
-    mode = read_isolation_mode(container_name)
-    live_holder = get_live_holder(container_name)
+    """Raise NamespaceError when incompatible isolation modes would mix."""
+    mode = read_isolation_mode(container_name, state_fd=state_fd)
+    live_holder = get_live_holder(container_name, state_fd=state_fd)
 
     if use_namespaces:
-        if live_holder is not None and not max_isolation:
-            base = holder_uid_map_base(live_holder.pid)
-            if base is not None and base != 0:
-                raise NamespaceError(
-                    f"Container '{container_name}' has a live Tier B "
-                    "(idmapped) holder, which only --isolated sessions can "
-                    f"enter. Run '{PROGRAM_NAME} unmount {container_name}' "
-                    "first."
-                )
+        if live_holder is not None and live_holder.record is not None and live_holder.record.maximum != max_isolation:
+            raise NamespaceError(
+                f"Container '{container_name}' has a different isolation mode. "
+                f"Run '{PROGRAM_NAME} unmount {container_name}' first."
+            )
         if mode == ISOLATION_MODE_HOST and host_mounts_exist:
             raise NamespaceError(
                 f"Container '{container_name}' has active mounts in the host mount namespace. "
                 f"Run '{PROGRAM_NAME} unmount {container_name}' before using --isolated."
             )
         if mode == ISOLATION_MODE_HOST and not host_mounts_exist:
-            clear_isolation_mode(container_name)
+            clear_isolation_mode(container_name, state_fd=state_fd)
     else:
         if live_holder is not None or mode == ISOLATION_MODE_NAMESPACE:
             raise NamespaceError(

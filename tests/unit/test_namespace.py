@@ -120,14 +120,15 @@ def test_probe_and_report_namespaces_tiered(mock_probe, mock_userns_ok, mock_idm
     # idmap its rootfs; the tier reported here is the map the holder uses).
     mock_userns_ok.return_value = True
     mock_idmap.return_value = True
-    result = ns.probe_and_report_namespaces()
+    with patch.object(ns, "_subid_base", return_value=100000):
+        result = ns.probe_and_report_namespaces()
     assert result.has_userns is True
     assert result.idmapped_mounts is True
     assert result.isolation_tier == ns.ISOLATION_TIER_REMAP
     assert result.id_map() == ("0 100000 65536\n", "0 100000 65536\n")
 
-    # Gate off (a build with the idmap handshake disabled) keeps Tier A.
-    with patch.object(ns, "_TIER_B_ROOTFS_IDMAP_READY", False):
+    # An unallocated range keeps Tier A.
+    with patch.object(ns, "_subid_base", return_value=None):
         result = ns.probe_and_report_namespaces()
         assert result.isolation_tier == ns.ISOLATION_TIER_USERNS
 
@@ -189,7 +190,7 @@ def test_holder_umount_never_runs_after_join_fails(monkeypatch):
 
     holder = ns.NamespaceHolder(pid=123, ns_flags=CLONE_NEWNS, container_name="box")
     monkeypatch.setattr(ns.NamespaceHolder, "_live_ns_flags", lambda self: CLONE_NEWNS)
-    monkeypatch.setattr(nsenter, "enter_namespaces", MagicMock(side_effect=OSError("join refused")))
+    monkeypatch.setattr(ns, "enter_namespaces", MagicMock(side_effect=OSError("join refused")))
     monkeypatch.setattr(ns.os, "fork", lambda: 0)
 
     def child_exit(status):
@@ -215,153 +216,6 @@ def test_holder_umount_reports_a_signaled_child(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-@patch("chroot_distro.helpers.namespace.filter_accessible_namespaces", return_value=CLONE_NEWNS)
-@patch("chroot_distro.helpers.namespace._pid_alive", return_value=True)
-@patch("chroot_distro.helpers.namespace._read_holder_flags", return_value=CLONE_NEWNS)
-@patch("chroot_distro.helpers.namespace._read_holder_pid", return_value=42)
-def test_get_live_holder(mock_read_pid, mock_read_flags, mock_alive, mock_filter):
-    holder = ns.get_live_holder("alpine")
-    assert holder is not None
-    assert holder.pid == 42
-    assert holder.ns_flags == CLONE_NEWNS
-
-
-@patch("chroot_distro.helpers.namespace.get_live_holder")
-@patch("chroot_distro.helpers.namespace._create_holder")
-@patch("chroot_distro.helpers.namespace.probe_unshare_flags", return_value=CLONE_NEWNS)
-def test_acquire_holder_reuses_existing(mock_probe, mock_create, mock_get):
-    existing = MagicMock(pid=99)
-    mock_get.return_value = existing
-    assert ns.acquire_holder("alpine") is existing
-    mock_create.assert_not_called()
-
-
-@patch("chroot_distro.helpers.namespace._remove_holder_state")
-@patch("chroot_distro.helpers.namespace._read_holder_pid", return_value=100)
-@patch("chroot_distro.helpers.namespace.os.kill")
-def test_release_holder(mock_kill, mock_read, mock_remove):
-    ns.release_holder("alpine")
-    mock_kill.assert_any_call(100, signal.SIGTERM)
-    mock_remove.assert_called_once_with("alpine", state_fd=ANY)
-
-
-@patch("chroot_distro.helpers.namespace.create_holder_process")
-@patch("chroot_distro.helpers.namespace.filter_accessible_namespaces")
-@patch("chroot_distro.helpers.namespace._remove_holder_state")
-@patch("chroot_distro.helpers.namespace._pid_alive", return_value=True)
-def test_create_holder_success(mock_alive, mock_remove, mock_filter, mock_create):
-    mock_create.return_value = HolderPids(holder=555, launcher=554)
-    mock_filter.return_value = CLONE_NEWNS | CLONE_NEWPID
-
-    with (
-        patch("chroot_distro.helpers.namespace._get_process_start_time", return_value=12345.67),
-    ):
-        holder = ns._create_holder("alpine", CLONE_NEWNS | CLONE_NEWPID, rootfs="/tmp/rootfs")
-
-    assert holder.pid == 555
-    assert holder.launcher_pid == 554
-    assert holder.ns_flags == CLONE_NEWNS | CLONE_NEWPID
-    mock_create.assert_called_once_with(
-        CLONE_NEWNS | CLONE_NEWPID, rootfs="/tmp/rootfs", id_map=None, idmap_tree_fd=-1
-    )
-
-
-# ── Tier B: _create_holder picks the idmapped path only with a rootfs ─────────────
-@patch("chroot_distro.helpers.namespace.create_holder_process")
-@patch("chroot_distro.helpers.namespace.filter_accessible_namespaces")
-@patch("chroot_distro.helpers.namespace._remove_holder_state")
-@patch("chroot_distro.helpers.namespace._pid_alive", return_value=True)
-def test_create_holder_tier_b_uses_clone_and_subordinate_map(
-    mock_alive, mock_remove, mock_filter, mock_create
-):
-    from unittest.mock import MagicMock
-
-    import chroot_distro.syscalls._constants as _c
-
-    mock_create.return_value = HolderPids(holder=556, launcher=555)
-    mock_filter.return_value = CLONE_NEWNS | CLONE_NEWPID | _c.CLONE_NEWUSER
-
-    with (
-        patch("chroot_distro.helpers.namespace._get_process_start_time", return_value=12345.67),
-        patch("chroot_distro.helpers.namespace._idmapped_mounts_supported", return_value=True),
-        patch("chroot_distro.helpers.namespace._open_rootfs_clone", return_value=42) as mock_clone,
-    ):
-        holder = ns._create_holder(
-            "alpine",
-            CLONE_NEWNS | CLONE_NEWPID | _c.CLONE_NEWUSER,
-            rootfs="/tmp/rootfs",
-        )
-    mock_clone.assert_called_once_with("/tmp/rootfs")
-    kwargs = mock_create.call_args.kwargs
-    assert kwargs["idmap_tree_fd"] == 42
-    assert kwargs["id_map"] == ("0 100000 65536\n", "0 100000 65536\n")
-    assert holder.pid == 556
-
-
-@patch("chroot_distro.helpers.namespace.create_holder_process")
-@patch("chroot_distro.helpers.namespace.filter_accessible_namespaces")
-@patch("chroot_distro.helpers.namespace._remove_holder_state")
-@patch("chroot_distro.helpers.namespace._pid_alive", return_value=True)
-def test_create_holder_tier_b_needs_rootfs(mock_alive, mock_remove, mock_filter, mock_create):
-    import chroot_distro.syscalls._constants as _c
-
-    mock_create.return_value = HolderPids(holder=557, launcher=556)
-    mock_filter.return_value = CLONE_NEWNS | CLONE_NEWPID | _c.CLONE_NEWUSER
-    with (
-        patch("chroot_distro.helpers.namespace._get_process_start_time", return_value=12345.67),
-        patch("chroot_distro.helpers.namespace._idmapped_mounts_supported", return_value=True),
-        patch("chroot_distro.helpers.namespace._open_rootfs_clone") as mock_clone,
-    ):
-        ns._create_holder("alpine", CLONE_NEWNS | CLONE_NEWPID | _c.CLONE_NEWUSER)
-    mock_clone.assert_not_called()
-    kwargs = mock_create.call_args.kwargs
-    assert kwargs["idmap_tree_fd"] == -1
-    # No rootfs means Tier A even with idmapped mounts available.
-    assert kwargs["id_map"] == ("0 0 65536\n", "0 0 65536\n")
-
-
-@patch("chroot_distro.helpers.namespace.create_holder_process")
-@patch("chroot_distro.helpers.namespace.filter_accessible_namespaces")
-@patch("chroot_distro.helpers.namespace._remove_holder_state")
-@patch("chroot_distro.helpers.namespace._pid_alive", return_value=True)
-def test_create_holder_idmap_failure_falls_back_to_tier_a(
-    mock_alive, mock_remove, mock_filter, mock_create
-):
-    import chroot_distro.syscalls._constants as _c
-    from chroot_distro.syscalls.unshare import HolderIdmapError
-
-    mock_create.return_value = HolderPids(holder=558, launcher=557)
-    mock_filter.return_value = CLONE_NEWNS | CLONE_NEWPID | _c.CLONE_NEWUSER
-    mock_create.side_effect = [
-        HolderIdmapError("setattr failed"),
-        HolderPids(holder=558, launcher=557),
-    ]
-    closed = []
-    real_close = os.close
-
-    def close(fd):
-        closed.append(fd)
-        if fd != 42:
-            real_close(fd)
-    with (
-        patch("chroot_distro.helpers.namespace._get_process_start_time", return_value=12345.67),
-        patch("chroot_distro.helpers.namespace._idmapped_mounts_supported", return_value=True),
-        patch("chroot_distro.helpers.namespace._open_rootfs_clone", return_value=42),
-        patch("chroot_distro.helpers.namespace.os.close", side_effect=close),
-    ):
-        ns._create_holder(
-            "alpine",
-            CLONE_NEWNS | CLONE_NEWPID | _c.CLONE_NEWUSER,
-            rootfs="/tmp/rootfs",
-        )
-    # The failed attempt's clone fd is closed before the Tier A retry.
-    assert 42 in closed
-    assert mock_create.call_count == 2
-    retry_kwargs = mock_create.call_args.kwargs
-    assert retry_kwargs["idmap_tree_fd"] == -1
-    assert retry_kwargs["id_map"] == ("0 0 65536\n", "0 0 65536\n")
-
-
 def test_holder_uid_map_base_reads_map():
     with patch("builtins.open", mock_open(read_data="0 100000 65536\n")):
         assert ns.holder_uid_map_base(4242) == 100000
@@ -371,15 +225,14 @@ def test_holder_uid_map_base_reads_map():
         assert ns.holder_uid_map_base(4242) is None
 
 
-def test_check_isolation_conflicts_blocks_tier_b_adoption():
+def test_check_isolation_conflicts_blocks_different_holder_modes():
     holder = MagicMock()
-    holder.pid = 4242
+    holder.record.maximum = True
     with (
         patch("chroot_distro.helpers.namespace.get_live_holder", return_value=holder),
         patch("chroot_distro.helpers.namespace.read_isolation_mode", return_value=ns.ISOLATION_MODE_NAMESPACE),
-        patch("chroot_distro.helpers.namespace.holder_uid_map_base", return_value=100000),
     ):
-        with pytest.raises(ns.NamespaceError, match="Tier B"):
+        with pytest.raises(ns.NamespaceError, match="different isolation mode"):
             ns.check_isolation_conflicts(
                 "alpine", use_namespaces=True, host_mounts_exist=False, max_isolation=False
             )

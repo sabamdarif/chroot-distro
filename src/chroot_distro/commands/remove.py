@@ -105,7 +105,12 @@ def _remove_one(container_name: str, verbose: bool) -> None:
         except OSError as exc:
             raise ChrootDistroError(f"Cannot open storage for container '{container_name}': {exc}") from exc
 
-        active_pids = session.get_active_chroot_pids(container_name)
+        holder = namespace.get_live_holder(container_name)
+
+        def active_guest_pids() -> list[int]:
+            return [pid for pid in session.get_active_chroot_pids(container_name) if holder is None or pid != holder.pid]
+
+        active_pids = active_guest_pids()
         if active_pids:
             log_info(f"Stopping active sessions/processes in container '{container_name}' (PIDs: {active_pids})...")
 
@@ -115,12 +120,12 @@ def _remove_one(container_name: str, verbose: bool) -> None:
 
             start_time = time.time()
             while time.time() - start_time < 2.0:
-                remaining_pids = session.get_active_chroot_pids(container_name)
+                remaining_pids = active_guest_pids()
                 if not remaining_pids:
                     break
                 time.sleep(0.1)
 
-            remaining_pids = session.get_active_chroot_pids(container_name)
+            remaining_pids = active_guest_pids()
             if remaining_pids:
                 log_info(f"Processes {remaining_pids} did not exit. Sending SIGKILL...")
                 for pid in remaining_pids:
@@ -129,7 +134,7 @@ def _remove_one(container_name: str, verbose: bool) -> None:
 
                 start_time = time.time()
                 while time.time() - start_time < 1.0:
-                    remaining_pids = session.get_active_chroot_pids(container_name)
+                    remaining_pids = active_guest_pids()
                     if not remaining_pids:
                         break
                     time.sleep(0.1)
@@ -137,18 +142,15 @@ def _remove_one(container_name: str, verbose: bool) -> None:
         session.reset(container_name)
         session.clear_mount_options(container_name)
 
-        holder = namespace.get_live_holder(container_name)
-
         with contextlib.suppress(Exception):
             mount_manager.unmount_all(rootfs_dir, holder=holder)
 
         if holder is not None:
-            namespace.release_holder(container_name)
-            namespace.clear_isolation_mode(container_name)
+            namespace.release_holder(container_name, holder)
             with contextlib.suppress(Exception):
                 mount_manager.unmount_all(rootfs_dir)
 
-        remaining_pids = session.get_active_chroot_pids(container_name)
+        remaining_pids = active_guest_pids()
         remaining_mounts = mount_manager.get_active_mounts(rootfs_dir, include_root=True)
         if remaining_pids or remaining_mounts:
             crit_error(

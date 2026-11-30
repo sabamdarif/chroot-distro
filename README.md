@@ -215,8 +215,8 @@ chroot-distro login ubuntu -- uname -a
 | Option                              | Description                                                                                                                                                                                                                                     |
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `-u`, `--user USER`                 | Log in as this user instead of root. Accepts a name, `name:group`, a numeric `uid`, or `uid:gid`.                                                                                                                                               |
-| `--isolated`                        | Maximum isolation: own mount, PID, UTS and IPC namespaces, and no host path shared except `/sys`. `--shared-*` and `--bind` are ignored. `--isolate` is an alias.                                                                               |
-| `--minimal`                         | Bare minimum mode: fresh `/dev`, `/proc`, `/sys` and `/dev/shm` and a stripped environment, nothing else. Cannot be combined with `--isolated`.                                                                                                 |
+| `--isolated`                        | Maximum isolation: request separate mount, PID, UTS and IPC namespaces and skip sharing flags, custom binds and USB mounts. `--isolate` is an alias.                                                                               |
+| `--minimal`                         | Bare minimum mode: fresh `/dev`, `/proc`, `/sys` and `/dev/shm` and a stripped environment, nothing else. Cannot be combined with `--isolated` or `CD_USE_ISOLATION=1`. Overrides `CD_USE_NS`.                                                                                                 |
 | `--no-new-privs`                    | Prevent guest programs from gaining privileges through setuid binaries or file capabilities.                                                                                                                                                    |
 | `--shared-home`                     | Make your host home folder available inside the container.                                                                                                                                                                                      |
 | `--shared-tmp`                      | Share the host `/tmp` with the container. By default the container gets its own empty `/tmp`.                                                                                                                                                   |
@@ -230,7 +230,10 @@ Run the command printed by `--get-chroot-cmd` from the same directory and
 environment to repeat relative paths and environment defaults. chroot-distro
 checks the container and sets up mounts and namespaces when you run it.
 
-Set `CD_USE_NS=1` for namespace isolation while keeping the normal shared folders, instead of `--isolated`.
+Set `CD_USE_NS=1` for namespace isolation with the normal login bind set. `--isolated`
+and `CD_USE_ISOLATION=1` take precedence over `CD_USE_NS`. Builds use the minimal
+bind set in either namespace mode. A minimal login cannot join a session with
+the regular bind set.
 
 Set `--no-new-privs` on each `login` or `run` that needs it, including when joining an active session.
 
@@ -251,7 +254,17 @@ and then `/`. An unavailable explicit login directory falls back to `/`.
 
 Hostname, DNS and environment profile updates require access to the installed rootfs mount. Mounts covering the update paths, including a live Termux exec self-bind over the rootfs, or unavailable mount IDs can cause updates to be skipped. A skipped profile update can leave the previous snippet in effect.
 
-Every mode attempts a minimal `/dev`, fresh `/dev/pts`, `/dev/shm` and `/proc`, and a read-only `/sys`. The guest masks paths such as `/proc/kcore` and `/proc/keys` and makes `/proc/sys` read-only. If the kernel or SELinux refuses fresh mounts, `/sys` can use a recursive read-only host bind and `/dev/pts` can use the host instance. A refused `/dev` uses the host bind in the default and namespace-only modes or the guest's own directory in maximum isolation. Child targets on a host `/dev` bind must already exist. A login requires a fresh `/proc`.
+Every mode attempts a minimal `/dev`, fresh `/dev/pts`, `/dev/shm` and `/proc`, and a read-only `/sys`. The guest masks paths such as `/proc/kcore` and `/proc/keys` and makes `/proc/sys` read-only. If the kernel or SELinux refuses fresh mounts, `/sys` can use a recursive read-only host bind and `/dev/pts` can use the host instance. A refused `/dev` uses the host bind in default, minimal and namespace-only sessions or the guest's own directory in maximum isolation. Child targets on a host `/dev` bind must already exist. A login requires a fresh `/proc`. If mount namespaces
+are unavailable, the command warns and continues with a chroot in the host PID and
+mount namespaces. A maximum-isolation request still skips extra host binds and
+USB mounts. On Android, some setup failures can retry with an unchrooted holder
+while retaining those sharing restrictions.
+
+Namespaced sessions keep their holder records in a private host runtime directory,
+`/run/chroot-distro` on Linux and `/mnt/chroot-distro` on Android. Namespaced setup
+requires access to that directory. Host binds that expose it are refused. Before
+upgrading from a release that used only the container data directory for holder
+records, stop existing namespaced sessions with that release.
 
 Single-instance devpts kernels share the host's `/dev/pts` with the guest. When chroot-distro supplies the guest's `/dev`, it creates a legacy `/dev/ptmx` device so guest programs can allocate pseudoterminals.
 
@@ -843,10 +856,10 @@ All of these are optional.
 | `CD_WORKDIR`                      | Default working directory for `login`/`run` when `--work-dir` is not given.                                                                                                                                                        |
 | `CD_ENV`                          | Extra guest environment variables, one `VAR=VALUE` per line. `--env` wins on conflict.                                                                                                                                             |
 | `CD_ENTRYPOINT`                   | Default entrypoint for `run` when `--entrypoint` is not given.                                                                                                                                                                     |
-| `CD_USE_NS`                       | Set to `1` to give every `login`/`run` and `build` `RUN` step its own namespaces while keeping all normal shared folders.                                                                                                          |
+| `CD_USE_NS`                       | Set to `1` to request namespaces for `login`, `run` and build `RUN` steps. Login and run keep their normal bind set. Build uses the minimal set.                                                                                                          |
 | `CD_USE_ISOLATION`                | Set to `1` to force maximum isolation, same as `--isolated`. For `build`, which has no flag, it isolates the `RUN` steps; wins over `CD_USE_NS` when both are set.                                                                 |
-| `CD_NO_NEW_PRIVS`                 | Set to `1` to set `PR_SET_NO_NEW_PRIVS` for every `login`/`run`, same as `--no-new-privs`: setuid binaries in the container cannot gain privileges.                                                                                |
-| `CD_NO_SECCOMP`                   | Set to `1` to skip the seccomp denylist filter for `login`/`run`. The default filter blocks syscalls a distro never touches (`io_uring`, `bpf`, module loading, `keyctl`, raw I/O); set this if a guest program needs one of them. |
+| `CD_NO_NEW_PRIVS`                 | Set to `1` to require `PR_SET_NO_NEW_PRIVS` for guest commands, including build `RUN`. Login and run also accept `--no-new-privs`. Kernel refusal stops the guest command.                                                                                |
+| `CD_NO_SECCOMP`                   | Set to `1` to skip the guest seccomp denylist. It blocks calls such as `io_uring`, `bpf`, module loading, `keyctl`, raw I/O and x32 on x86-64. Kernel refusal warns and continues. |
 | `CD_FORCE_NO_COLORS`              | Disable colored output.                                                                                                                                                                                                            |
 | `TERMUX__PREFIX`                  | Override the Termux prefix path.                                                                                                                                                                                                   |
 | `TERMUX__HOME`                    | Override the Termux home path used by `--shared-home`.                                                                                                                                                                             |
@@ -857,9 +870,9 @@ All of these are optional.
 
 - **No full init systems.** `systemd` and similar will not work inside containers. Individual long-running programs are fine.
 - **Isolation is partial.** `--isolated` covers mount, PID, UTS, and IPC namespaces (no network isolation). It is not a full container runtime like Docker or Podman.
-- **`--isolated` writes land as the container uid.** Where the kernel and `/etc/subuid` allow it, the guest's processes run as unprivileged host uids through an idmapped mount, so a file the guest creates carries the same host uid it shows inside. This scopes the guest's privileges; it does not protect the rootfs from the guest.
-- **Default mode has no boundary.** Without `--isolated` or `CD_USE_NS` the guest runs as host root: `/proc` lists host processes, and `/proc/<pid>/root` reaches the host filesystem of any listed process. Use the namespace modes when the guest is not your own.
-- **The capability drop spares what desktop programs need.** The bounding set keeps `CAP_SYS_ADMIN` (mounts, FUSE) and `CAP_SYS_CHROOT` (the setuid sandbox helpers of Chromium and Electron), so a namespace mode is the boundary for a guest you do not trust.
+- **`--isolated` writes land as the container UID.** On Linux, idmapping requires a shared range of at least 65,536 IDs assigned to root in the host's local `/etc/subuid` and `/etc/subgid` files and support on the rootfs filesystem. With idmapping, guest processes run under subordinate host IDs and files carry the IDs shown inside the guest. Android uses identity mapping by default when user namespaces work.
+- **Default mode has no boundary.** Without `--isolated` or `CD_USE_NS` the guest runs as host root: `/proc` lists host processes, and `/proc/<pid>/root` reaches the host filesystem of any listed process. Check the reported namespace and mount fallbacks before relying on isolation.
+- **The capability drop spares what desktop programs need.** The bounding set keeps `CAP_SYS_ADMIN` (mounts, FUSE) and `CAP_SYS_CHROOT` (the setuid sandbox helpers of Chromium and Electron). When a user namespace is unavailable, the guest retains these capabilities in the host user namespace.
 - **Builds are not full BuildKit.** `RUN` steps execute under chroot, few BuildKit features are not supported so they are rejected with an error.
 - **`push` is single-architecture.** `build --platform` produces several platforms at once, but each is pushed on its own with `push -a`.
 - **Foreign architectures need the kernel's help.** Emulation goes through `binfmt_misc`, so a kernel built without `CONFIG_BINFMT_MISC` cannot run an image for another CPU. `chroot-distro info` reports it.

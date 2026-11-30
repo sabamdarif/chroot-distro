@@ -762,11 +762,11 @@ def test_join_session_keyring_calls_keyctl(monkeypatch):
 
     with patch("chroot_distro.arch.get_device_cpu_arch", return_value="x86_64"):
         chroot._join_session_keyring()
-    # one keyctl call: JOIN_SESSION_KEYRING with a _ses.<pid> name
+    # A null name creates a fresh anonymous session keyring.
     args = fake_libc.syscall.call_args.args
     assert args[0].value == 250
     assert args[1].value == 1
-    assert args[2].value.startswith(b"_ses.")
+    assert args[2].value is None
 
 
 def test_join_session_keyring_tolerates_enosys(monkeypatch):
@@ -969,3 +969,23 @@ def test_pty_loss_terminates_child_that_ignores_hangup(monkeypatch):
     finally:
         os.close(ready_r)
         os.close(lifetime_r)
+
+
+@pytest.mark.parametrize("err", [errno.EPERM, errno.ENOSYS])
+def test_refused_requested_no_new_privs_stops_before_guest_identity(monkeypatch, err):
+    events = []
+    monkeypatch.setattr(chroot, "get_libc", Mock())
+    monkeypatch.setattr(chroot.os, "chroot", Mock())
+    monkeypatch.setattr(chroot.os, "chdir", Mock())
+    monkeypatch.setattr(chroot.os, "setuid", Mock())
+    monkeypatch.setattr(chroot, "_join_session_keyring", lambda: events.append("keyring"))
+    monkeypatch.setattr(chroot, "libc_prctl", Mock(return_value=-1))
+    monkeypatch.setattr(chroot.ctypes, "get_errno", lambda: err)
+    monkeypatch.setattr(chroot, "install_guest_filter", Mock())
+
+    with pytest.raises(OSError, match="PR_SET_NO_NEW_PRIVS") as failure:
+        chroot.enter_chroot("/fixture", uid=1000, no_new_privs=True)
+    assert failure.value.errno == err
+    assert events == ["keyring"]
+    chroot.install_guest_filter.assert_not_called()
+    chroot.os.setuid.assert_not_called()

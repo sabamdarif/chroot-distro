@@ -26,7 +26,8 @@ still root.
 The program checks `seccomp_data.arch` first and returns ALLOW for a foreign
 one: a 32-bit guest binary reports a different arch, and this project runs
 those under binfmt, where the filter would otherwise kill the process on
-principle rather than judge its syscalls.
+principle rather than judge its syscalls. The x86-64 chain refuses the x32
+ABI, including the reserved range accepted by old x86 kernels.
 """
 
 from __future__ import annotations
@@ -57,7 +58,10 @@ _SECCOMP_DATA_ARCH = 4
 # AUDIT_ARCH_* values, from <linux/audit.h> (EM_* | 64BIT | LE bits).
 _AUDIT_ARCH_X86_64 = 0xC000003E
 _AUDIT_ARCH_I386 = 0x40000003
-_AUDIT_ARCH_X32 = 0x4000003E
+_X32_SYSCALL_BIT = 1 << 30
+_BPF_JMP_JSET_K = 0x45
+_BPF_JMP_JGE_K = 0x35
+_BPF_JMP_JGT_K = 0x25
 _AUDIT_ARCH_AARCH64 = 0xC00000B7
 _AUDIT_ARCH_ARM = 0x40000028
 _AUDIT_ARCH_RISCV64 = 0xC00000F3
@@ -66,7 +70,7 @@ _AUDIT_ARCH_RISCV64 = 0xC00000F3
 # binary reports on the same machine. A foreign arch (a binfmt-emulated
 # guest) is never seen by this program's own exec, but the compat one is.
 _ARCHS_BY_HOST = {
-    "x86_64": (_AUDIT_ARCH_X86_64, _AUDIT_ARCH_I386, _AUDIT_ARCH_X32),
+    "x86_64": (_AUDIT_ARCH_X86_64, _AUDIT_ARCH_I386),
     "i686": (_AUDIT_ARCH_I386,),
     "aarch64": (_AUDIT_ARCH_AARCH64, _AUDIT_ARCH_ARM),
     "arm": (_AUDIT_ARCH_ARM,),
@@ -78,7 +82,6 @@ _ARCHS_BY_HOST = {
 _ARCH_TO_TABLE = {
     _AUDIT_ARCH_X86_64: "x86_64",
     _AUDIT_ARCH_I386: "i686",
-    _AUDIT_ARCH_X32: "x86_64",
     _AUDIT_ARCH_AARCH64: "aarch64",
     _AUDIT_ARCH_ARM: "arm",
     _AUDIT_ARCH_RISCV64: "riscv64",
@@ -124,7 +127,7 @@ _SYSCALL_NR: dict[str, dict[str, int | None]] = {
         "bpf": 357,
         "perf_event_open": 336,
         "kexec_load": 283,
-        "kexec_file_load": 320,
+        "kexec_file_load": None,
         "init_module": 128,
         "finit_module": 350,
         "delete_module": 129,
@@ -280,9 +283,9 @@ def build_filter(host_arch: str) -> SockFprog | None:
     # per chain 1 load-nr + 2 insns per deny number, then the final ALLOW.
     chain_starts: list[int] = []
     cursor = 1 + len(archs)
-    for deny in chains:
+    for arch_value, deny in zip(archs, chains, strict=True):
         chain_starts.append(cursor)
-        cursor += 1 + 2 * len(deny)
+        cursor += 1 + 2 * len(deny) + (4 if arch_value == _AUDIT_ARCH_X86_64 else 0)
     allow_index = cursor
     for i, arch_value in enumerate(archs):
         jump_index = 1 + i
@@ -298,15 +301,22 @@ def build_filter(host_arch: str) -> SockFprog | None:
                 arch_value,
             )
         )
-    for deny in chains:
-        chain_base = len(program)
+    for arch_value, deny in zip(archs, chains, strict=True):
         program.append(SockFilter(BPF_LD_W_ABS, 0, 0, _SECCOMP_DATA_NR))
+        if arch_value == _AUDIT_ARCH_X86_64:
+            program.extend((
+                SockFilter(_BPF_JMP_JSET_K, 2, 0, _X32_SYSCALL_BIT),
+                SockFilter(_BPF_JMP_JGE_K, 0, 2, 512),
+                SockFilter(_BPF_JMP_JGT_K, 1, 0, 547),
+                SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | 1),
+            ))
+        chain_base = len(program)
         for j, nr in enumerate(deny):
             # Hit: fall through to the ERRNO return (next insn). Miss: jump
             # over it to the next compare, and past the whole chain to ALLOW
             # for the last one, whose miss otherwise runs into the next
             # chain's load-nr.
-            compare_index = chain_base + 1 + 2 * j
+            compare_index = chain_base + 2 * j
             miss = 1 if j + 1 < len(deny) else allow_index - (compare_index + 1)
             program.append(SockFilter(BPF_JMP_JEQ_K, 0, miss, nr))
             program.append(SockFilter(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO | 1))
@@ -331,7 +341,11 @@ def install_guest_filter() -> bool:
     if fprog is None:
         log.debug("no seccomp table for arch %r, skipping filter", host_arch)
         return False
-    result = libc_prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.addressof(fprog))
+    try:
+        result = libc_prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, ctypes.addressof(fprog))
+    except OSError as exc:
+        log.debug("PR_SET_SECCOMP unavailable: %s", exc)
+        return False
     if result != 0:
         log.debug("PR_SET_SECCOMP failed (%d), running without a filter", result)
         return False

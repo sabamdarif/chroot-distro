@@ -1,8 +1,8 @@
 """Holder records stay beneath one pinned runtime directory."""
 
+import contextlib
 import errno
 import os
-import signal
 import stat
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -11,13 +11,13 @@ import pytest
 
 from chroot_distro import paths
 from chroot_distro.exceptions import ChrootDistroError
-from chroot_distro.helpers import isolation
+from chroot_distro.helpers import holder_state, isolation
 from chroot_distro.helpers import namespace as ns
-from chroot_distro.syscalls._constants import CLONE_NEWNS, CLONE_NEWPID
+from chroot_distro.syscalls._constants import CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER
+from chroot_distro.syscalls.unshare import HolderIdmapError, HolderPids
 
 
 READERS = {
-    "holder.pid": ns._read_holder_pid,
     "holder.flags": ns._read_holder_flags,
     "holder.maxiso": ns.holder_is_max_isolation,
     "isolation.mode": ns.read_isolation_mode,
@@ -31,17 +31,43 @@ def state(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "IS_TERMUX", False)
     directory = runtime / "data/box"
     directory.mkdir(parents=True)
+    protected = tmp_path / "protected"
+    protected.mkdir(mode=0o700)
+
+    @contextlib.contextmanager
+    def authority(**kwargs):
+        fd = os.open(protected, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+
+    monkeypatch.setattr(holder_state, "authority", authority)
+    monkeypatch.setattr(holder_state, "boot_id", lambda: "fixture-boot")
     return directory
 
 
 @pytest.fixture
-def spawned(monkeypatch):
-    spawn = Mock(return_value=(4321, 4320))
-    monkeypatch.setattr(ns, "_spawn_holder", spawn)
-    monkeypatch.setattr(ns, "_pid_alive", lambda pid: True)
-    monkeypatch.setattr(ns, "_get_process_start_time", lambda pid: 12.0)
-    monkeypatch.setattr(ns, "filter_accessible_namespaces", lambda pid, flags: flags)
-    monkeypatch.setattr(ns.os, "kill", Mock())
+def spawned(tmp_path, monkeypatch):
+    proc = tmp_path / "proc"
+    proc.mkdir()
+
+    def start(flags, *, rootfs, on_ready, **_):
+        (proc / "root").unlink(missing_ok=True)
+        (proc / "root").symlink_to(rootfs or "/")
+        on_ready(4321)
+        return HolderPids(4321, 4320)
+
+    def ids(fd, flags):
+        device = 1 if os.path.samestat(os.fstat(fd), proc.stat()) else 2
+        return {flag: (device, flag) for flag in (CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER) if flags & flag}
+
+    spawn = Mock(side_effect=start)
+    monkeypatch.setattr(ns, "create_holder_process", spawn)
+    monkeypatch.setattr(ns, "probe_unshare_flags", lambda: CLONE_NEWNS)
+    monkeypatch.setattr(holder_state, "open_process", lambda pid: os.open(proc, os.O_RDONLY | os.O_DIRECTORY))
+    monkeypatch.setattr(holder_state, "start_ticks", lambda fd: 12)
+    monkeypatch.setattr(holder_state, "namespace_ids", ids)
     monkeypatch.setattr(ns.os, "waitpid", Mock(return_value=(4320, 0)))
     return spawn
 
@@ -72,7 +98,7 @@ def test_reads_refuse_unsafe_entries(state, tmp_path, name, kind):
     assert entry.lstat()
 
 
-@pytest.mark.parametrize("name", READERS)
+@pytest.mark.parametrize("name", ["holder.pid", *READERS])
 @pytest.mark.parametrize("kind", ["symlink", "hardlink"])
 def test_publication_replaces_links(state, tmp_path, spawned, name, kind):
     victim = tmp_path / "host"
@@ -81,12 +107,14 @@ def test_publication_replaces_links(state, tmp_path, spawned, name, kind):
         plant(state / name, victim, kind)
         ns.write_isolation_mode("box", ns.ISOLATION_MODE_NAMESPACE)
     else:
+        start = spawned.side_effect
+
         def spawn(*args, **kwargs):
             plant(state / name, victim, kind)
-            return 4321, 4320
+            return start(*args, **kwargs)
 
         spawned.side_effect = spawn
-        ns._create_holder("box", CLONE_NEWNS, rootfs="unused")
+        ns.acquire_holder("box", rootfs="/")
     assert victim.read_text() == "KEEP"
     assert not (state / name).is_symlink()
     assert not os.path.samestat(victim.stat(), (state / name).stat())
@@ -109,7 +137,6 @@ def test_cleanup_unlinks_entries_without_touching_targets(state, tmp_path, kind)
 def test_malformed_records_are_bounded(state, payload):
     for name in READERS:
         (state / name).write_bytes(payload)
-    assert ns._read_holder_pid("box") is None
     assert ns._read_holder_flags("box") == CLONE_NEWNS
     assert ns.read_isolation_mode("box") is None
     assert not ns.holder_is_max_isolation("box")
@@ -120,10 +147,6 @@ def test_read_size_boundary_and_legacy_records(state, monkeypatch):
     assert ns.read_isolation_mode("box") == "host"
     (state / "holder.flags").write_text("--mount --pid")
     assert ns._read_holder_flags("box") == CLONE_NEWNS | CLONE_NEWPID
-    (state / "holder.pid").write_text("4321\n12.0\ncustom\n")
-    monkeypatch.setattr(ns, "_pid_alive", lambda pid: True)
-    monkeypatch.setattr(ns, "_get_process_start_time", lambda pid: 12.0)
-    assert ns._read_holder_pid("box") == 4321
     (state / "holder.maxiso").write_text("1")
     assert ns.holder_is_max_isolation("box")
 
@@ -218,42 +241,77 @@ def test_failed_publication_kills_and_reaps_new_holder(state, spawned, monkeypat
     monkeypatch.setattr(ns.os, "replace", replace)
     expected = ChrootDistroError if failure_type is OSError else KeyboardInterrupt
     with pytest.raises(expected) as exc:
-        ns._create_holder("box", CLONE_NEWNS, rootfs="unused")
+        ns.acquire_holder("box", rootfs="/")
     if failure_type is OSError:
         assert exc.value.__cause__ is failure
         assert not isinstance(exc.value, ns.NamespaceError)
     else:
         assert exc.value is failure
-    ns.os.kill.assert_called_once_with(4321, signal.SIGKILL)
-    ns.os.waitpid.assert_called_once_with(4320, 0)
+    assert not list((state.parents[2].parent / "protected").iterdir())
     assert not list(state.iterdir())
 
 
-def test_stale_lookup_never_deletes_concurrent_publication(state, monkeypatch):
-    (state / "holder.pid").write_text("4321\n12.0\n")
-
-    def alive(pid):
-        (state / "holder.pid").write_text("5555\n13.0\n")
-        (state / "holder.flags").write_text("0x00020000")
-        return False
-
-    monkeypatch.setattr(ns, "_pid_alive", alive)
+def test_untrusted_holder_hint_never_authorizes_lookup_or_signals(state, monkeypatch):
+    (state / "holder.pid").write_text("4321\n\ncustom\n")
+    open_process = Mock(side_effect=AssertionError("untrusted holder was opened"))
+    monkeypatch.setattr(holder_state, "open_process", open_process)
     assert ns.get_live_holder("box") is None
-    assert (state / "holder.pid").read_text() == "5555\n13.0\n"
-    assert (state / "holder.flags").read_text() == "0x00020000"
+    ns.release_holder("box")
+    assert (state / "holder.pid").exists()
+    open_process.assert_not_called()
+
+
+def test_release_ignores_a_replacement_generation(state, spawned, monkeypatch):
+    old = ns.acquire_holder("box")
+    stop = Mock()
+    monkeypatch.setattr(holder_state, "stop", stop)
+    ns.release_holder("box", old)
+    new = ns.acquire_holder("box")
+    ns.write_isolation_mode("box", ns.ISOLATION_MODE_NAMESPACE, holder=new)
+    ns.release_holder("box", old)
+    stop.assert_called_once()
+    assert ns.get_live_holder("box").record == new.record
+    assert ns.read_isolation_mode("box") == ns.ISOLATION_MODE_NAMESPACE
+
+
+@pytest.mark.parametrize("rootfs", [None, "/"])
+def test_idmap_attempt_uses_real_rootfs_without_global_probe(state, spawned, monkeypatch, rootfs):
+    monkeypatch.setattr(ns, "probe_unshare_flags", lambda: CLONE_NEWNS | CLONE_NEWUSER)
+    monkeypatch.setenv("CD_SUBID_BASE", "100000")
+    monkeypatch.setattr(ns, "_idmapped_mounts_supported", Mock(return_value=False))
+    clone = Mock(return_value=42)
+    monkeypatch.setattr(ns, "_open_rootfs_clone", clone)
+    assert ns.acquire_holder("box", rootfs=rootfs).ns_flags & CLONE_NEWUSER
+    assert spawned.call_args.kwargs["idmap_tree_fd"] == (42 if rootfs is not None else -1)
+    assert spawned.call_args.kwargs["id_map"][0] == (
+        "0 100000 65536\n" if rootfs is not None else "0 0 65536\n"
+    )
+    assert clone.called == (rootfs is not None)
+
+
+def test_idmap_failure_retries_with_identity_map(state, spawned, monkeypatch):
+    monkeypatch.setattr(ns, "probe_unshare_flags", lambda: CLONE_NEWNS | CLONE_NEWUSER)
+    monkeypatch.setenv("CD_SUBID_BASE", "100000")
+    monkeypatch.setattr(ns, "_open_rootfs_clone", lambda path: os.open("/", os.O_RDONLY))
+    start = spawned.side_effect
+
+    def fallback(*args, **kwargs):
+        if kwargs["idmap_tree_fd"] >= 0:
+            raise HolderIdmapError("test refusal")
+        return start(*args, **kwargs)
+
+    spawned.side_effect = fallback
+    assert ns.acquire_holder("box", rootfs="/").ns_flags & CLONE_NEWUSER
+    assert spawned.call_count == 2
+    assert spawned.call_args.kwargs["id_map"][0] == "0 0 65536\n"
 
 
 @pytest.mark.parametrize("wrapper", [isolation.namespace_session, isolation.max_isolation_session])
 def test_build_lifecycle_keeps_pin_across_directory_replacement(state, tmp_path, spawned, monkeypatch, wrapper):
     original_finalize = isolation.finalize_holder
     saved = tmp_path / "saved"
-    killed = []
-    alive = True
-
-    def kill(pid, sig):
-        nonlocal alive
-        killed.append((pid, sig))
-        alive = False
+    stop = Mock()
+    monkeypatch.setattr(holder_state, "stop", stop)
 
     def finalize(holder, key, **kwargs):
         state.rename(saved)
@@ -262,8 +320,6 @@ def test_build_lifecycle_keeps_pin_across_directory_replacement(state, tmp_path,
         (state / "isolation.mode").write_text("KEEP")
         original_finalize(holder, key, **kwargs)
 
-    monkeypatch.setattr(ns, "_pid_alive", lambda pid: alive)
-    monkeypatch.setattr(ns.os, "kill", kill)
     monkeypatch.setattr(ns, "probe_unshare_flags", lambda: CLONE_NEWNS)
     monkeypatch.setattr(isolation, "probe_isolation", lambda: SimpleNamespace(missing_mandatory=False, has_userns=False))
     monkeypatch.setattr(isolation, "finalize_holder", finalize)
@@ -272,10 +328,12 @@ def test_build_lifecycle_keeps_pin_across_directory_replacement(state, tmp_path,
     monkeypatch.setattr(isolation, "apply_special_mounts", lambda *args, **kwargs: None)
     monkeypatch.setattr(isolation.mount_manager, "unmount_all", lambda *args, **kwargs: None)
     monkeypatch.setattr("chroot_distro.commands.login.bindings.get_bindings", lambda **kwargs: ([], []))
-    with wrapper("box", str(tmp_path / "rootfs")) as holder:
+    rootfs = tmp_path / "rootfs"
+    rootfs.mkdir()
+    with wrapper("box", str(rootfs)) as holder:
         assert holder.pid == 4321
         assert (saved / "isolation.mode").read_text() == "namespace"
-    assert killed == [(4321, signal.SIGTERM)]
+    stop.assert_called_once()
     assert not list(saved.iterdir())
     assert (state / "holder.pid").read_text() == "unrelated"
     assert (state / "isolation.mode").read_text() == "KEEP"

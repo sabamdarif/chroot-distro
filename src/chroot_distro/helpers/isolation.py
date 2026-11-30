@@ -59,10 +59,11 @@ from typing import TYPE_CHECKING
 
 from chroot_distro.constants import IS_TERMUX, TERMUX_PREFIX
 from chroot_distro.exceptions import MountError, MountRollbackError
-from chroot_distro.helpers import mount_manager, mount_targets, namespace
+from chroot_distro.helpers import holder_state, mount_manager, mount_targets, namespace
 from chroot_distro.helpers.namespace import NamespaceError, NamespaceHolder
 from chroot_distro.helpers.rootfs import write_resolv_conf
 from chroot_distro.message import warn
+from chroot_distro.syscalls._constants import CLONE_NEWUSER
 
 if TYPE_CHECKING:
     from chroot_distro.helpers.namespace import NamespaceProbeResult
@@ -160,6 +161,7 @@ def apply_bind_mounts(
     dev_root = os.path.join(rootfs, "dev")
     applied = []
     for src, dst in resolved_binds:
+        holder_state.refuse_shared_authority(src)
         create = not (host_dev and dst.startswith(dev_root + os.sep))
         try:
             mount_manager.safe_mount(
@@ -191,7 +193,9 @@ def finalize_holder(
     The steps every isolated session performs immediately after acquiring (or
     reusing) its holder, regardless of how the holder was created.
     """
-    namespace.write_isolation_mode(container_key, namespace.ISOLATION_MODE_NAMESPACE, state_fd=state_fd)
+    namespace.write_isolation_mode(
+        container_key, namespace.ISOLATION_MODE_NAMESPACE, state_fd=state_fd, holder=holder
+    )
     if not namespace.make_mount_private(holder):
         raise MountError("Could not stop propagation from the holder's mount namespace")
     # Cosmetic: give the UTS namespace its own hostname; never fatal.
@@ -355,8 +359,8 @@ def apply_special_mounts(
         rootfs,
         max_isolation=max_isolation,
         use_userns=use_userns,
-        enable_usb=not minimal,
-        enable_binfmt=not minimal,
+        enable_usb=not minimal and not max_isolation,
+        enable_binfmt=not minimal and not max_isolation,
     )
 
     if use_userns:
@@ -525,12 +529,12 @@ def max_isolation_session(
         yield None
         return
 
-    use_userns = probe_result.has_userns
     with namespace._state_dir(container_key, create=True) as state_fd:
         holder: NamespaceHolder | None = None
         try:
             holder = namespace.acquire_holder(container_key, rootfs=rootfs, state_fd=state_fd)
             finalize_holder(holder, container_key, hostname=hostname or container_key, state_fd=state_fd)
+            use_userns = bool(holder.ns_flags & CLONE_NEWUSER)
 
             write_resolv_conf(rootfs)
 
@@ -554,13 +558,14 @@ def max_isolation_session(
 
             apply_special_mounts(rootfs, holder, max_isolation=True, minimal=minimal, use_userns=use_userns)
 
-            yield holder
         except NamespaceError as exc:
             warn(f"Failed to set up isolation: {exc}. Running without isolation.")
             if holder is not None:
                 _teardown(container_key, rootfs, holder, state_fd=state_fd)
                 holder = None
             yield None
+        else:
+            yield holder
         finally:
             if holder is not None:
                 _teardown(container_key, rootfs, holder, state_fd=state_fd)
@@ -594,14 +599,14 @@ def namespace_session(
         yield None
         return
 
-    use_userns = probe_result.has_userns
     with namespace._state_dir(container_key, create=True) as state_fd:
         holder: NamespaceHolder | None = None
         try:
             # No rootfs=, so the namespace-only holder is not chrooted, matching
             # login's non-max path.
-            holder = namespace.acquire_holder(container_key, state_fd=state_fd)
+            holder = namespace.acquire_holder(container_key, state_fd=state_fd, target_rootfs=rootfs)
             finalize_holder(holder, container_key, hostname=hostname or container_key, state_fd=state_fd)
+            use_userns = bool(holder.ns_flags & CLONE_NEWUSER)
 
             write_resolv_conf(rootfs)
 
@@ -628,13 +633,14 @@ def namespace_session(
 
             apply_special_mounts(rootfs, holder, max_isolation=False, minimal=minimal, use_userns=use_userns)
 
-            yield holder
         except NamespaceError as exc:
             warn(f"Failed to set up namespaces: {exc}. Running without namespaces.")
             if holder is not None:
                 _teardown(container_key, rootfs, holder, state_fd=state_fd)
                 holder = None
             yield None
+        else:
+            yield holder
         finally:
             if holder is not None:
                 _teardown(container_key, rootfs, holder, state_fd=state_fd)
@@ -647,6 +653,4 @@ def _teardown(
     with contextlib.suppress(Exception):
         mount_manager.unmount_all(rootfs, holder=holder)
     with contextlib.suppress(Exception):
-        namespace.release_holder(container_key, state_fd=state_fd)
-    with contextlib.suppress(Exception):
-        namespace.clear_isolation_mode(container_key, state_fd=state_fd)
+        namespace.release_holder(container_key, holder, state_fd=state_fd)

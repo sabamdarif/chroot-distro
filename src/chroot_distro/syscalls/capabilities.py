@@ -30,6 +30,7 @@ directory. Linux sets its owner at creation, before the name can be replaced.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import logging
 import os
@@ -174,7 +175,7 @@ def drop_bounding_caps(
     return warnings
 
 
-def clear_ambient_caps() -> None:
+def clear_ambient_caps() -> bool:
     """Clear the ambient capability set so nothing rides the exec into the guest.
 
     Runs after the bounding-set drop (an ambient cap needs a matching permitted
@@ -182,9 +183,11 @@ def clear_ambient_caps() -> None:
     kernel without ambient support (pre-4.3, some Android) keeps working.
     """
     try:
-        libc_prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL)
+        result = libc_prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL)
+        error = ctypes.get_errno() if result == -1 else 0
     except OSError as exc:
-        log.debug("ambient capability clear unavailable: %s", exc)
+        error = exc.errno or errno.EIO
+    return error in (0, errno.EINVAL, errno.ENOSYS)
 
 
 def mkdir_as(parent_fd: int, name: str, mode: int, uid: int, gid: int) -> None:

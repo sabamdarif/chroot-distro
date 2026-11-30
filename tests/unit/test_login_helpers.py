@@ -102,7 +102,7 @@ def test_first_session_prepares_image_volume_before_mounts(session_setup, monkey
     args.user = f"{os.geteuid()}:{os.getegid()}"
     manifest = {"image_config": {"config": {"Volumes": {"/image/volume": {}}}}}
     (root.parent / "manifest.json").write_text(json.dumps(manifest))
-    holder = (SimpleNamespace(pid=1234, launcher_pid=1234, _live_ns_flags=lambda: 0)
+    holder = (SimpleNamespace(pid=1234, launcher_pid=1234, record=None, ns_flags=0, _live_ns_flags=lambda: 0)
               if namespaced else None)
     login.namespace.should_use_namespaces.return_value = namespaced
     monkeypatch.setattr(login.namespace, "acquire_holder", Mock(return_value=holder))
@@ -295,7 +295,7 @@ def test_joining_session_preserves_live_session(session_setup, monkeypatch):
     (data / "sessions").write_text("1")
     login.session.get_active_chroot_pids.return_value = [1234]
     login.namespace.should_use_namespaces.return_value = True
-    holder = SimpleNamespace(pid=1234, _live_ns_flags=lambda: 0)
+    holder = SimpleNamespace(pid=1234, record=None, ns_flags=0, _live_ns_flags=lambda: 0)
     monkeypatch.setattr(login.namespace, "get_live_holder", Mock(return_value=holder))
     monkeypatch.setattr(login.namespace, "release_holder", Mock())
     monkeypatch.setattr(login, "_prepare_guest_directories", Mock())
@@ -394,11 +394,12 @@ def test_state_publication_failure_cleans_session_without_fallback(
         login._command_login_inner_once("demo", args)
     assert exc.value is error
     assert (data / "sessions").read_text() == "0"
-    clear.assert_called_once_with("demo", state_fd=ANY)
     if namespaced:
-        release.assert_called_once_with("demo", state_fd=ANY)
+        release.assert_called_once_with("demo", ANY, state_fd=ANY)
+        clear.assert_not_called()
     else:
         release.assert_not_called()
+        clear.assert_called_once_with("demo", state_fd=ANY)
     fallback.assert_not_called()
 
 
@@ -426,7 +427,7 @@ def test_parked_holder_forwards_no_new_privs(session_setup, monkeypatch, command
     from chroot_distro.commands import run
 
     login, _, data = session_setup
-    holder = SimpleNamespace(pid=1234, _live_ns_flags=Mock(return_value=0))
+    holder = SimpleNamespace(pid=1234, record=None, ns_flags=0, _live_ns_flags=Mock(return_value=0))
     acquire = Mock(return_value=holder)
     reuse = Mock(return_value=holder)
     login.namespace.should_use_namespaces.return_value = True
@@ -2269,7 +2270,7 @@ def test_first_namespaced_run_joins_the_parked_holder(session_setup, monkeypatch
     login, args, _ = session_setup
     args._run_inner = ["/bin/sh", "-c", "exit 42"]
     login.namespace.should_use_namespaces.return_value = True
-    holder = SimpleNamespace(pid=1234, _live_ns_flags=lambda: login.namespace.CLONE_NEWPID)
+    holder = SimpleNamespace(pid=1234, record=None, ns_flags=0, _live_ns_flags=lambda: login.namespace.CLONE_NEWPID)
     acquire = Mock(return_value=holder)
     monkeypatch.setattr(login.namespace, "acquire_holder", acquire)
     monkeypatch.setattr(login.namespace, "release_holder", Mock())
@@ -2279,7 +2280,7 @@ def test_first_namespaced_run_joins_the_parked_holder(session_setup, monkeypatch
     with pytest.raises(SystemExit) as exc:
         login._command_login_inner_once("demo", args)
     assert exc.value.code == 42
-    assert acquire.call_args.kwargs == {"rootfs": None, "state_fd": ANY}
+    assert acquire.call_args.kwargs == {"rootfs": None, "state_fd": ANY, "target_rootfs": login.container_rootfs("demo")}
     assert login.enter_and_run_with_pty.call_args.args == (1234, login.namespace.CLONE_NEWPID, args._run_inner)
     login.chroot_and_run.assert_not_called()
 
@@ -2299,3 +2300,36 @@ def test_signal_rootfs_process_checks_identity_through_proc_descriptor(monkeypat
     monkeypatch.setattr(os, "kill", lambda *args: pytest.fail("signal used a numeric PID"))
     login._signal_rootfs_process(os.getpid(), signal.SIGTERM, os.stat("/" if matching else tmp_path))
     assert seen == ([signal.SIGTERM] if matching else [])
+
+
+def test_minimal_refuses_environment_maximum_isolation_before_setup(session_setup, monkeypatch):
+    from chroot_distro.exceptions import ChrootDistroError
+
+    login, args, data = session_setup
+    monkeypatch.setenv("CD_USE_ISOLATION", "1")
+    args.minimal = True
+
+    with pytest.raises(ChrootDistroError, match="--minimal cannot"):
+        login._command_login_inner_once("demo", args)
+    login._ensure_guest_arch_runnable.assert_not_called()
+    login.isolation.apply_special_mounts.assert_not_called()
+    assert not (data / "isolation.mode").exists()
+
+
+def test_maximum_sharing_restrictions_survive_mount_namespace_refusal(session_setup, monkeypatch):
+    login, args, _ = session_setup
+    args.isolated = True
+    args.bind = ["/outside:/inside"]
+    args.shared_home = True
+    login.namespace.should_use_namespaces.return_value = True
+    login.isolation.probe_isolation.return_value = SimpleNamespace(missing_mandatory=True)
+    get_binds = Mock(return_value=([], []))
+    monkeypatch.setattr(login.bindings, "get_bindings", get_binds)
+
+    login._command_login_inner_once("demo", args)
+
+    assert get_binds.call_args.kwargs["max_isolation"] is True
+    assert get_binds.call_args.kwargs["shared_home"] is False
+    assert get_binds.call_args.kwargs["resolved_custom_binds"] == {}
+    assert login.isolation.apply_special_mounts.call_args.args[1] is None
+    assert login.isolation.apply_special_mounts.call_args.kwargs["max_isolation"] is True

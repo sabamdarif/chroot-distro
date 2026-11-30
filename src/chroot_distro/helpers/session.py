@@ -214,9 +214,12 @@ def count(name: str) -> int:
         return count_val
 
 
-def reset(name: str) -> None:
+def reset(name: str, *, state_fd: int | None = None) -> None:
     """Reset the active session count under the session lock."""
-    with lock(name) as state_fd:
+    if state_fd is None:
+        with lock(name) as fd:
+            _write_count(name, fd, 0)
+    else:
         _write_count(name, state_fd, 0)
 
 

@@ -43,8 +43,13 @@ def command_unmount(args) -> None:
 
     failed = False
 
-    with ContainerLock(container_name, exclusive=True, command="unmount"):
-        active_pids = session.get_active_chroot_pids(container_name)
+    with ContainerLock(container_name, exclusive=True, command="unmount"), session.lock(container_name) as state_fd:
+        holder = namespace.get_live_holder(container_name, state_fd=state_fd)
+
+        def _active_pids() -> list[int]:
+            return [pid for pid in session.get_active_chroot_pids(container_name) if holder is None or pid != holder.pid]
+
+        active_pids = _active_pids()
         if active_pids:
             log_info(f"Stopping active sessions/processes in container '{container_name}' (PIDs: {active_pids})...")
 
@@ -55,12 +60,12 @@ def command_unmount(args) -> None:
 
             start_time = time.time()
             while time.time() - start_time < 2.0:
-                remaining_pids = session.get_active_chroot_pids(container_name)
+                remaining_pids = _active_pids()
                 if not remaining_pids:
                     break
                 time.sleep(0.1)
 
-            remaining_pids = session.get_active_chroot_pids(container_name)
+            remaining_pids = _active_pids()
             if remaining_pids:
                 log_info(f"Processes {remaining_pids} did not exit. Sending SIGKILL...")
                 for pid in remaining_pids:
@@ -69,21 +74,19 @@ def command_unmount(args) -> None:
 
                 start_time = time.time()
                 while time.time() - start_time < 1.0:
-                    remaining_pids = session.get_active_chroot_pids(container_name)
+                    remaining_pids = _active_pids()
                     if not remaining_pids:
                         break
                     time.sleep(0.1)
 
-                remaining_pids = session.get_active_chroot_pids(container_name)
+                remaining_pids = _active_pids()
                 if remaining_pids:
                     warn(f"Some processes could not be stopped: {remaining_pids}")
                     failed = True
 
         log_info(f"Setting active sessions count for '{container_name}' to 0.")
-        session.reset(container_name)
-        session.clear_mount_options(container_name)
-
-        holder = namespace.get_live_holder(container_name)
+        session.reset(container_name, state_fd=state_fd)
+        session.clear_mount_options(container_name, state_fd=state_fd)
 
         log_info("Unmounting active mount points under rootfs...")
         mount_error = None
@@ -92,8 +95,9 @@ def command_unmount(args) -> None:
                 mount_manager.unmount_all(rootfs_dir, holder=holder)
             except Exception as e:
                 mount_error = e
-            namespace.release_holder(container_name)
-        namespace.clear_isolation_mode(container_name)
+            namespace.release_holder(container_name, holder, state_fd=state_fd)
+        else:
+            namespace.clear_isolation_mode(container_name, state_fd=state_fd)
 
         # Termux: mounts made by an earlier `su --mount-master` live in the
         # global namespace and reach this process as slave copies that cannot

@@ -93,10 +93,11 @@ from chroot_distro.helpers.layer_diff import (
     write_layer_tar,
 )
 from chroot_distro.message import log_info, warn
-from chroot_distro.syscalls import CLONE_NEWPID
+from chroot_distro.syscalls import CLONE_NEWPID, CLONE_NEWUSER
 from chroot_distro.syscalls.chroot import (
     _close_fds_above,
     _decode_status,
+    _report_guest_launch_failure,
     _signal_child,
     _try_exec,
     _wait_for_child,
@@ -356,10 +357,8 @@ def _exec_chroot(
 
     # Isolated builds (CD_USE_ISOLATION → max, CD_USE_NS → ns): run the step
     # inside a namespace holder. "max" also chroots the holder into the
-    # rootfs so it cannot see host processes/mounts; "ns" keeps the default
-    # mount set. Heredoc/stdin steps and kernels without mount-namespace
-    # support fall back to the plain host-namespace path below.
-    if engine.isolation_mode in ("ns", "max") and stdin_input is None:
+    # rootfs as well as joining its namespaces. Build always uses minimal binds.
+    if engine.isolation_mode in ("ns", "max"):
         from chroot_distro.helpers import isolation
 
         container_key = f"build_{os.path.basename(engine.tmp_root)}_{stage.index}"
@@ -367,13 +366,19 @@ def _exec_chroot(
         with session(container_key, rootfs, minimal=True) as holder:
             if holder is not None:
                 with run_mount_session(engine, stage, mounts or [], holder=holder) as extra_env:
-                    return _run_in_holder(holder, config, {**child_env, **extra_env})
+                    if stdin_input is None:
+                        return _run_in_holder(holder, config, {**child_env, **extra_env})
+                    return _run_in_holder(holder, config, {**child_env, **extra_env}, stdin_input=stdin_input)
+            if engine.isolation_mode == "max":
+                return _run_plain(rootfs, config, child_env, stdin_input, engine, stage, mounts or [], max_isolation=True)
             return _run_plain(rootfs, config, child_env, stdin_input, engine, stage, mounts or [])
 
     return _run_plain(rootfs, config, child_env, stdin_input, engine, stage, mounts or [])
 
 
-def _run_in_holder(holder: typing.Any, config: typing.Any, child_env: dict[str, str]) -> int:
+def _run_in_holder(
+    holder: typing.Any, config: typing.Any, child_env: dict[str, str], *, stdin_input: str | None = None
+) -> int:
     """Run the step inside the holder's namespaces; return its exit code.
 
     The rootfs is entered by path here, not through the stage's pinned
@@ -381,8 +386,13 @@ def _run_in_holder(holder: typing.Any, config: typing.Any, child_env: dict[str, 
     sees it, while the step has to see the one this holder's namespace holds,
     which is where its binds were applied.
     """
-    pid = _fork_step(config, child_env, holder=holder)
-    return _wait_for_child_with_signals(pid)
+    _become_subreaper()
+    baseline = set(_adopted())
+    pid = _fork_step(config, child_env, holder=holder, stdin_input=stdin_input)
+    try:
+        return _wait_for_child_with_signals(pid)
+    finally:
+        _stop_step(pid, baseline, quiet=True)
 
 
 def _step_stdin(stdin_input: str | None) -> int:
@@ -450,12 +460,11 @@ def _fork_step(
         try:
             os.setsid()
             os.dup2(stdin_fd, 0)
+            flags = 0
             if holder is not None:
-                from chroot_distro.syscalls.nsenter import enter_namespaces
-
                 _close_fds_above((rootfs_fd,) if rootfs_fd is not None else ())
                 flags = holder._live_ns_flags()
-                enter_namespaces(holder.pid, flags, regain_ids=False)
+                holder.enter(flags, regain_ids=False)
                 if flags & CLONE_NEWPID:
                     _fork_into_pid_namespace()
             newroot = config.rootfs
@@ -468,11 +477,13 @@ def _fork_step(
                 gid=config.gid,
                 groups=config.groups,
                 workdir=config.workdir,
-                regain_ids=holder is not None,
+                drop_caps=not bool(flags & CLONE_NEWUSER),
+                regain_ids=bool(flags & CLONE_NEWUSER),
             )
             _close_fds_above(())
             _try_exec(config.command, env)
-        except BaseException:
+        except BaseException as exc:
+            _report_guest_launch_failure(exc)
             os._exit(127)
 
     os.close(stdin_fd)
@@ -487,6 +498,8 @@ def _run_plain(
     engine: typing.Any = None,
     stage: typing.Any = None,
     mounts: list[RunMount] | None = None,
+    *,
+    max_isolation: bool = False,
 ) -> int:
     """Run the step with the fresh pseudo-filesystem set, no namespaces."""
     import chroot_distro.helpers.mount_manager as mount_manager
@@ -496,7 +509,7 @@ def _run_plain(
         mount_manager.unmount_all(rootfs)
 
     try:
-        isolation.apply_special_mounts(rootfs, None, max_isolation=False, minimal=True)
+        isolation.apply_special_mounts(rootfs, None, max_isolation=max_isolation, minimal=True)
 
         # RUN --mount targets go on top of the base binds (and are torn down
         # before them when the `with` block exits).

@@ -130,6 +130,28 @@ def idmapped_mounts_supported() -> bool:
     """
     import tempfile
 
+    from chroot_distro.syscalls._constants import CLONE_NEWNS, MS_PRIVATE, MS_REC
+    from chroot_distro.syscalls._libc import libc_mount, py_unshare
+    from chroot_distro.syscalls.unshare import _cancel_launcher
+
+    with tempfile.TemporaryDirectory() as scratch:
+        pid = os.fork()
+        if pid == 0:
+            try:
+                py_unshare(CLONE_NEWNS)
+                libc_mount(None, b"/", None, MS_REC | MS_PRIVATE, None)
+                os._exit(0 if _probe_idmapped_mount(scratch) else 1)
+            except BaseException:
+                os._exit(1)
+        try:
+            _, status = os.waitpid(pid, 0)
+            return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+        except BaseException:
+            _cancel_launcher(pid)
+            raise
+
+
+def _probe_idmapped_mount(scratch: str) -> bool:
     from chroot_distro.syscalls._constants import CLONE_NEWUSER
     from chroot_distro.syscalls._libc import libc_mount, py_unshare
 
@@ -161,7 +183,6 @@ def idmapped_mounts_supported() -> bool:
         with open(f"/proc/{child}/gid_map", "w") as fh:
             fh.write(f"0 {os.getgid()} 1\n")
         userns_fd = os.open(f"/proc/{child}/ns/user", os.O_RDONLY)
-        scratch = tempfile.mkdtemp()
         libc_mount(b"tmpfs", scratch.encode(), b"tmpfs", 0, None)
         tree_fd = open_tree(-100, scratch, OPEN_TREE_CLONE | OPEN_TREE_CLOEXEC)
         attr = MountAttr(attr_set=MOUNT_ATTR_IDMAP, attr_clr=0, propagation=0, userns_fd=userns_fd)
@@ -177,9 +198,8 @@ def idmapped_mounts_supported() -> bool:
         if userns_fd >= 0:
             with contextlib.suppress(OSError):
                 os.close(userns_fd)
-        with contextlib.suppress(OSError):
-            os.write(done_w, b"1")
-            os.close(done_w)
+        os.close(ready_r)
+        os.close(done_w)
         with contextlib.suppress(OSError, ChildProcessError):
             os.waitpid(child, 0)
     return ok

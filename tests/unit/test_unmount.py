@@ -1,10 +1,17 @@
 import signal
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import ANY, MagicMock, call, patch
 
 import pytest
 
 from chroot_distro.commands.unmount import command_unmount
 from chroot_distro.parser import ALIAS_TO_CANONICAL, build_parser
+
+
+@pytest.fixture(autouse=True)
+def mock_clear_isolation_mode(monkeypatch):
+    from chroot_distro.commands import unmount
+
+    monkeypatch.setattr(unmount.namespace, "clear_isolation_mode", MagicMock())
 
 
 def test_parser_unmount():
@@ -62,7 +69,7 @@ def test_unmount_no_active_sessions(mock_log, mock_mount, mock_session, mock_loc
     command_unmount(args)
 
     mock_lock.assert_called_once_with("alpine", exclusive=True, command="unmount")
-    mock_session.reset.assert_called_once_with("alpine")
+    mock_session.reset.assert_called_once_with("alpine", state_fd=ANY)
     mock_mount.unmount_all.assert_called_once_with("/mock/containers/alpine/rootfs", holder=None)
     mock_log.assert_any_call("Container 'alpine' successfully unmounted.")
 
@@ -150,7 +157,7 @@ def test_unmount_with_active_sessions_sigterm(
             call(456, signal.SIGTERM),
         ]
     )
-    mock_session.reset.assert_called_once_with("alpine")
+    mock_session.reset.assert_called_once_with("alpine", state_fd=ANY)
     mock_mount.unmount_all.assert_called_once_with("/mock/containers/alpine/rootfs", holder=None)
     mock_log.assert_any_call("Container 'alpine' successfully unmounted.")
 
@@ -203,7 +210,7 @@ def test_unmount_with_active_sessions_sigkill(
             call(123, signal.SIGKILL),
         ]
     )
-    mock_session.reset.assert_called_once_with("alpine")
+    mock_session.reset.assert_called_once_with("alpine", state_fd=ANY)
     mock_mount.unmount_all.assert_called_once_with("/mock/containers/alpine/rootfs", holder=None)
     mock_log.assert_any_call("Container 'alpine' successfully unmounted.")
 
@@ -233,5 +240,5 @@ def test_unmount_releases_namespace_holder(
         call("/mock/containers/alpine/rootfs", holder=holder),
         call("/mock/containers/alpine/rootfs", holder=None),
     ]
-    mock_release.assert_called_once_with("alpine")
-    mock_clear.assert_called_once_with("alpine")
+    mock_release.assert_called_once_with("alpine", holder, state_fd=ANY)
+    mock_clear.assert_not_called()
