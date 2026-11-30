@@ -126,3 +126,20 @@ def test_an_id_beyond_the_kernel_range_is_not_taken_for_a_number(rootfs):
     # not an owner, so the spec is treated as a name and found missing.
     with pytest.raises(ChrootDistroError, match="unknown user '4294967295'"):
         resolve_owner("4294967295", "distro:/opt")
+
+
+@pytest.mark.parametrize("field", ["²", "9" * 5000])
+def test_invalid_guest_id_is_reported_as_unknown(rootfs, field):
+    (rootfs / "etc" / "passwd").write_text(f"bad:x:{field}:1::/:/bin/sh\n")
+    with pytest.raises(ChrootDistroError, match="unknown user"):
+        resolve_owner("bad", "distro:/file")
+
+
+def test_guest_account_lookup_refuses_fifo(rootfs):
+    import os
+
+    passwd = rootfs / "etc" / "passwd"
+    passwd.unlink()
+    os.mkfifo(passwd)
+    with pytest.raises(ChrootDistroError, match="cannot read passwd"):
+        resolve_owner("app", "distro:/file")
