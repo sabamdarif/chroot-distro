@@ -437,8 +437,9 @@ the caller (`build_engine/constants.is_host_exec_var`, applied in
 | `commands/remove.py`      | stop, unmount, delete both trees                  |
 | `commands/rename.py`      | one `os.rename` of the container directory        |
 | `commands/reset.py`       | delete the rootfs, install the same image again   |
-| `commands/backup.py`      | write a container out as a tar stream             |
+| `commands/backup.py`      | lock an idle container and publish its archive    |
 | `commands/restore.py`     | rebuild one container from a backup stream        |
+| `helpers/tar_write.py`    | descriptor-relative archive walk and tar entries  |
 | `commands/clear_cache.py` | empty the download cache, or drop the build cache |
 | `commands/copy.py`        | copy or move between host paths and containers    |
 | `commands/sync.py`        | mirror a tree, optionally pruning orphans         |

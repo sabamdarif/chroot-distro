@@ -36,8 +36,8 @@ descriptor. These checks detect substitution, not changes after the last check.
 `atomic_replace` retains the older path-returning contract: its caller opens the
 temporary itself, so it does not provide those inode checks.
 
-`atomic_write(replace=False)` publishes with a hard link, so an entry that
-appears under the destination name is preserved and raises FileExistsError.
+`atomic_write(replace=False)` preserves any existing destination. Descriptor-relative
+writes can use a no-replace rename when the filesystem cannot create a hard link.
 """
 
 import contextlib
@@ -50,6 +50,7 @@ from collections.abc import Iterator
 
 from chroot_distro import dirfd
 from chroot_distro.constants import BASE_CACHE_DIR, RUNTIME_DIR
+from chroot_distro.syscalls._libc import rename_noreplace_at
 
 # Shortest first: on Termux BASE_CACHE_DIR lives *under* RUNTIME_DIR, so
 # matching the outer root is what puts `cache` itself inside the walk rather
@@ -198,6 +199,7 @@ def _write_at(
     parent_fd = os.dup(parent_fd)
     fd = None
     tmp = None
+    original = None
     try:
         while True:
             candidate = dirfd.temp_name(name, f".{os.getpid()}.{os.urandom(8).hex()}{suffix}")
@@ -217,19 +219,30 @@ def _write_at(
             raise OSError(errno.ESTALE, "atomic staging file was replaced", name)
         if replace:
             os.replace(tmp, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            tmp = None
         else:
-            os.link(tmp, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+            try:
+                os.link(tmp, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.EPERM):
+                    raise
+                rename_noreplace_at(parent_fd, tmp, parent_fd, name)
+                tmp = None
         if not os.path.samestat(original, dirfd.lstat_at(parent_fd, name)):
             raise OSError(errno.ESTALE, "atomic destination was replaced", name)
-        if not replace:
-            os.unlink(tmp, dir_fd=parent_fd)
+        if tmp is not None:
+            if dirfd._same_entry_at(parent_fd, tmp, original):
+                os.unlink(tmp, dir_fd=parent_fd)
             tmp = None
         os.fsync(parent_fd)
     finally:
+        if tmp is not None and original is not None:
+            if replace:
+                dirfd.unlink_quietly(parent_fd, tmp)
+            else:
+                dirfd._cleanup_entry(parent_fd, tmp, original)
         if fd is not None:
             os.close(fd)
-        if tmp is not None:
-            dirfd.unlink_quietly(parent_fd, tmp)
         os.close(parent_fd)
 
 

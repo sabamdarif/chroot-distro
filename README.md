@@ -451,13 +451,16 @@ chroot-distro backup [OPTIONS] CONTAINER
 Aliases: bak, bkp
 ```
 
-Save a container as a TAR archive. Without `--output`, the archive goes to stdout so you can pipe it.
+Save an idle, unmounted container as a TAR archive. It includes the rootfs files,
+directories, symlinks, hardlinks, numeric ownership and permissions, and the
+optional image manifest. Backup skips device nodes, FIFOs and sockets.
+Without `--output`, the archive goes to stdout so you can pipe it.
 If stdout is unavailable or its pipe closes during the backup, the command exits with status 1.
 
 | Option                  | Description                                                                                                                 |
 | ----------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `-o`, `--output FILE`   | Write to a file. Compression is picked from the extension (`.tar.gz`, `.tar.xz`, ...). Will not overwrite an existing file. |
-| `-c`, `--compress TYPE` | Force compression: `gzip`, `bzip2`, `xz`, or `none`.                                                                        |
+| `-o`, `--output FILE`   | Publish a complete archive outside the container directory. Compression is inferred from extensions such as `.tar.gz`, `.tar.xz` or `.tar.zst`. Existing files are preserved. |
+| `-c`, `--compress TYPE` | Force `gzip`, `bzip2`, `xz` or `none` compression. |
 | `-v`, `--verbose`       | Show each archived file.                                                                                                    |
 | `-q`, `--quiet`         | Only show errors.                                                                                                           |
 
@@ -474,11 +477,19 @@ chroot-distro backup ubuntu | gpg -c > ubuntu.tar.gpg
 chroot-distro restore [OPTIONS] [BACKUP_FILE]
 ```
 
-Bring back a container from a backup archive. Without a file, it reads from stdin. Compression is detected automatically. It reuses the container name baked into the archive and refuses to overwrite a container that is already installed; remove that one first, or install the archive under a new name with `install --name`.
+Bring back a container from a backup archive. Without a file, it reads from stdin.
+Restore detects gzip, bzip2, xz, zstd and uncompressed tar automatically. It
+reuses the container name stored in the archive and refuses to overwrite an
+installed container. Remove that container first, or install the archive
+under a new name with `install --name`.
 
 If restore fails or is interrupted after extraction starts, `list` shows the container as incomplete. Repeat `restore` to clear the partial rootfs and retry. Unmount any mounts at or below the rootfs before retrying.
 
 Restore expects the layout written by `backup`, with files under `<name>/rootfs/` and an optional `<name>/manifest.json`. The first path component is the container name, including when it is `installed-rootfs`.
+
+Restore warns and skips invalid JSON manifests and manifests larger than 16 MiB.
+Hardlinks are restored as independent copies. Extracted files and directories
+get new timestamps.
 
 The tar archive must end with two zero blocks and may include zero padding. Restore reads through the end of the stream and checks for compression errors before marking the container installed. When piping a backup, the producer must close its output.
 

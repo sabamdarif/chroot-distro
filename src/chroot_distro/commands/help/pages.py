@@ -318,7 +318,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
         "usage": "backup [OPTIONS] CONTAINER",
         "aliases": ("bak", "bkp"),
         "summary": (
-            "Back up a specified container into a TAR archive. "
+            "Back up an idle, unmounted container into a TAR archive. "
             "Compression is determined by the output file extension or "
             "by the --compress option. Output to stdout is "
             "uncompressed by default."
@@ -332,9 +332,9 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
             ),
             (
                 "-o, --output [FILE]",
-                "Write the archive to FILE instead of stdout. When "
+                "Write a new archive outside the container directory. When "
                 "--compress is not given, compression is inferred from "
-                "the file extension like tar.gz or txz.",
+                "the file extension, such as .tar.gz, .tar.xz or .tar.zst.",
             ),
             ("-v, --verbose", "Log each file name as it is added to the archive."),
             ("-q, --quiet", "Suppress non-error output. Mutually exclusive with --verbose."),
@@ -749,13 +749,14 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
                 "title": "NOTES",
                 "intro": (
                     "Compression is detected automatically from the "
-                    "file header. Supported: gzip, bzip2, xz, "
+                    "file header. Supported: gzip, bzip2, xz, zstd, "
                     "uncompressed tar. Applies to both file and "
                     "stdin input."
                     "\n\n"
                     "Restore expects the layout written by backup, with files "
                     "under <name>/rootfs/ and an optional <name>/manifest.json. "
-                    "The archive must contain one container rootfs."
+                    "The archive must contain one container rootfs. "
+                    "Restore warns and skips invalid JSON manifests and manifests larger than 16 MiB."
                     "\n\n"
                     "Restore reuses the container name baked into the "
                     "archive and refuses to overwrite one that is already "

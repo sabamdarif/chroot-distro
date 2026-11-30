@@ -1,3 +1,4 @@
+import errno
 import gzip
 import io
 import json
@@ -18,12 +19,15 @@ from unittest.mock import patch
 
 import pytest
 
-from chroot_distro import locking, paths
+from chroot_distro import atomic, dirfd, locking, paths
 from chroot_distro.commands import backup, restore
 from chroot_distro.commands.backup import command_backup
 from chroot_distro.commands.restore import command_restore
+from chroot_distro.exceptions import LockConflictError
+from chroot_distro.helpers import mount_manager, session_registry, tar_write
 from chroot_distro.message import StdoutError
 from chroot_distro.parser import build_parser
+from chroot_distro.syscalls.mount import MountInfo
 
 
 def _make_container(containers_dir, name):
@@ -33,6 +37,12 @@ def _make_container(containers_dir, name):
     (cont_dir / "manifest.json").write_text(json.dumps({"image": "alpine:latest"}))
     (rootfs_dir / "hello").write_text("hi")
     return cont_dir
+
+
+@pytest.fixture(autouse=True)
+def isolate_sessions(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr(paths, "SESSIONS_DIR", str(tmp_path / "sessions"))
 
 
 def test_restore_refuses_a_planted_lock_before_creating_the_container(tmp_path, monkeypatch, capsys):
@@ -69,7 +79,7 @@ paths.CONTAINERS_DIR = sys.argv.pop(1)
 cli._ensure_root_user = lambda args: None
 backup.ContainerLock = lambda *args, **kwargs: nullcontext()
 backup.session.get_active_chroot_pids = lambda name: []
-backup.mount_manager.get_active_mounts = lambda rootfs: []
+backup.session.has_active_session = lambda name: False
 cli.main()
 """
 
@@ -180,24 +190,29 @@ def test_backup_source_broken_pipe_is_a_source_failure(tmp_path, monkeypatch, ca
     def open_source(*args, **kwargs):
         raise BrokenPipeError("source read failed\x1b[2J")
 
-    monkeypatch.setattr(backup, "open", open_source, raising=False)
-    stdout = SimpleNamespace(buffer=io.BytesIO(), flush=lambda: None)
-    with patch("sys.stdout", stdout), pytest.raises(SystemExit) as exc:
-        backup._run_backup("testcont", str(source.parent), str(container / "missing"), None, "", False, stdout)
+    monkeypatch.setattr(tar_write, "open", open_source, raising=False)
+    monkeypatch.setattr(paths, "CONTAINERS_DIR", str(tmp_path))
+    stdout = SimpleNamespace(buffer=io.BytesIO(), flush=lambda: None, isatty=lambda: False)
+    with (
+        patch("sys.stdout", stdout),
+        patch.object(backup, "ContainerLock"),
+        patch.object(backup.session, "get_active_chroot_pids", return_value=[]),
+        pytest.raises(SystemExit) as exc,
+    ):
+        command_backup(SimpleNamespace(container_name="testcont"))
     assert exc.value.code == 1
     err = capsys.readouterr().err
-    assert f"Failed to backup file {source.parent}/demo\\nfile: source read failed\\e[2J" in err
+    assert "cannot open archive source" in err
+    assert r"source read failed\e[2J" in err
     assert "\x1b[2J" not in err
 
 
 @patch("chroot_distro.commands.backup.session.get_active_chroot_pids", return_value=[])
-@patch("chroot_distro.commands.backup.mount_manager.get_active_mounts", return_value=[])
 @patch("chroot_distro.commands.backup.ContainerLock")
 @patch("chroot_distro.commands.restore.ContainerLock")
 def test_backup_and_restore_end_to_end(
     mock_restore_lock,
     mock_backup_lock,
-    mock_get_active_mounts,
     mock_get_active_chroot_pids,
     tmp_path,
 ):
@@ -289,13 +304,11 @@ def test_backup_and_restore_end_to_end(
 
 
 @patch("chroot_distro.commands.backup.session.get_active_chroot_pids", return_value=[])
-@patch("chroot_distro.commands.backup.mount_manager.get_active_mounts", return_value=[])
 @patch("chroot_distro.commands.backup.ContainerLock")
 @patch("chroot_distro.commands.restore.ContainerLock")
 def test_backup_and_restore_zstd(
     mock_restore_lock,
     mock_backup_lock,
-    mock_get_active_mounts,
     mock_get_active_chroot_pids,
     tmp_path,
 ):
@@ -356,11 +369,9 @@ def test_backup_and_restore_zstd(
 
 
 @patch("chroot_distro.commands.backup.session.get_active_chroot_pids", return_value=[])
-@patch("chroot_distro.commands.backup.mount_manager.get_active_mounts", return_value=[])
 @patch("chroot_distro.commands.backup.ContainerLock")
 def test_backup_failure_returns_exit_code_1(
     mock_backup_lock,
-    mock_get_active_mounts,
     mock_get_active_chroot_pids,
     tmp_path,
     capsys,
@@ -374,24 +385,22 @@ def test_backup_failure_returns_exit_code_1(
 
     with (
         patch("chroot_distro.paths.CONTAINERS_DIR", str(containers_dir)),
-        patch("chroot_distro.commands.backup._add_path", return_value=False),
+        patch.object(tar_write, "write_tree", side_effect=OSError(errno.ENOSPC, "injected write failure")),
         pytest.raises(SystemExit) as exc,
     ):
         command_backup(backup_args)
 
     assert exc.value.code == 1
-    assert "could not be archived" in capsys.readouterr().err
-    assert not backup_archive.exists()
+    assert "injected write failure" in capsys.readouterr().err
+    assert not list(tmp_path.glob(f"{backup_archive.name}*"))
 
 
 @patch("chroot_distro.commands.backup.session.get_active_chroot_pids", return_value=[])
-@patch("chroot_distro.commands.backup.mount_manager.get_active_mounts", return_value=[])
 @patch("chroot_distro.commands.backup.ContainerLock")
 @patch("chroot_distro.commands.restore.ContainerLock")
 def test_restore_failure_returns_exit_code_1(
     mock_restore_lock,
     mock_backup_lock,
-    mock_get_active_mounts,
     mock_get_active_chroot_pids,
     tmp_path,
     monkeypatch,
@@ -438,6 +447,180 @@ def test_restore_recovers_leading_dot_before_absolute_path(tmp_path, capsys):
         command_restore(SimpleNamespace(archive=f"./{archive}", verbose=False))
     assert exc.value.code == 1
     assert "Failed to restore container" in capsys.readouterr().err
+
+
+@pytest.fixture
+def backup_source(restore_store, monkeypatch):
+    monkeypatch.setattr(backup.session, "get_active_chroot_pids", lambda _: [])
+    return _make_container(restore_store, "box")
+
+
+def test_backup_requires_exclusive_container_lock(backup_source, tmp_path):
+    output = tmp_path / "saved.tar"
+    with locking.ContainerLock("box", exclusive=False, command="login"):
+        with pytest.raises(LockConflictError, match="busy"):
+            command_backup(SimpleNamespace(container_name="box", output=str(output)))
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("guard", ["pid", "mount"])
+def test_backup_refuses_live_or_mounted_container(backup_source, monkeypatch, tmp_path, capsys, guard):
+    if guard == "pid":
+        monkeypatch.setattr(backup.session, "get_active_chroot_pids", lambda _: [123])
+    else:
+        mount = MountInfo(1, 2, "0:1", "/", str(backup_source / "rootfs"), "rw")
+        monkeypatch.setattr(mount_manager, "read_mountinfo", lambda: {1: mount})
+    output = tmp_path / "saved.tar"
+    with pytest.raises(SystemExit, match="1"):
+        command_backup(SimpleNamespace(container_name="box", output=str(output)))
+    assert not output.exists()
+    assert ("Active mounts" if guard == "mount" else "active session") in capsys.readouterr().err
+
+
+def test_backup_refuses_detached_reservation(backup_source, tmp_path, capsys):
+    reservation = session_registry.register_session(
+        container="box", kind="run", command_argv=["sleep", "60"], user="root", detached=True,
+    )
+    assert reservation is not None
+    try:
+        output = tmp_path / "saved.tar"
+        with pytest.raises(SystemExit, match="1"):
+            command_backup(SimpleNamespace(container_name="box", output=str(output)))
+        assert not output.exists()
+        assert "has an active session" in capsys.readouterr().err
+    finally:
+        reservation.close()
+
+
+def test_backup_rejects_output_inside_source_via_directory_alias(backup_source, tmp_path, capsys):
+    alias = tmp_path / "rootfs-link"
+    alias.symlink_to(backup_source / "rootfs")
+    with pytest.raises(SystemExit, match="1"):
+        command_backup(SimpleNamespace(container_name="box", output=str(alias / "saved.tar")))
+    assert sorted(p.name for p in alias.iterdir()) == ["hello"]
+    assert "output must be outside the source" in capsys.readouterr().err
+
+
+def test_backup_refuses_stdout_redirected_into_source(backup_cli):
+    container, run = backup_cli
+    with (container / "rootfs" / "saved.tar").open("wb") as stream:
+        result = run(stdout=stream)
+    assert result.returncode == 1
+    assert b"archive output is inside the source" in result.stderr
+    assert b"Finished backing up" not in result.stderr
+
+
+@pytest.mark.parametrize("existing", ["symlink", "competing file"])
+def test_backup_keeps_existing_output(backup_source, monkeypatch, tmp_path, existing):
+    output = tmp_path / "saved.tar"
+    missing = tmp_path / "missing"
+    if existing == "symlink":
+        output.symlink_to(missing)
+    else:
+        write_tree = tar_write.write_tree
+
+        def claim_destination(*args, **kwargs):
+            write_tree(*args, **kwargs)
+            output.write_text("other writer")
+
+        monkeypatch.setattr(tar_write, "write_tree", claim_destination)
+    with pytest.raises(SystemExit, match="1"):
+        command_backup(SimpleNamespace(container_name="box", output=str(output)))
+    if existing == "symlink":
+        assert output.is_symlink()
+        assert not missing.exists()
+    else:
+        assert output.read_text() == "other writer"
+    assert sorted(p.name for p in tmp_path.glob("saved.tar*")) == [output.name]
+
+
+def test_backup_publishes_without_hardlinks(backup_source, monkeypatch, tmp_path):
+    def no_hardlinks(*args, **kwargs):
+        raise OSError(errno.EOPNOTSUPP, "hardlinks are unsupported")
+
+    monkeypatch.setattr(atomic.os, "link", no_hardlinks)
+    output = tmp_path / "saved.tar"
+    command_backup(SimpleNamespace(container_name="box", output=str(output)))
+    with tarfile.open(output) as tf:
+        assert tf.extractfile("box/rootfs/hello").read() == b"hi"
+    assert sorted(p.name for p in tmp_path.glob("saved.tar*")) == [output.name]
+
+
+def test_backup_cleanup_preserves_a_replacement_at_the_staged_name(backup_source, monkeypatch, tmp_path):
+    output = tmp_path / "saved.tar"
+
+    def fail_after_substitution(*args, **kwargs):
+        (staged,) = tmp_path.glob("saved.tar.*.tmp")
+        staged.unlink()
+        staged.write_text("separate file")
+        raise OSError(errno.EIO, "injected archive failure")
+
+    monkeypatch.setattr(tar_write, "write_tree", fail_after_substitution)
+    with pytest.raises(SystemExit, match="1"):
+        command_backup(SimpleNamespace(container_name="box", output=str(output)))
+    assert not output.exists()
+    (replacement,) = tmp_path.glob("saved.tar.*.tmp")
+    assert replacement.read_text() == "separate file"
+
+
+def test_backup_detects_source_replacement_after_pinning(backup_source, monkeypatch, tmp_path, capsys):
+    source = backup_source / "rootfs" / "hello"
+    add_entry = tar_write.add_entry
+
+    def replace_source(tf, fd, st, arcname, **kwargs):
+        if arcname.endswith("/hello"):
+            source.rename(source.with_name("previous"))
+            source.write_text("replacement")
+        return add_entry(tf, fd, st, arcname, **kwargs)
+
+    monkeypatch.setattr(tar_write, "add_entry", replace_source)
+    output = tmp_path / "saved.tar"
+    with pytest.raises(SystemExit, match="1"):
+        command_backup(SimpleNamespace(container_name="box", output=str(output)))
+    assert "archive source changed" in capsys.readouterr().err
+    assert source.read_text() == "replacement"
+    assert not list(tmp_path.glob("saved.tar*"))
+
+
+def test_backup_scan_failure_aborts_archive(backup_source, monkeypatch, tmp_path, capsys):
+    directory = backup_source / "rootfs" / "unreadable"
+    directory.mkdir()
+    listing = dirfd.listdir_at
+
+    def scan(fd):
+        if os.path.samestat(os.fstat(fd), directory.stat()):
+            raise PermissionError(errno.EACCES, "cannot list source directory")
+        return listing(fd)
+
+    monkeypatch.setattr(dirfd, "listdir_at", scan)
+    output = tmp_path / "saved.tar"
+    with pytest.raises(SystemExit, match="1"):
+        command_backup(SimpleNamespace(container_name="box", output=str(output)))
+    assert "cannot list source directory" in capsys.readouterr().err
+    assert not list(tmp_path.glob("saved.tar*"))
+
+
+def test_backup_preserves_deep_files_with_a_bounded_descriptor_walk(backup_source, monkeypatch, tmp_path):
+    monkeypatch.setattr(dirfd, "MAX_OPEN_LEVELS", 4)
+    component = "d" * 60
+    fd = os.open(backup_source / "rootfs", os.O_DIRECTORY)
+    try:
+        for _ in range(75):
+            os.mkdir(component, dir_fd=fd)
+            next_fd = dirfd.opendir_at(fd, component)
+            os.close(fd)
+            fd = next_fd
+        with os.fdopen(os.open("leaf", os.O_WRONLY | os.O_CREAT, 0o640, dir_fd=fd), "wb") as stream:
+            stream.write(b"deep payload")
+    finally:
+        os.close(fd)
+
+    output = tmp_path / "saved.tar"
+    command_backup(SimpleNamespace(container_name="box", output=str(output)))
+    with tarfile.open(output) as tf:
+        leaf = tf.getmember("/".join(["box", "rootfs", *([component] * 75), "leaf"]))
+        assert (leaf.uid, leaf.gid, leaf.mode) == (os.getuid(), os.getgid(), 0o640)
+        assert tf.extractfile(leaf).read() == b"deep payload"
 
 
 @pytest.fixture
@@ -590,7 +773,6 @@ def test_backup_restore_round_trip_for_installed_rootfs(restore_store, tmp_path,
     with monkeypatch.context() as scoped:
         scoped.setattr(paths, "CONTAINERS_DIR", str(source_store))
         scoped.setattr(backup.session, "get_active_chroot_pids", lambda name: [])
-        scoped.setattr(backup.mount_manager, "get_active_mounts", lambda rootfs: [])
         command_backup(parser.parse_args(["backup", name, "-o", str(archive)]))
 
     with tarfile.open(archive) as tf:
@@ -647,6 +829,85 @@ def test_restore_refuses_members_outside_backup_layout(restore_store, tmp_path, 
     assert sorted(path.name for path in restore_store.iterdir()) == [name]
     assert paths.is_install_incomplete(name)
     assert paths.installed_containers() == []
+
+
+def test_restore_checks_container_name_on_skipped_members(restore_store, tmp_path, capsys):
+    archive = tmp_path / "mixed.tar"
+    with tarfile.open(archive, "w") as tf:
+        _add_restore_entry(tf, "box/rootfs/kept", b"data")
+        _add_restore_entry(tf, "other/rootfs/fifo", kind=tarfile.FIFOTYPE)
+    with pytest.raises(SystemExit, match="1"):
+        command_restore(SimpleNamespace(archive=str(archive)))
+    assert "more than one container" in capsys.readouterr().err
+    assert paths.is_install_incomplete("box")
+    assert not (restore_store / "other").exists()
+
+
+@pytest.mark.parametrize("pax", [{"uid": "invalid"}, {"gid": "-1"}, {"size": "-1"}, {"size": "invalid"}])
+def test_restore_refuses_malformed_pax_metadata(restore_store, tmp_path, capsys, pax):
+    archive = tmp_path / "metadata.tar"
+    with tarfile.open(archive, "w") as tf:
+        info = tarfile.TarInfo("box/rootfs")
+        info.type = tarfile.DIRTYPE
+        info.pax_headers = pax
+        tf.addfile(info)
+    with pytest.raises(SystemExit, match="1"):
+        command_restore(SimpleNamespace(archive=str(archive)))
+    assert "invalid PAX" in capsys.readouterr().err
+    assert not restore_store.exists()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [b"{", b"[]", b'{"image_config":[]}', b'{"image_config":{"config":"wrong"}}', b'{"arch":NaN}', b"\xff"],
+)
+def test_restore_recovers_files_with_invalid_optional_manifest(restore_store, tmp_path, capsys, payload):
+    archive = tmp_path / "metadata.tar"
+    with tarfile.open(archive, "w") as tf:
+        _add_restore_entry(tf, "box/manifest.json", payload)
+        _add_restore_entry(tf, "box/rootfs/hello", b"contents")
+    command_restore(SimpleNamespace(archive=str(archive)))
+    assert paths.container_is_installed("box")
+    assert (restore_store / "box/rootfs/hello").read_bytes() == b"contents"
+    assert not (restore_store / "box/manifest.json").exists()
+    assert "Invalid backup manifest was skipped" in capsys.readouterr().err
+
+
+def test_restore_skips_oversized_optional_manifest(restore_store, tmp_path, monkeypatch, capsys):
+    archive = tmp_path / "metadata.tar"
+    monkeypatch.setattr(restore, "_MANIFEST_LIMIT", 10)
+    with tarfile.open(archive, "w") as tf:
+        _add_restore_entry(tf, "box/manifest.json", b'{"extra": true}')
+        _add_restore_entry(tf, "box/rootfs/hello", b"contents")
+    command_restore(SimpleNamespace(archive=str(archive)))
+    assert paths.container_is_installed("box")
+    assert not (restore_store / "box/manifest.json").exists()
+    assert "manifest exceeds" in capsys.readouterr().err
+
+
+def test_restore_keeps_manifest_bytes_and_applies_safe_mode(restore_store, tmp_path):
+    archive = tmp_path / "metadata.tar"
+    payload = b'{ "image_ref": "alpine:latest", "legacy_extra": true }\n'
+    with tarfile.open(archive, "w") as tf:
+        _add_restore_entry(tf, "box/rootfs/hello", b"contents")
+        _add_restore_entry(tf, "box/manifest.json", payload, mode=0o777)
+    command_restore(SimpleNamespace(archive=str(archive)))
+    manifest = restore_store / "box/manifest.json"
+    assert manifest.read_bytes() == payload
+    assert manifest.stat().st_mode & 0o7777 == 0o644
+
+
+def test_restore_rejects_duplicate_regular_manifest(restore_store, tmp_path, capsys):
+    archive = tmp_path / "metadata.tar"
+    with tarfile.open(archive, "w") as tf:
+        _add_restore_entry(tf, "box/rootfs/hello", b"contents")
+        _add_restore_entry(tf, "box/manifest.json", b"{}")
+        _add_restore_entry(tf, "box/manifest.json", b"{}")
+    with pytest.raises(SystemExit, match="1"):
+        command_restore(SimpleNamespace(archive=str(archive)))
+    assert "more than one regular manifest" in capsys.readouterr().err
+    assert paths.is_install_incomplete("box")
+    assert not (restore_store / "box/manifest.json").exists()
 
 
 @pytest.mark.parametrize("failure", ["hardlink", "truncated", "interrupt", "manifest", "ownership", "directory mode"])
@@ -741,22 +1002,19 @@ def test_restore_preserves_rootfs_that_appears_during_creation(restore_store, tm
     assert "already installed" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("mount_location", ["rootfs", "rootfs/child", None])
+@pytest.mark.parametrize("mount_location", ["rootfs", "rootfs/child", "rootfs/white\u2003space", None])
 def test_restore_refuses_retry_if_mounts_cannot_be_ruled_out(
     restore_store, tmp_path, monkeypatch, capsys, mount_location
 ):
-    from chroot_distro.helpers import mount_manager
-
     box = _make_container(restore_store, "box")
     (box / ".install-incomplete").touch()
 
-    def open_mounts(path, **kwargs):
-        assert path == "/proc/self/mounts"
+    def read_mounts():
         if mount_location is None:
             raise FileNotFoundError("mount table unavailable")
-        return io.StringIO(f"tmpfs {box / mount_location} tmpfs rw 0 0\n")
+        return {1: MountInfo(1, 2, "0:1", "/", str(box / mount_location), "rw")}
 
-    monkeypatch.setattr(mount_manager, "open", open_mounts, raising=False)
+    monkeypatch.setattr(mount_manager, "read_mountinfo", read_mounts)
     archive = tmp_path / "backup.tar"
     with tarfile.open(archive, "w") as tf:
         _add_restore_entry(tf, "box/rootfs/new", b"new")
@@ -767,6 +1025,40 @@ def test_restore_refuses_retry_if_mounts_cannot_be_ruled_out(
     assert not (box / "rootfs/new").exists()
     expected = "mount table unavailable" if mount_location is None else "Active mounts"
     assert expected in capsys.readouterr().err
+
+
+def test_restore_refuses_retry_when_same_device_mount_appears_during_cleanup(
+    restore_store, tmp_path, monkeypatch, capsys
+):
+    box = _make_container(restore_store, "box")
+    (box / ".install-incomplete").touch()
+    directory = box / "rootfs/child"
+    directory.mkdir()
+    (directory / "preserve").write_text("mounted data")
+    rootfs = box / "rootfs"
+    calls = 0
+
+    def read_mounts():
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return {}
+        return {1: MountInfo(1, 2, "0:1", "/", str(directory), "rw")}
+
+    def unavailable(fd):
+        raise OSError(errno.ENOTSUP, "no fdinfo mount ID")
+
+    monkeypatch.setattr(mount_manager, "read_mountinfo", read_mounts)
+    monkeypatch.setattr(mount_manager, "_mount_id", unavailable)
+    archive = tmp_path / "backup.tar"
+    with tarfile.open(archive, "w") as tf:
+        _add_restore_entry(tf, "box/rootfs/new", b"new")
+    with pytest.raises(SystemExit, match="1"):
+        command_restore(SimpleNamespace(archive=str(archive)))
+    assert "Active mounts" in capsys.readouterr().err
+    assert (directory / "preserve").read_text() == "mounted data"
+    assert (rootfs / "hello").read_text() == "hi"
+    assert paths.is_install_incomplete("box")
 
 
 @pytest.mark.parametrize("component", ["container", "parent"])

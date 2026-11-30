@@ -12,7 +12,7 @@ import os
 
 from chroot_distro import dirfd
 from chroot_distro.atomic import atomic_write
-from chroot_distro.helpers.mount_manager import refuse_rootfs_mounts
+from chroot_distro.helpers.mount_manager import rootfs_mount_check
 from chroot_distro.message import escape_controls, log_error
 from chroot_distro.paths import container_rootfs, open_container_dir
 
@@ -59,10 +59,10 @@ def _check_identity(name: str, container_fd: int, rootfs_fd: int) -> None:
 
 
 def clear_incomplete_rootfs(name: str, container_fd: int, rootfs_fd: int) -> None:
-    refuse_rootfs_mounts(rootfs_fd)
+    check_mount = rootfs_mount_check(rootfs_fd)
     _check_identity(name, container_fd, rootfs_fd)
     for child in dirfd.listdir_at(rootfs_fd):
-        dirfd.rmtree_at(rootfs_fd, child, force=True)
+        dirfd.rmtree_at(rootfs_fd, child, force=True, check_mount=check_mount)
 
 
 def finish_install(name: str, container_fd: int, rootfs_fd: int, marker: str) -> None:

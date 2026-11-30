@@ -1251,6 +1251,7 @@ def rmtree_at(
     *,
     force: bool = False,
     same_mount: bool = False,
+    check_mount: Callable[[int], None] | None = None,
     on_error: _OnError | None = None,
     on_remove: _OnEntry | None = None,
 ) -> bool:
@@ -1274,6 +1275,9 @@ def rmtree_at(
     not all go is not rmdir'ed: the ENOTEMPTY that would follow says nothing the
     failure below it has not already said.
 
+    A caller with its own mount guard can supply check_mount to check each pinned
+    entry before unlinking it or descending into it.
+
     Frame layout: [fd, None, own name, own rel, pending, emptied, owned]. The two
     descriptor slots come first and `owned` last so close_frames() unwinds an
     interrupted walk; `emptied` stays True only while everything below the level
@@ -1283,19 +1287,31 @@ def rmtree_at(
     descriptors, so a copy of one made on the way down would name a closed fd,
     or, once the number is reused, some other file entirely.
     """
+    guarded = same_mount or check_mount is not None
+
+    def checked_pin(parent: int, entry: str) -> int:
+        fd = open_entry_at(parent, entry, same_mount=same_mount)
+        try:
+            if check_mount is not None:
+                check_mount(fd)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
     def checked_stat(parent: int, entry: str) -> os.stat_result:
-        if not same_mount:
+        if not guarded:
             return lstat_at(parent, entry)
-        fd = open_entry_at(parent, entry, same_mount=True)
+        fd = checked_pin(parent, entry)
         try:
             return os.fstat(fd)
         finally:
             os.close(fd)
 
     def checked_open(parent: int, entry: str, st: os.stat_result) -> int:
-        if not same_mount:
+        if not guarded:
             return _opendir_for_removal(parent, entry, st, force)
-        pin = open_entry_at(parent, entry, same_mount=True)
+        pin = checked_pin(parent, entry)
         try:
             if not os.path.samestat(os.fstat(pin), st):
                 raise OSError(errno.ESTALE, "directory changed during removal", entry)
@@ -1343,7 +1359,7 @@ def rmtree_at(
                 frame[4] = pending
 
             if not pending:
-                expected_dir = os.fstat(fd) if same_mount else None
+                expected_dir = os.fstat(fd) if guarded else None
                 try:
                     try:
                         levels.pop()
