@@ -71,6 +71,20 @@ def check_syscall(result: int, func_name: str) -> None:
         raise OSError(err, f"{func_name}(2): {os.strerror(err)} ({code})")
 
 
+def chown_fd(fd: int, uid: int, gid: int) -> None:
+    """Set ownership through an O_PATH descriptor, including for symlinks."""
+    result = get_libc().fchownat(fd, b"", ctypes.c_uint(uid), ctypes.c_uint(gid), 0x1000 | 0x100)
+    check_syscall(result, "fchownat")
+
+
+def rename_noreplace_at(src_fd: int, src: str, dst_fd: int, dst: str) -> None:
+    """Move an entry while preserving any entry at the destination name."""
+    rename = getattr(get_libc(), "renameat2", None)
+    if rename is None:
+        raise OSError(_errno_mod.ENOSYS, "renameat2 is unavailable")
+    check_syscall(rename(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), 1), "renameat2")
+
+
 # Python 3.10-3.11 backports for os.unshare / os.setns
 
 if sys.version_info >= (3, 12):

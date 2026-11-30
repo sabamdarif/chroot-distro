@@ -348,6 +348,8 @@ Copy files between the host and a container, or between two containers. Containe
 
 Ownership (numeric uid/gid), permissions and timestamps are preserved; `--chown` sets the owner by name on the destination side instead. Symlinks are copied as symlinks; hardlinks become independent copies; device nodes, FIFOs and sockets are skipped with a warning.
 
+Keep the source idle during a cross-filesystem move. The command publishes a complete copy before removing the source. If it detects a source change or removal fails, it reports the failure and gives the recovery path if it could not restore the source at its original name. A same-filesystem move with `--chown` returns an error if an entry cannot be changed safely, such as a file with multiple hardlinks or an entry on a nested mount. The rename has already happened at that point.
+
 | Option                 | Description                                                                                                                                                                                                                          |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `-r`, `--recursive`    | Copy folders with everything inside them.                                                                                                                                                                                            |
@@ -368,6 +370,8 @@ chroot-distro sync [OPTIONS] [CONTAINER:]SRC [CONTAINER:]DEST
 ```
 
 Like `copy`, but only transfers files that changed. Always recursive. Files are compared by size and modification time. Metadata-only changes (permissions, timestamps) are applied without rewriting the file.
+
+If a directory conflicts with another entry type, sync reports the conflict and preserves the existing entry. `--delete` requires a complete source scan, transfer and destination scan. Pruning stays on the selected destination mount.
 
 | Option                 | Description                                                                                                                                                                                                                          |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

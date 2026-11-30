@@ -596,7 +596,12 @@ def recorded_chowns(monkeypatch, root):
         base = os.readlink(f"/proc/self/fd/{dir_fd}") if dir_fd is not None else ""
         seen.append((os.path.relpath(os.path.join(base, name), str(root)), uid, gid, follow_symlinks))
 
+    def record_fd(fd, uid, gid):
+        target = os.readlink(f"/proc/self/fd/{fd}")
+        seen.append((os.path.relpath(target, str(root)), uid, gid, False))
+
     monkeypatch.setattr(os, "chown", record)
+    monkeypatch.setattr(dirfd, "chown_fd", record_fd)
     yield seen
 
 
@@ -670,11 +675,11 @@ def test_chown_tree_at_reports_a_refusal_and_carries_on(tmp_path, monkeypatch):
     _tree(tmp_path / "tree")
     errors = []
 
-    def refuse(name, uid, gid, dir_fd=None, follow_symlinks=True):
-        if name == "a.txt":
+    def refuse(fd, uid, gid):
+        if os.path.basename(os.readlink(f"/proc/self/fd/{fd}")) == "a.txt":
             raise OSError(errno.EPERM, os.strerror(errno.EPERM))
 
-    monkeypatch.setattr(os, "chown", refuse)
+    monkeypatch.setattr(dirfd, "chown_fd", refuse)
     with opened(tmp_path) as fd:
         dirfd.chown_tree_at(fd, "tree", (7, 9), on_error=lambda rel, exc: errors.append((rel, exc.errno)))
 
@@ -750,3 +755,25 @@ def test_count_tree_option_includes_descendant_directories(tmp_path):
     with opened(root) as fd:
         assert dirfd.count_tree_at(fd) == 3
         assert dirfd.count_tree_at(fd, include_dirs=True) == 4
+
+
+def test_fresh_copy_keeps_an_existing_destination(tmp_path):
+    (tmp_path / "source").write_text("new")
+    (tmp_path / "target").write_text("old")
+    with opened(tmp_path) as fd, pytest.raises(FileExistsError):
+        dirfd.copy_file_at(fd, "source", fd, "target")
+    assert (tmp_path / "target").read_text() == "old"
+
+
+def test_copy_staging_collision_leaves_other_file_intact(tmp_path, monkeypatch):
+    (tmp_path / "source").write_text("new")
+    (tmp_path / "target").write_text("old")
+    occupied = tmp_path / ("target." + "01" * 8 + dirfd.TMP_SUFFIX)
+    occupied.write_text("other transfer")
+    random_bytes = iter([b"\x01" * 8, b"\x02" * 8])
+    monkeypatch.setattr(os, "urandom", lambda _length: next(random_bytes))
+
+    with opened(tmp_path) as fd:
+        dirfd.copy_file_at(fd, "source", fd, "target", replace=True)
+    assert occupied.read_text() == "other transfer"
+    assert (tmp_path / "target").read_text() == "new"

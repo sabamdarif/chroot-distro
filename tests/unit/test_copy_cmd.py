@@ -361,6 +361,7 @@ def recorded_ownership(monkeypatch):
     need a second uid to hand them to.
     """
     calls = []
+    monkeypatch.setattr("chroot_distro.dirfd.chown_fd", lambda fd, uid, gid: calls.append((uid, gid)))
     monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: calls.append((uid, gid)))
     monkeypatch.setattr(
         os,
@@ -411,8 +412,8 @@ def test_a_move_onto_a_filesystem_without_ownership_says_so_once(rootfs, tmp_pat
     def refuse(*_args, **_kwargs):
         raise OSError(errno.EPERM, os.strerror(errno.EPERM))
 
-    monkeypatch.setattr(os, "chown", refuse)
-    assert copy("distro:/src", "distro:/dst", move=True, chown="app") == 0
+    monkeypatch.setattr("chroot_distro.dirfd.chown_fd", refuse)
+    assert copy("distro:/src", "distro:/dst", move=True, chown="app") == 1
 
     # vfat holds no ownership, so every entry in the tree refuses; that is one
     # thing worth saying, not one per file.
@@ -430,3 +431,189 @@ def test_an_unknown_chown_name_is_refused_before_anything_is_copied(rootfs, tmp_
     with pytest.raises(ChrootDistroError, match="unknown user 'ghost'"):
         copy(src, "distro:/opt/f.txt", chown="ghost")
     assert not (rootfs / "opt").exists()
+
+
+@pytest.mark.parametrize("command", ["copy", "sync"])
+@pytest.mark.parametrize("invalid_first", [False, True])
+def test_invalid_transfer_spec_takes_precedence_over_busy_lock(tmp_path, monkeypatch, command, invalid_first):
+    import fcntl
+    from argparse import Namespace
+
+    from chroot_distro.commands.copy import command_copy
+    from chroot_distro.commands.sync import command_sync
+    from chroot_distro.exceptions import InvalidNameError
+
+    locks = tmp_path / "locks"
+    locks.mkdir()
+    monkeypatch.setattr("chroot_distro.locking.RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr("chroot_distro.locking.LOCKS_DIR", str(locks))
+    valid, invalid = "a:/source", "z\n\\name:/file\r\\tail"
+    source, destination = (invalid, valid) if invalid_first else (valid, invalid)
+    invoke = command_copy if command == "copy" else command_sync
+
+    with (locks / "a.lock").open("w") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(InvalidNameError) as error:
+            invoke(Namespace(source=source, destination=destination))
+    assert r"'z\n\\name'" in str(error.value)
+    assert r"'/file\r\\tail'" in str(error.value)
+    assert sorted(os.listdir(locks)) == ["a.lock"]
+
+
+def test_move_source_requires_exclusive_lock(rootfs, tmp_path, monkeypatch):
+    from argparse import Namespace
+
+    from chroot_distro.commands.copy import command_copy
+    from chroot_distro.exceptions import LockConflictError
+    from chroot_distro.locking import ContainerLock
+
+    monkeypatch.setattr("chroot_distro.locking.RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr("chroot_distro.locking.LOCKS_DIR", str(tmp_path / "locks"))
+    (rootfs / "source").write_text("payload")
+    args = Namespace(source="distro:/source", destination=str(tmp_path / "dest"), move=True)
+    with ContainerLock("distro", exclusive=False), pytest.raises(LockConflictError):
+        command_copy(args)
+    assert (rootfs / "source").read_text() == "payload"
+    assert not (tmp_path / "dest").exists()
+
+
+@pytest.mark.parametrize("failure", ["write", "publish"])
+def test_failed_cross_device_move_preserves_existing_destination(rootfs, tmp_path, monkeypatch, failure):
+    from chroot_distro import dirfd
+
+    src = tmp_path / "source"
+    src.write_text("new")
+    dest = rootfs / "dest"
+    dest.write_text("old")
+    _refuse_rename_across_devices(monkeypatch)
+
+    def fail(*args, **kwargs):
+        raise OSError(errno.EIO, "injected transfer error")
+
+    if failure == "write":
+        monkeypatch.setattr(dirfd, "copy_data", fail)
+    else:
+        monkeypatch.setattr(os, "replace", fail)
+
+    assert copy(src, "distro:/dest", move=True) == 1
+    assert src.read_text() == "new"
+    assert dest.read_text() == "old"
+    assert list(rootfs.iterdir()) == [dest]
+
+
+def test_cross_device_move_leaves_new_source_entries(rootfs, tmp_path, monkeypatch):
+    from chroot_distro import dirfd
+
+    src = tmp_path / "tree"
+    src.mkdir()
+    (src / "copied").write_text("first")
+    _refuse_rename_across_devices(monkeypatch)
+    real_copy = dirfd.copy_tree_at
+
+    def add_after_copy(*args, **kwargs):
+        real_copy(*args, **kwargs)
+        (src / "new").write_text("uncopied")
+
+    monkeypatch.setattr(dirfd, "copy_tree_at", add_after_copy)
+
+    assert copy(src, "distro:/tree", move=True) == 1
+    assert (src / "copied").read_text() == "first"
+    assert (src / "new").read_text() == "uncopied"
+
+
+def test_cross_device_move_removes_copied_hardlinks(rootfs, tmp_path, monkeypatch):
+    src = tmp_path / "tree"
+    sub = src / "restrictive"
+    sub.mkdir(parents=True)
+    (sub / "one").write_text("payload")
+    os.link(sub / "one", sub / "two")
+    os.chmod(sub, 0o500)
+    _refuse_rename_across_devices(monkeypatch)
+
+    assert copy(src, "distro:/tree", move=True) == 0
+    assert not src.exists()
+    dst = rootfs / "tree" / "restrictive"
+    assert stat.S_IMODE(dst.stat().st_mode) == 0o500
+    assert (dst / "one").read_text() == (dst / "two").read_text() == "payload"
+    assert not os.path.samefile(dst / "one", dst / "two")
+
+
+def test_move_chown_leaves_other_hardlink_untouched(rootfs, tmp_path, monkeypatch):
+    _guest_passwd(rootfs)
+    src = rootfs / "source"
+    src.write_text("payload")
+    outside = tmp_path / "other-link"
+    os.link(src, outside)
+
+    with recorded_ownership(monkeypatch) as calls:
+        assert copy("distro:/source", "distro:/dest", move=True, chown="app") == 1
+    assert calls == []
+    assert os.path.samefile(rootfs / "dest", outside)
+
+
+@pytest.mark.parametrize("command", ["copy", "sync"])
+def test_transfer_between_containers_and_back_to_host(rootfs, tmp_path, monkeypatch, command):
+    from argparse import Namespace
+
+    from chroot_distro.commands.copy import command_copy
+    from chroot_distro.commands.sync import command_sync
+
+    other_root = rootfs.parent.parent / "other" / "rootfs"
+    other_root.mkdir(parents=True)
+    monkeypatch.setattr("chroot_distro.locking.RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setattr("chroot_distro.locking.LOCKS_DIR", str(tmp_path / "locks"))
+    (rootfs / "start").write_text("payload")
+    invoke = command_copy if command == "copy" else command_sync
+    invoke(Namespace(source="distro:/start", destination="other:/middle"))
+    host = tmp_path / "host:result"
+    invoke(Namespace(source="other:/middle", destination=str(host)))
+    assert host.read_text() == "payload"
+
+
+def test_cross_device_move_reports_quarantine_if_original_name_reappears(rootfs, tmp_path, monkeypatch):
+    src = tmp_path / "input"
+    src.write_text("copied")
+    _refuse_rename_across_devices(monkeypatch)
+    replace = os.replace
+
+    def replace_then_modify(source, destination, *, src_dir_fd=None, dst_dir_fd=None):
+        replace(source, destination, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+        if (source, destination) == ("input", "source"):
+            fd = os.open("source", os.O_WRONLY | os.O_TRUNC, dir_fd=dst_dir_fd)
+            with os.fdopen(fd, "w") as retained:
+                retained.write("changed since copy")
+            src.write_text("replacement")
+
+    monkeypatch.setattr(os, "replace", replace_then_modify)
+    with pytest.raises(ChrootDistroError, match="move source remains at") as failed:
+        copy(src, "distro:/dest", move=True)
+    recovery, = tmp_path.glob(".cd-transfer-*/source")
+    assert str(recovery) in str(failed.value)
+    assert recovery.read_text() == "changed since copy"
+    assert src.read_text() == "replacement"
+    assert (rootfs / "dest").read_text() == "copied"
+
+
+def test_copy_refuses_destination_parent_replaced_after_resolution(rootfs, tmp_path, monkeypatch):
+    import importlib
+
+    command = importlib.import_module("chroot_distro.commands.copy")
+    (rootfs / "parent").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    src = tmp_path / "source"
+    src.write_text("payload")
+    real_resolve = command.resolve_container_path
+
+    def resolve(spec, **kwargs):
+        result = real_resolve(spec, **kwargs)
+        if spec == "distro:/parent/leaf":
+            (rootfs / "parent").rename(rootfs / "saved")
+            (rootfs / "parent").symlink_to(outside)
+        return result
+
+    monkeypatch.setattr(command, "resolve_container_path", resolve)
+    with pytest.raises(ChrootDistroError, match="changed while it was being resolved"):
+        copy(src, "distro:/parent/leaf")
+    assert list(outside.iterdir()) == []
+    assert list((rootfs / "saved").iterdir()) == []

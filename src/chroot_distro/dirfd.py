@@ -11,8 +11,10 @@ import errno
 import os
 import shutil
 import stat
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import Any
+
+from chroot_distro.syscalls._libc import chown_fd
 
 _O_RD_DIR = os.O_RDONLY | os.O_DIRECTORY
 
@@ -91,6 +93,18 @@ def _mount_id(fd: int) -> int:
             if field == b"mnt_id" and value.strip().isdigit():
                 return int(value)
     raise OSError(errno.ENOTSUP, "file descriptor mount ID unavailable")
+
+
+def open_entry_at(dir_fd: int, name: str, *, same_mount: bool = False) -> int:
+    """Pin an entry without opening its contents or following a final link."""
+    fd = os.open(name, _O_PATH_ANY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        if same_mount and _mount_id(fd) != _mount_id(dir_fd):
+            raise OSError(errno.EXDEV, "entry is on another mount", name)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def descend_at(
@@ -294,12 +308,44 @@ def _copy_xattrs(src_fd: int, dst_fd: int) -> None:
             os.setxattr(dst_fd, name, os.getxattr(src_fd, name))
 
 
+def unsupported_metadata(dir_fd: int, exc: OSError) -> bool:
+    """Check errors from filesystems that cannot store Unix metadata."""
+    if exc.errno in (errno.ENOSYS, errno.EOPNOTSUPP):
+        return True
+    if exc.errno != errno.EPERM:
+        return False
+    try:
+        mount = str(_mount_id(dir_fd))
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="surrogateescape") as mounts:
+            for entry in mounts:
+                if entry.startswith(mount + " "):
+                    before, _, after = entry.partition(" - ")
+                    fs = after.split(" ", 1)[0]
+                    target = before.split(" ")[4]
+                    return fs in {"vfat", "msdos", "exfat", "sdcardfs"} or (
+                        fs == "fuse" and target.startswith(("/storage/", "/mnt/user/", "/mnt/runtime/"))
+                    )
+    except OSError:
+        pass
+    return False
+
+
+@contextlib.contextmanager
+def _metadata_errors(fd: int, strict: bool):
+    try:
+        yield
+    except OSError as exc:
+        if strict and not unsupported_metadata(fd, exc):
+            raise
+
+
 def copy_metadata(
     src_fd: int,
     dst_fd: int,
     src_st: os.stat_result | None = None,
     *,
     owner: tuple[int, int] | None = None,
+    strict: bool = False,
 ) -> None:
     """Apply src's owner, mode, timestamps and xattrs to the open dst fd.
 
@@ -317,18 +363,17 @@ def copy_metadata(
     of the source's ids. Either half may be -1, which chown(2) reads as "leave
     this one as it is".
 
-    Each step is best effort on its own: a destination filesystem may have no
-    ownership to set (vfat, and so /sdcard) or no xattrs to hold, neither of
-    which is a reason to abandon a transfer that has already written the data.
+    With strict=True unexpected owner, mode and time failures propagate.
+    Extended attributes are best effort on filesystems that lack support.
     """
     if src_st is None:
         src_st = os.fstat(src_fd)
     uid, gid = owner if owner is not None else (src_st.st_uid, src_st.st_gid)
-    with contextlib.suppress(OSError):
+    with _metadata_errors(dst_fd, strict):
         os.fchown(dst_fd, uid, gid)
-    with contextlib.suppress(OSError):
+    with _metadata_errors(dst_fd, strict):
         os.fchmod(dst_fd, stat.S_IMODE(src_st.st_mode))
-    with contextlib.suppress(OSError):
+    with _metadata_errors(dst_fd, strict):
         os.utime(dst_fd, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
     _copy_xattrs(src_fd, dst_fd)
 
@@ -339,6 +384,7 @@ def copy_link_metadata(
     src_st: os.stat_result | None = None,
     *,
     owner: tuple[int, int] | None = None,
+    strict: bool = False,
 ) -> None:
     """Apply src_st's owner and timestamps to a symlink, never following it.
 
@@ -350,10 +396,10 @@ def copy_link_metadata(
     if owner is None and src_st is not None:
         owner = (src_st.st_uid, src_st.st_gid)
     if owner is not None:
-        with contextlib.suppress(OSError, NotImplementedError):
+        with _metadata_errors(dir_fd, strict), contextlib.suppress(NotImplementedError):
             os.chown(name, owner[0], owner[1], dir_fd=dir_fd, follow_symlinks=False)
     if src_st is not None:
-        with contextlib.suppress(OSError, NotImplementedError):
+        with _metadata_errors(dir_fd, strict), contextlib.suppress(NotImplementedError):
             os.utime(
                 name,
                 ns=(src_st.st_atime_ns, src_st.st_mtime_ns),
@@ -538,6 +584,65 @@ def copy_data(src_fd: int, dst_fd: int, src_st: os.stat_result | None = None) ->
         shutil.copyfileobj(fin, fout, _BUFSIZE)
 
 
+def _same_entry_at(dir_fd: int, name: str, original: os.stat_result) -> bool:
+    try:
+        return os.path.samestat(lstat_at(dir_fd, name), original)
+    except FileNotFoundError:
+        return False
+
+
+def publish_entry_at(
+    dir_fd: int, temporary: str, dst_fd: int, name: str, original: os.stat_result
+) -> None:
+    """Publish a verified staged entry through pinned parents."""
+    if not _same_entry_at(dir_fd, temporary, original):
+        raise OSError(errno.ESTALE, "staged entry changed", temporary)
+    os.replace(temporary, name, src_dir_fd=dir_fd, dst_dir_fd=dst_fd)
+    if not _same_entry_at(dst_fd, name, original):
+        raise OSError(errno.ESTALE, "published entry changed", name)
+
+
+def _cleanup_entry(dir_fd: int, name: str, original: os.stat_result) -> None:
+    with contextlib.suppress(OSError):
+        if _same_entry_at(dir_fd, name, original):
+            os.unlink(name, dir_fd=dir_fd)
+
+
+@contextlib.contextmanager
+def scratch_dir_at(dir_fd: int, *, retry_permissions: bool = False) -> Iterator[tuple[str, int]]:
+    """Create a private sibling directory and remove it when empty."""
+    while True:
+        name = f".cd-transfer-{os.urandom(10).hex()}"
+        try:
+            os.mkdir(name, 0o700, dir_fd=dir_fd)
+            break
+        except FileExistsError:
+            continue
+        except PermissionError:
+            if not retry_permissions:
+                raise
+            make_writable(dir_fd)
+            retry_permissions = False
+    fd = opendir_at(dir_fd, name)
+    try:
+        original = os.fstat(fd)
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        yield name, fd
+    finally:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            if _same_entry_at(dir_fd, name, original):
+                os.rmdir(name, dir_fd=dir_fd)
+
+
+def source_version(st: os.stat_result) -> tuple[int, ...]:
+    """Identify a source entry and its state, excluding access time."""
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid, st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
 def copy_file_at(
     src_dir_fd: int,
     src_name: str,
@@ -545,57 +650,57 @@ def copy_file_at(
     dst_name: str,
     *,
     replace: bool = False,
+    replace_other: bool = False,
     owner: tuple[int, int] | None = None,
-) -> None:
-    """Copy one regular file between two pinned directories.
+    stable: bool = False,
+    strict: bool = False,
+    retry_permissions: bool = False,
+) -> os.stat_result:
+    """Copy a regular file and return the stat of the opened source.
 
-    Both ends go through open_regular_at(), so neither a symlink nor a pipe
-    planted at either name is followed, written through, or waited on, and the
-    destination is always a new inode (see open_new_at) so neither is a
-    hardlink.
-
-    Pass replace=True when the destination may already exist, a copy onto a
-    named file. The content then goes to a sibling temp file that is renamed
-    into place, which also makes the write atomic: an interrupted copy leaves
-    the old file rather than a truncated one. The cost is that a hardlinked
-    destination loses its link, the unavoidable price of not being able to tell
-    a guest's planted link from a legitimate one.
-
-    A destination that is anything *but* a regular file is refused rather than
-    replaced: the resolve already followed whatever link stood there, so one
-    standing there now was planted since, and a pipe or a device is not
-    something a copy has any business overwriting silently.
-
-    Mode and times are the open source descriptor's, never a stat the caller
-    took of the name beforehand: a file replaced in between had its new content
-    written out under the old entry's mode.
-
-    Without replace the create is plain O_EXCL, which is all a fresh tree
-    needs; merging into a tree that already exists passes replace=True.
+    Replacement stages a new inode. A fresh copy uses O_EXCL at the destination
+    itself and removes its own partial file if it fails.
     """
-    sfd, sfd_st = open_regular_at(src_dir_fd, src_name, os.O_RDONLY)
+    sfd, sfd_st = open_regular_at(src_dir_fd, src_name, os.O_RDONLY, same_mount=stable)
     try:
-        if replace:
+        if replace and not replace_other:
             try:
-                dst_st: os.stat_result | None = lstat_at(dst_dir_fd, dst_name)
-            except OSError:
-                dst_st = None
-            if dst_st is not None and not stat.S_ISREG(dst_st.st_mode):
-                raise OSError(errno.EEXIST, "destination exists and is not a regular file", dst_name)
-        name = temp_name(dst_name, TMP_SUFFIX) if replace else dst_name
+                dst_st = lstat_at(dst_dir_fd, dst_name)
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISREG(dst_st.st_mode):
+                    raise OSError(errno.EEXIST, "destination exists and is not a regular file", dst_name)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        while True:
+            name = temp_name(dst_name, f".{os.urandom(8).hex()}{TMP_SUFFIX}") if replace else dst_name
+            try:
+                dfd, created = open_regular_at(dst_dir_fd, name, flags, 0o600)
+                break
+            except FileExistsError:
+                if not replace:
+                    raise
+            except PermissionError:
+                if not retry_permissions:
+                    raise
+                make_writable(dst_dir_fd)
+                retry_permissions = False
         try:
-            dfd, _ = open_new_at(dst_dir_fd, name, stat.S_IMODE(sfd_st.st_mode))
-            try:
-                copy_data(sfd, dfd, sfd_st)
-                copy_metadata(sfd, dfd, sfd_st, owner=owner)
-            finally:
-                os.close(dfd)
+            copy_data(sfd, dfd, sfd_st)
+            copy_metadata(sfd, dfd, sfd_st, owner=owner, strict=strict)
+            if stable and (
+                source_version(os.fstat(sfd)) != source_version(sfd_st)
+                or not _same_entry_at(src_dir_fd, src_name, sfd_st)
+            ):
+                raise OSError(errno.ESTALE, "source changed during copy", src_name)
             if replace:
-                os.replace(name, dst_name, src_dir_fd=dst_dir_fd, dst_dir_fd=dst_dir_fd)
+                publish_entry_at(dst_dir_fd, name, dst_dir_fd, dst_name, created)
         except BaseException:
-            if replace:
-                unlink_quietly(dst_dir_fd, name)
+            _cleanup_entry(dst_dir_fd, name, created)
             raise
+        finally:
+            os.close(dfd)
+        return sfd_st
     finally:
         os.close(sfd)
 
@@ -609,26 +714,42 @@ def copy_symlink_at(
     *,
     replace: bool = False,
     owner: tuple[int, int] | None = None,
-) -> None:
-    """Recreate a symlink at the destination, target verbatim.
+    stable: bool = False,
+    retry_permissions: bool = False,
+) -> os.stat_result:
+    """Copy the opened link itself and return its stat."""
+    sfd = open_entry_at(src_dir_fd, src_name, same_mount=stable)
+    try:
+        original = os.fstat(sfd)
+        if not stat.S_ISLNK(original.st_mode) or (src_st is not None and not os.path.samestat(original, src_st)):
+            raise OSError(errno.ESTALE, "source symlink changed", src_name)
+        target = os.readlink("", dir_fd=sfd)
+        def write_link(parent: int, name: str) -> os.stat_result:
+            os.symlink(target, name, dir_fd=parent)
+            created = lstat_at(parent, name)
+            if not stat.S_ISLNK(created.st_mode) or os.readlink(name, dir_fd=parent) != target:
+                raise OSError(errno.ESTALE, "new symlink changed", name)
+            try:
+                copy_link_metadata(parent, name, original, owner=owner, strict=True)
+                if stable and source_version(lstat_at(src_dir_fd, src_name)) != source_version(original):
+                    raise OSError(errno.ESTALE, "source symlink changed during copy", src_name)
+            except BaseException:
+                _cleanup_entry(parent, name, created)
+                raise
+            return created
 
-    Pass replace=True when the destination name may already be taken:
-    symlink(2) has no O_TRUNC and would only report EEXIST. The old name is
-    unlinked first, which removes a *name* and never writes through what it
-    held, so a hardlink to a file outside the container is not touched either.
-    A directory standing there is left for the unlink to refuse, since emptying
-    one is not this call's decision to make.
-    """
-    target = os.readlink(src_name, dir_fd=src_dir_fd)
-    if replace:
-        try:
-            os.symlink(target, dst_name, dir_fd=dst_dir_fd)
-        except FileExistsError:
-            os.unlink(dst_name, dir_fd=dst_dir_fd)
-            os.symlink(target, dst_name, dir_fd=dst_dir_fd)
-    else:
-        os.symlink(target, dst_name, dir_fd=dst_dir_fd)
-    copy_link_metadata(dst_dir_fd, dst_name, src_st, owner=owner)
+        if replace:
+            with scratch_dir_at(dst_dir_fd, retry_permissions=retry_permissions) as (_temporary, parent):
+                created = write_link(parent, "link")
+                try:
+                    publish_entry_at(parent, "link", dst_dir_fd, dst_name, created)
+                finally:
+                    _cleanup_entry(parent, "link", created)
+        else:
+            write_link(dst_dir_fd, dst_name)
+        return original
+    finally:
+        os.close(sfd)
 
 
 def close_frames(stack: list[_Frame]) -> None:
@@ -842,6 +963,7 @@ def copy_tree_at(
     rel: str = "",
     merge: bool = False,
     owner: tuple[int, int] | None = None,
+    inventory: dict[str, os.stat_result] | None = None,
     on_entry: _OnEntry | None = None,
     on_skip: _OnEntry | None = None,
     on_error: _OnError | None = None,
@@ -857,9 +979,8 @@ def copy_tree_at(
     rather than refused, which is what `cp -a` does and what a second run of the
     same copy needs: a directory already there is descended into instead of
     ending the entry on mkdir's EEXIST, a file is replaced through the
-    temp-and-rename path (see copy_file_at), and a symlink is unlinked and
-    recreated. A destination whose *type* disagrees with the source's is still
-    refused and reported. Without merge every create is exclusive, which is what
+    temp-and-rename path (see copy_file_at), and a symlink is staged and replaced.
+    Without merge every create is exclusive, which is what
     a move's cross-device fallback wants: rename(2) would not have overwritten a
     populated directory either.
 
@@ -888,6 +1009,12 @@ def copy_tree_at(
     contents are in; the caller's frame carries None for it and owns its own fds
     (see close_frames).
     """
+    root_destination = os.fstat(dst_dir_fd)
+    root_source = os.fstat(src_dir_fd)
+    if os.path.samestat(root_source, root_destination):
+        raise OSError(errno.EINVAL, "source and destination are the same directory")
+    if inventory is not None:
+        inventory[rel] = root_source
     stack: list[_Frame] = [[src_dir_fd, dst_dir_fd, rel, None, None, False]]
     levels = Levels(stack)
     try:
@@ -904,11 +1031,17 @@ def copy_tree_at(
                     pending = frame[3] = []
                 pending.reverse()
             if not pending:
-                levels.pop()
-                if owned:
-                    try:
-                        copy_metadata(src_fd, dst_fd, dir_st, owner=owner)
-                    finally:
+                try:
+                    levels.pop()
+                    if owned:
+                        try:
+                            copy_metadata(src_fd, dst_fd, dir_st, owner=owner, strict=True)
+                        except OSError as exc:
+                            if on_error is None:
+                                raise
+                            on_error(cur, exc)
+                finally:
+                    if owned:
                         os.close(dst_fd)
                         os.close(src_fd)
                 continue
@@ -919,12 +1052,23 @@ def copy_tree_at(
             try:
                 src_st = lstat_at(src_fd, name)
                 mode = src_st.st_mode
+                if inventory is not None:
+                    pin = open_entry_at(src_fd, name, same_mount=True)
+                    try:
+                        if not os.path.samestat(os.fstat(pin), src_st):
+                            raise OSError(errno.ESTALE, "source changed during copy", name)
+                    finally:
+                        os.close(pin)
 
                 if stat.S_ISLNK(mode):
-                    copy_symlink_at(src_fd, name, dst_fd, name, src_st, replace=merge, owner=owner)
+                    copied = copy_symlink_at(src_fd, name, dst_fd, name, src_st, replace=merge, owner=owner, stable=inventory is not None)
+                    if inventory is not None:
+                        inventory[child] = copied
                     if on_entry:
                         on_entry(child)
                 elif stat.S_ISDIR(mode):
+                    if os.path.samestat(src_st, root_destination):
+                        raise OSError(errno.EINVAL, "source directory aliases the destination", name)
                     fresh = True
                     try:
                         os.mkdir(name, 0o700, dir_fd=dst_fd)
@@ -934,11 +1078,21 @@ def copy_tree_at(
                         fresh = False
                     sub_src = opendir_at(src_fd, name)
                     levels.push([sub_src, None, child, None, src_st, True])
+                    opened = os.fstat(sub_src)
+                    if not os.path.samestat(opened, src_st) or (inventory is not None and _mount_id(sub_src) != _mount_id(src_fd)):
+                        raise OSError(errno.ESTALE, "source directory changed during copy", name)
+                    if inventory is not None:
+                        inventory[child] = opened
                     sub_dst = stack[-1][1] = opendir_at(dst_fd, name)
+                    destination = os.fstat(sub_dst)
+                    if os.path.samestat(opened, destination) or os.path.samestat(root_source, destination):
+                        raise OSError(errno.EINVAL, "destination directory aliases the source", name)
                     if not fresh:
                         make_writable(sub_dst)
                 elif stat.S_ISREG(mode):
-                    copy_file_at(src_fd, name, dst_fd, name, replace=merge, owner=owner)
+                    copied = copy_file_at(src_fd, name, dst_fd, name, replace=merge, owner=owner, stable=inventory is not None, strict=True)
+                    if inventory is not None:
+                        inventory[child] = copied
                     if on_entry:
                         on_entry(child)
                 elif on_skip:
@@ -954,51 +1108,47 @@ def copy_tree_at(
         raise
 
 
-def _chown_reporting(dir_fd: int, name: str, rel: str, uid: int, gid: int, on_error: _OnError | None) -> None:
-    """lchown one entry, handing a refusal to *on_error* if there is one."""
-    try:
-        os.chown(name, uid, gid, dir_fd=dir_fd, follow_symlinks=False)
-    except OSError as exc:
-        if on_error is None:
-            raise
-        on_error(rel, exc)
-
-
 def chown_tree_at(
     dir_fd: int,
     name: str,
     owner: tuple[int, int],
     *,
+    expected_root: os.stat_result | None = None,
     on_error: _OnError | None = None,
 ) -> None:
-    """Set *owner* on *name* and everything below it.
-
-    What `--chown` needs after a move rename(2) carried out by itself: the
-    entries keep their inodes, and with them the ids they had on the source side,
-    so the only way the flag can reach them is a walk of its own afterwards.
-
-    Every id is set with lchown(2), so a symlink is given the owner rather than
-    whatever it points at, and each level is descended through opendir_at, which
-    refuses a symlink outright: the walk cannot leave the tree it was handed.
-    The descent is an explicit stack for the reason copy_tree_at's is: how deep
-    the tree goes is not this code's decision.
-
-    on_error(rel, exc) is called for an entry that would not take the owner,
-    which is then stepped over; without one the exception stands. rel names the
-    entry relative to *name*, "" for the root itself.
-
-    Frame layout: [fd, None, rel, pending names, owned].
-    """
+    """Set ownership on pinned entries without crossing mounts or hardlinks."""
     uid, gid = owner
-    _chown_reporting(dir_fd, name, "", uid, gid, on_error)
-    try:
-        if not stat.S_ISDIR(lstat_at(dir_fd, name).st_mode):
-            return
-        root_fd = opendir_at(dir_fd, name)
-    except OSError as exc:
+
+    def report(rel: str, exc: OSError) -> None:
         if on_error is None:
-            raise
-        on_error("", exc)
+            raise exc
+        on_error(rel, exc)
+
+    def visit(parent: int, leaf: str, rel: str, expected: os.stat_result | None = None) -> int | None:
+        try:
+            pin = open_entry_at(parent, leaf, same_mount=True)
+            try:
+                current = os.fstat(pin)
+                if expected is not None and not os.path.samestat(expected, current):
+                    raise OSError(errno.ESTALE, "moved entry changed", leaf)
+                is_dir = stat.S_ISDIR(current.st_mode)
+                if not is_dir and current.st_nlink != 1:
+                    raise OSError(errno.EMLINK, "refusing to chown a hardlinked entry", leaf)
+                try:
+                    chown_fd(pin, uid, gid)
+                except OSError as exc:
+                    if not is_dir:
+                        raise
+                    report(rel, exc)
+                return reopen(pin) if is_dir else None
+            finally:
+                os.close(pin)
+        except OSError as exc:
+            report(rel, exc)
+            return None
+
+    root_fd = visit(dir_fd, name, "", expected_root)
+    if root_fd is None:
         return
 
     stack: list[_Frame] = [[root_fd, None, "", None, True]]
@@ -1011,33 +1161,23 @@ def chown_tree_at(
                 try:
                     pending = frame[3] = listdir_at(fd)
                 except OSError as exc:
-                    if on_error is None:
-                        raise
-                    on_error(cur, exc)
+                    report(cur, exc)
                     pending = frame[3] = []
-                pending.reverse()
             if not pending:
-                levels.pop()
-                if owned:
-                    os.close(fd)
+                try:
+                    levels.pop()
+                finally:
+                    if owned:
+                        os.close(fd)
                 continue
 
             child = pending.pop()
             child_rel = f"{cur}/{child}" if cur else child
-            _chown_reporting(fd, child, child_rel, uid, gid, on_error)
-            try:
-                if not stat.S_ISDIR(lstat_at(fd, child).st_mode):
-                    continue
-                sub = opendir_at(fd, child)
-            except OSError as exc:
-                if on_error is None:
-                    raise
-                on_error(child_rel, exc)
-                continue
-            levels.push([sub, None, child_rel, None, True])
-    except BaseException:
+            sub = visit(fd, child, child_rel)
+            if sub is not None:
+                levels.push([sub, None, child_rel, None, True])
+    finally:
         close_frames(stack)
-        raise
 
 
 def _unlink_at(dir_fd: int, name: str, is_dir: bool, force: bool) -> None:
@@ -1110,6 +1250,7 @@ def rmtree_at(
     name: str,
     *,
     force: bool = False,
+    same_mount: bool = False,
     on_error: _OnError | None = None,
     on_remove: _OnEntry | None = None,
 ) -> bool:
@@ -1142,8 +1283,34 @@ def rmtree_at(
     descriptors, so a copy of one made on the way down would name a closed fd,
     or, once the number is reused, some other file entirely.
     """
+    def checked_stat(parent: int, entry: str) -> os.stat_result:
+        if not same_mount:
+            return lstat_at(parent, entry)
+        fd = open_entry_at(parent, entry, same_mount=True)
+        try:
+            return os.fstat(fd)
+        finally:
+            os.close(fd)
+
+    def checked_open(parent: int, entry: str, st: os.stat_result) -> int:
+        if not same_mount:
+            return _opendir_for_removal(parent, entry, st, force)
+        pin = open_entry_at(parent, entry, same_mount=True)
+        try:
+            if not os.path.samestat(os.fstat(pin), st):
+                raise OSError(errno.ESTALE, "directory changed during removal", entry)
+            try:
+                return reopen(pin)
+            except PermissionError:
+                if not force:
+                    raise
+                make_writable(pin)
+                return reopen(pin)
+        finally:
+            os.close(pin)
+
     try:
-        st = lstat_at(dir_fd, name)
+        st = checked_stat(dir_fd, name)
     except FileNotFoundError:
         return True
     except OSError as exc:
@@ -1154,7 +1321,7 @@ def rmtree_at(
         return _unlink_reporting(dir_fd, name, "", force, on_error, on_remove)
 
     try:
-        root_fd = _opendir_for_removal(dir_fd, name, st, force)
+        root_fd = checked_open(dir_fd, name, st)
     except OSError as exc:
         _removal_failed("", exc, on_error)
         return False
@@ -1176,6 +1343,7 @@ def rmtree_at(
                 frame[4] = pending
 
             if not pending:
+                expected_dir = os.fstat(fd) if same_mount else None
                 try:
                     try:
                         levels.pop()
@@ -1189,6 +1357,8 @@ def rmtree_at(
                 parent_fd = stack[-1][0] if stack else dir_fd
                 if frame[5]:
                     try:
+                        if expected_dir is not None and not _same_entry_at(parent_fd, entry, expected_dir):
+                            raise OSError(errno.ESTALE, "directory changed during removal", entry)
                         _unlink_at(parent_fd, entry, True, force)
                     except OSError as exc:
                         _removal_failed(rel, exc, on_error)
@@ -1205,7 +1375,7 @@ def rmtree_at(
             child = pending.pop()
             child_rel = f"{rel}/{child}" if rel else child
             try:
-                child_st = lstat_at(fd, child)
+                child_st = checked_stat(fd, child)
             except FileNotFoundError:
                 continue
             except OSError as exc:
@@ -1219,7 +1389,7 @@ def rmtree_at(
                 continue
 
             try:
-                sub = _opendir_for_removal(fd, child, child_st, force)
+                sub = checked_open(fd, child, child_st)
             except OSError as exc:
                 _removal_failed(child_rel, exc, on_error)
                 frame[5] = False

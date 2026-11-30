@@ -1,25 +1,15 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2025-2026 Md Arif
-"""Copy and move files between host paths and installed containers.
+"""Copy and move files between pinned host and container endpoints.
 
-Endpoints are `[container:]path` specs. A recursive copy recreates a directory
-tree the way `cp -a` does (numeric ownership, modes and timestamps carried
-across, symlinks preserved as symlinks, a sparsely stored file written back
-sparsely, hardlinks turned into independent copies), and it
-merges into a destination tree that is already there, so running the same copy
-twice updates it instead of stopping on the first mkdir's EEXIST. `--move` keeps
-rename(2)'s rule instead and refuses a populated destination directory.
-
-Every filesystem call goes through a descriptor pinned by `paths.pin_path`, so
-no component of either endpoint is resolved a second time and a symlink planted
-mid-transfer cannot redirect a write out of the container. An entry that cannot
-be read is reported and stepped over rather than ending the transfer, which is
-`cp -r`'s behaviour; the command then exits non-zero, and `--move` leaves the
-source in place because the copy it would be deleting is incomplete, including
-when the only thing missing is a device, FIFO or socket, which no tree this
-module writes carries across.
+Recursive copy merges directory trees. It preserves symlink targets and
+creates independent copies of hardlinks. Special entries are reported and
+left out. A move uses rename when possible and stages a complete copy before
+replacing the destination across filesystems. Source removal requires a
+matching inventory and stays on its original mount.
 """
 
+import contextlib
 import errno
 import os
 import stat
@@ -28,14 +18,17 @@ from contextlib import ExitStack
 
 from chroot_distro import dirfd
 from chroot_distro.helpers.owner import resolve_owner
+from chroot_distro.helpers.transfer import discard_moved_source
 from chroot_distro.message import crit_error, log_error, log_info, quote_path, warn
 from chroot_distro.paths import (
     PinnedPath,
     container_locks_for_spec_pair,
     pin_path,
+    refuse_pinned_overlap,
     refuse_src_dest_overlap,
     resolve_container_child,
     resolve_container_path,
+    resolved_path_is_dir,
 )
 from chroot_distro.progress import clear_bar, draw_count_bar, progress_active
 
@@ -50,7 +43,7 @@ def command_copy(args) -> None:
     chown = getattr(args, "chown", None)
 
     with ExitStack() as stack:
-        for lock in container_locks_for_spec_pair(src, dest, command="copy"):
+        for lock in container_locks_for_spec_pair(src, dest, command="copy", move=move_mode):
             stack.enter_context(lock)
         _do_copy(src, dest, verbose, move_mode, recursive, chown)
 
@@ -63,36 +56,9 @@ def _copy_tree_pinned(
     *,
     merge: bool = False,
     owner: tuple[int, int] | None = None,
+    inventory: dict[str, os.stat_result] | None = None,
 ) -> tuple[int, int]:
-    """Recreate the source directory under the destination, fd by fd.
-
-    Replaces shutil.copytree(symlinks=True). copytree walks by path, so every
-    directory it creates and descends into is addressed by name and can be
-    swapped for a symlink mid-transfer; carrying the fds down the walk removes
-    that entirely.
-
-    Returns (failures, skipped): entries that could not be copied, and
-    device/FIFO/socket entries deliberately left out. Both are reported one by
-    one and stepped over rather than ending the transfer (see
-    dirfd.copy_tree_at), so the caller has to ask: `--move` in particular must
-    remove nothing when either count is non-zero, since the source then holds
-    the only copy of whatever did not make it across.
-
-    merge=True lets the walk write into a destination tree that already exists.
-    `--move`'s cross-device fallback leaves it off so that it refuses a
-    populated destination directory, which is what the rename(2) it stands in
-    for would have done. Without merge the mkdir declines to create over
-    anything already at the name, a planted symlink included.
-
-    The destination directory is created writable and sealed with the source's
-    mode once its contents are in, since mkdir's mode is masked by the umask and
-    a source directory that is not writable itself (0555 and friends) would
-    otherwise reject its own contents. The fd-relative calls know only the leaf
-    name, so failures naming the destination are re-raised carrying
-    *dest_display*; a failure to *read* is named on the source side instead,
-    because pointing at a destination that was never written reads as the wrong
-    fault.
-    """
+    """Copy a directory tree and report the failed and skipped entries."""
     failures = [0]
     skipped = [0]
     src_fd = dirfd.reopen(src_pin.dir_fd, src_pin.leaf)
@@ -143,11 +109,12 @@ def _copy_tree_pinned(
                 dst_fd,
                 merge=merge,
                 owner=owner,
+                inventory=inventory,
                 on_entry=on_entry,
                 on_skip=on_skip,
                 on_error=on_error,
             )
-            dirfd.copy_metadata(src_fd, dst_fd, src_st, owner=owner)
+            dirfd.copy_metadata(src_fd, dst_fd, src_st, owner=owner, strict=True)
         finally:
             clear_bar()
             os.close(dst_fd)
@@ -156,27 +123,54 @@ def _copy_tree_pinned(
     return failures[0], skipped[0]
 
 
-def _apply_owner_after_rename(dest_pin: PinnedPath, owner: tuple[int, int]) -> None:
-    """Give the moved entry the requested owner, reporting a refusal once.
-
-    A rename keeps the inodes and the ids they came with, so `--chown` has to
-    walk the destination afterwards. A filesystem that holds no ownership (vfat,
-    and so /sdcard) refuses every entry in the tree, which is worth saying once
-    and not once per file.
-    """
+def _apply_owner_after_rename(dest_pin: PinnedPath, owner: tuple[int, int], source: os.stat_result) -> int:
+    """Set ownership on the verified renamed entries and report refusals."""
     refused: list[OSError] = []
     dirfd.chown_tree_at(
         dest_pin.dir_fd,
         dest_pin.leaf,
         owner,
+        expected_root=source,
         on_error=lambda _rel, exc: refused.append(exc),
     )
     if refused:
         plural = "entry" if len(refused) == 1 else "entries"
         warn(
             f"moved, but {len(refused)} {plural} under '{quote_path(str(dest_pin))}' "
-            f"would not take the requested owner: {quote_path(refused[0].strerror or str(refused[0]))}."
+            f"would not take the requested owner ({quote_path(refused[0].strerror or str(refused[0]))})."
         )
+    return len(refused)
+
+
+def _move_across_devices(
+    src: PinnedPath, dest: PinnedPath, source: os.stat_result, verbose: bool, owner: tuple[int, int] | None
+) -> int:
+    inventory: dict[str, os.stat_result] = {}
+    with dirfd.scratch_dir_at(dest.dir_fd) as (_temporary, fd):
+        stage = PinnedPath(str(dest), fd, "transfer")
+        try:
+            if stat.S_ISDIR(source.st_mode):
+                failures, skipped = _copy_tree_pinned(src, stage, verbose, str(dest), owner=owner, inventory=inventory)
+                if failures or skipped:
+                    log_error("Source left in place because the copy did not complete.")
+                    return failures + skipped
+            elif stat.S_ISLNK(source.st_mode):
+                inventory[""] = dirfd.copy_symlink_at(
+                    src.dir_fd, src.leaf, fd, stage.leaf, source, owner=owner, stable=True
+                )
+            else:
+                inventory[""] = dirfd.copy_file_at(
+                    src.dir_fd, src.leaf, fd, stage.leaf, owner=owner, stable=True, strict=True
+                )
+            if dirfd.source_version(inventory[""]) != dirfd.source_version(source):
+                raise OSError(errno.ESTALE, "source changed during cross-device move", src.leaf)
+            dirfd.publish_entry_at(fd, stage.leaf, dest.dir_fd, dest.leaf, stage.stat())
+        finally:
+            with contextlib.suppress(OSError):
+                dirfd.rmtree_at(fd, stage.leaf, force=True, same_mount=True)
+
+    discard_moved_source(src, inventory)
+    return 0
 
 
 def _move_pinned(
@@ -185,142 +179,66 @@ def _move_pinned(
     verbose: bool = False,
     owner: tuple[int, int] | None = None,
 ) -> int:
-    """Move via renameat, falling back to copy+remove across devices.
-
-    rename(2) replaces a symlink sitting at the destination rather than
-    following it, and both ends are named relative to a pinned fd, so the fast
-    path needs no further protection.
-
-    Across devices the move becomes copy + remove. The entry's type comes from
-    the pinned fd rather than the caller's earlier path probe, so a symlink is
-    recognised as one and recreated verbatim, never followed. Off the fast path
-    the destination name also has to be cleared by hand: writing into a name
-    that is still there could go through a hardlink to a file outside the
-    container, and os.symlink() would simply refuse with EEXIST. A directory
-    source is left to _copy_tree_pinned, whose mkdir declines to overwrite
-    anything, as rename(2) declines a non-empty or non-directory target.
-
-    `--chown` reaches the fast path through _apply_owner_after_rename, since a
-    rename writes nothing and so has no moment at which an owner could be set;
-    the fallback carries the pair into the copy calls like any other transfer.
-
-    Returns the number of entries the fallback did not carry across. Nothing is
-    removed from the source when that is non-zero: a move whose copy half
-    skipped an entry would otherwise delete the only copy of it. Entries skipped
-    *by design* count here too: a device, FIFO or socket is left out of every
-    tree this module writes, which is a warning during a copy but silent data
-    loss during a move, and on Termux the common move (a rootfs onto /sdcard) is
-    exactly the cross-device one.
-    """
+    """Rename on the same mount or publish a complete copy before source removal."""
+    if not src_pin.leaf:
+        raise OSError(errno.EINVAL, "cannot move the root of the selected filesystem")
+    pin = dirfd.open_entry_at(src_pin.dir_fd, src_pin.leaf, same_mount=True)
     try:
-        os.rename(src_pin.leaf, dest_pin.leaf, src_dir_fd=src_pin.dir_fd, dst_dir_fd=dest_pin.dir_fd)
-    except OSError as exc:
-        if exc.errno != errno.EXDEV:
-            raise
-    else:
-        if owner is not None:
-            _apply_owner_after_rename(dest_pin, owner)
-        return 0
-
-    src_st = dirfd.lstat_at(src_pin.dir_fd, src_pin.leaf)
-
-    if not stat.S_ISDIR(src_st.st_mode):
-        dirfd.unlink_quietly(dest_pin.dir_fd, dest_pin.leaf)
-
-    if stat.S_ISLNK(src_st.st_mode):
-        dirfd.copy_symlink_at(src_pin.dir_fd, src_pin.leaf, dest_pin.dir_fd, dest_pin.leaf, src_st, owner=owner)
-        os.unlink(src_pin.leaf, dir_fd=src_pin.dir_fd)
-    elif stat.S_ISDIR(src_st.st_mode):
-        failures, skipped = _copy_tree_pinned(src_pin, dest_pin, verbose, str(dest_pin), owner=owner)
-        if failures or skipped:
-            log_error("Source left in place: the copy did not complete.")
-            return failures + skipped
-        dirfd.rmtree_at(src_pin.dir_fd, src_pin.leaf, force=True)
-    else:
-        dirfd.copy_file_at(src_pin.dir_fd, src_pin.leaf, dest_pin.dir_fd, dest_pin.leaf, owner=owner)
-        os.unlink(src_pin.leaf, dir_fd=src_pin.dir_fd)
-    return 0
+        source = os.fstat(pin)
+        if not (stat.S_ISREG(source.st_mode) or stat.S_ISDIR(source.st_mode) or stat.S_ISLNK(source.st_mode)):
+            raise OSError(errno.EINVAL, "source is not a regular file, directory or symlink", src_pin.leaf)
+        try:
+            os.rename(src_pin.leaf, dest_pin.leaf, src_dir_fd=src_pin.dir_fd, dst_dir_fd=dest_pin.dir_fd)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+        else:
+            if not os.path.samestat(source, dest_pin.stat()):
+                raise OSError(errno.ESTALE, "source changed during rename", src_pin.leaf)
+            return _apply_owner_after_rename(dest_pin, owner, source) if owner is not None else 0
+        return _move_across_devices(src_pin, dest_pin, source, verbose, owner)
+    finally:
+        os.close(pin)
 
 
 def _do_copy(src: str, dest: str, verbose: bool, move_mode: bool, recursive: bool, chown: str | None = None) -> None:
-    """Resolve both endpoints, pin them, and run the copy or the move.
-
-    A move acts on the entries themselves, so neither final component is
-    dereferenced: rename(2) moves a symlink rather than what it points at, and
-    replaces one sitting at the destination rather than writing through it, which
-    is what mv does. A plain copy keeps cp's semantics and follows both. For the
-    same reason the existence probe is lexists() in move mode (a dangling
-    symlink is a perfectly good thing to move), and the readability probe is
-    skipped for a symlink source, since nothing reads it and testing the target
-    would reject a dangling or unreadable one for no reason.
-
-    A device, FIFO or socket named as the source is refused here for a clear
-    message; dirfd.open_regular_at() refuses it again on the pinned fd, which is
-    what covers one planted after this check and what keeps the open from
-    blocking on a pipe with no writer. Whether the source is a directory comes
-    from that same lstat rather than os.path.isdir(), which in move mode would
-    resolve a *container* link against the host filesystem.
-
-    Anything copied or moved onto an existing directory lands inside it, as cp
-    and mv both do. The source's base name is appended through the resolver
-    rather than joined on, because it is a path component inside the container
-    like any other and may itself be a symlink; mv moves inside the directory a
-    destination *link* points at while leaving the link in place, so the question
-    is asked of the target while dest_path keeps the name rename(2) acts on. Once
-    both ends are final, the earliest point at which a planted symlink can no
-    longer hide that they overlap, the overlap guard runs.
-
-    Both endpoints are then pinned and the filesystem is addressed only through
-    the pinned fds. The destination's missing parents are created by that same
-    walk (create=True); making them by path first would write through a symlink
-    planted after the resolve, before the pin could refuse.
-    """
+    """Resolve endpoints, then inspect and use them through their pins."""
     src_path = resolve_container_path(src, deref_leaf=not move_mode)
     dest_path = resolve_container_path(dest, deref_leaf=not move_mode)
     owner = resolve_owner(chown, dest) if chown else None
-
-    if not (os.path.lexists(src_path) if move_mode else os.path.exists(src_path)):
-        crit_error(f"cannot copy '{src}' because the path does not exist.")
-        sys.exit(1)
-
-    try:
-        src_mode = os.lstat(src_path).st_mode
-    except OSError as exc:
-        crit_error(f"cannot copy '{src}': {exc.strerror}.")
-        sys.exit(1)
-
-    if not (stat.S_ISREG(src_mode) or stat.S_ISDIR(src_mode) or stat.S_ISLNK(src_mode)):
-        crit_error(f"cannot copy '{src}': not a regular file or directory.")
-        sys.exit(1)
-
-    if not stat.S_ISLNK(src_mode) and not os.access(src_path, os.R_OK):
-        crit_error(f"source path '{quote_path(src_path)}' is not readable.")
-        sys.exit(1)
-
-    src_is_dir = stat.S_ISDIR(src_mode)
-    if src_is_dir and not recursive and not move_mode:
-        crit_error("source path is a directory. Use option '--recursive' to copy directories.")
-        sys.exit(1)
-
-    dest_target = resolve_container_path(dest) if move_mode else dest_path
-    if os.path.isdir(dest_target):
-        dest_path = resolve_container_child(dest, dest_target, os.path.basename(src_path), deref_leaf=not move_mode)
-
-    refuse_src_dest_overlap(src, src_path, dest, dest_path, deref_leaf=not move_mode)
-
-    log_info(f"Source: '{quote_path(src_path)}'")
-    log_info(f"Destination: '{quote_path(dest_path)}'")
-
-    dest_dir = os.path.dirname(dest_path)
-    if not os.path.isdir(dest_dir):
-        log_info(f"Creating directory '{quote_path(dest_dir)}'...")
 
     failures = 0
     try:
         with ExitStack() as pins:
             src_pin = pins.enter_context(pin_path(src, src_path))
-            dest_pin = pins.enter_context(pin_path(dest, dest_path, create=True))
+            try:
+                src_mode = src_pin.stat().st_mode
+            except FileNotFoundError:
+                crit_error(f"cannot copy '{quote_path(src)}' because the path does not exist.")
+                sys.exit(1)
+            link = stat.S_ISLNK(src_mode) and move_mode
+            src_is_dir = stat.S_ISDIR(src_mode)
+            if not (stat.S_ISREG(src_mode) or src_is_dir or link):
+                crit_error(f"cannot copy '{quote_path(src)}': not a regular file or directory.")
+                sys.exit(1)
+            if not link and not os.access(
+                src_pin.leaf or os.curdir, os.R_OK, dir_fd=src_pin.dir_fd, follow_symlinks=False
+            ):
+                crit_error(f"source path '{quote_path(src_path)}' is not readable.")
+                sys.exit(1)
+            if src_is_dir and not recursive and not move_mode:
+                crit_error("source path is a directory. Use option '--recursive' to copy directories.")
+                sys.exit(1)
 
+            dest_target = resolve_container_path(dest) if move_mode else dest_path
+            if resolved_path_is_dir(dest, dest_target):
+                dest_path = resolve_container_child(dest, dest_target, os.path.basename(src_path), deref_leaf=not move_mode)
+            refuse_src_dest_overlap(src, src_path, dest, dest_path, deref_leaf=not move_mode)
+            dest_pin = pins.enter_context(pin_path(dest, dest_path, create=True))
+            refuse_pinned_overlap(src_pin, dest_pin)
+
+            log_info(f"Source: '{quote_path(src_path)}'")
+            log_info(f"Destination: '{quote_path(dest_path)}'")
             if move_mode:
                 log_info("Moving files...")
                 if verbose:
@@ -334,7 +252,7 @@ def _do_copy(src: str, dest: str, verbose: bool, move_mode: bool, recursive: boo
                 if verbose:
                     log_info(f"Copying: '{quote_path(src_path)}' -> '{quote_path(dest_path)}'")
                 dirfd.copy_file_at(
-                    src_pin.dir_fd, src_pin.leaf, dest_pin.dir_fd, dest_pin.leaf, replace=True, owner=owner
+                    src_pin.dir_fd, src_pin.leaf, dest_pin.dir_fd, dest_pin.leaf, replace=True, owner=owner, strict=True
                 )
     except KeyboardInterrupt:
         clear_bar()
@@ -347,7 +265,10 @@ def _do_copy(src: str, dest: str, verbose: bool, move_mode: bool, recursive: boo
 
     if failures:
         plural = "entry" if failures == 1 else "entries"
-        crit_error(f"{failures} {plural} could not be copied.")
+        if move_mode:
+            crit_error(f"The move did not complete for {failures} {plural}.")
+        else:
+            crit_error(f"{failures} {plural} could not be copied.")
         sys.exit(1)
 
     log_info("Finished copying files.")

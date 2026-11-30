@@ -190,6 +190,16 @@ def container_from_spec(spec: str) -> str | None:
     return head
 
 
+def _validated_spec_name(spec: str) -> str | None:
+    name = container_from_spec(spec)
+    if name is not None and not is_valid_name(name):
+        guest_path = spec.partition(":")[2]
+        raise InvalidNameError(
+            f"invalid container name '{quote_path(name)}' for guest path '{quote_path(guest_path)}'."
+        )
+    return name
+
+
 _MAX_SYMLINK_HOPS = 40
 
 
@@ -261,8 +271,10 @@ def _host_path(path: str, deref_leaf: bool) -> str:
     """
     if deref_leaf:
         return os.path.realpath(path)
-    parent = os.path.dirname(path) or os.sep
-    return os.path.join(os.path.realpath(parent), os.path.basename(path))
+    parent, leaf = os.path.split(path.rstrip(os.sep) or os.sep)
+    if not leaf or leaf in (os.curdir, os.pardir):
+        return os.path.realpath(path)
+    return os.path.join(os.path.realpath(parent or os.curdir), leaf)
 
 
 def _walk_spec(rootfs: str, rel_path: str, spec: str, deref_leaf: bool) -> str:
@@ -406,13 +418,11 @@ def resolve_container_path(spec: str, *, deref_leaf: bool = True) -> str:
     A host path is resolved to the same depth (see _host_path), so both sides of
     a transfer name the entry that will really be touched.
     """
-    name = container_from_spec(spec)
+    name = _validated_spec_name(spec)
     if name is None:
-        return _host_path(os.path.abspath(spec), deref_leaf)
+        return _host_path(spec, deref_leaf)
 
     rel_path = spec.partition(":")[2]
-    if not is_valid_name(name):
-        raise InvalidNameError(f"invalid container name '{name}' in spec '{spec}'.")
     rootfs = os.path.normpath(container_rootfs(name))
     if not container_is_installed(name):
         raise ContainerNotFoundError(f"container '{name}' does not exist.")
@@ -550,9 +560,57 @@ class PinnedPath:
     def __str__(self) -> str:
         return self.path
 
+    def stat(self) -> os.stat_result:
+        """Stat the pinned name without following a replacement link."""
+        return dirfd.lstat_at(self.dir_fd, self.leaf) if self.leaf else os.fstat(self.dir_fd)
+
 
 class _RefusedError(OSError):
     """A walk component is a symlink now, and was not at resolve time."""
+
+
+class _MissingPinPathError(ChrootDistroError):
+    """An endpoint parent disappeared or has yet to be created."""
+
+
+def resolved_path_is_dir(spec: str, path: str) -> bool:
+    """Identify an existing directory through a guarded parent descriptor."""
+    try:
+        with pin_path(spec, path) as pin:
+            return stat.S_ISDIR(pin.stat().st_mode)
+    except (FileNotFoundError, _MissingPinPathError):
+        return False
+
+
+def _has_ancestor(fd: int, expected: os.stat_result) -> bool:
+    current = os.dup(fd)
+    try:
+        while True:
+            here = os.fstat(current)
+            if os.path.samestat(here, expected):
+                return True
+            parent = os.open(os.pardir, _O_DIR | os.O_NOFOLLOW, dir_fd=current)
+            os.close(current)
+            current = parent
+            if os.path.samestat(here, os.fstat(current)):
+                return False
+    finally:
+        os.close(current)
+
+
+def refuse_pinned_overlap(src: PinnedPath, dest: PinnedPath, *, pruning: bool = False) -> None:
+    """Refuse overlapping pinned endpoints, including aliased ancestors."""
+    source = src.stat()
+    try:
+        target = dest.stat()
+    except FileNotFoundError:
+        target = None
+    if target is not None and os.path.samestat(source, target):
+        raise ChrootDistroError("source and destination are the same file.")
+    if stat.S_ISDIR(source.st_mode) and _has_ancestor(dest.dir_fd, source):
+        raise ChrootDistroError("cannot copy a directory into itself.")
+    if pruning and target is not None and _has_ancestor(src.dir_fd, target):
+        raise ChrootDistroError("cannot use '--delete' when the source is inside the destination.")
 
 
 def _is_link_at(fd: int, part: str) -> bool:
@@ -649,6 +707,8 @@ def pin_path(spec: str, resolved: str, *, inside: bool = False, create: bool = F
                 raise ChrootDistroError(
                     f"path '{spec}' changed while it was being resolved ({exc.strerror}); refusing to continue."
                 ) from None
+            if isinstance(exc, FileNotFoundError):
+                raise _MissingPinPathError(f"cannot open '{quote_path(spec)}' ({exc.strerror}).") from None
             raise ChrootDistroError(f"cannot open '{spec}': {exc.strerror}.") from None
         yield PinnedPath(resolved, fd, leaf)
     finally:
@@ -657,21 +717,14 @@ def pin_path(spec: str, resolved: str, *, inside: bool = False, create: bool = F
                 os.close(fd)
 
 
-def container_locks_for_spec_pair(src_spec: str, dst_spec: str, command: str) -> list[ContainerLock]:
-    """Return ContainerLock instances needed for a `src -> dst` op."""
-    src_name = container_from_spec(src_spec)
-    dst_name = container_from_spec(dst_spec)
-    if src_name and dst_name:
-        if src_name == dst_name:
-            return [ContainerLock(src_name, exclusive=True, command=command)]
-        return [
-            ContainerLock(name, exclusive=(name == dst_name), command=command) for name in sorted({src_name, dst_name})
-        ]
-    if dst_name:
-        return [ContainerLock(dst_name, exclusive=True, command=command)]
-    if src_name:
-        return [ContainerLock(src_name, exclusive=False, command=command)]
-    return []
+def container_locks_for_spec_pair(
+    src_spec: str, dst_spec: str, command: str, *, move: bool = False
+) -> list[ContainerLock]:
+    """Validate both specs, then return their locks in acquisition order."""
+    src_name = _validated_spec_name(src_spec)
+    dst_name = _validated_spec_name(dst_spec)
+    modes = {name: exclusive for name, exclusive in ((src_name, move), (dst_name, True)) if name is not None}
+    return [ContainerLock(name, exclusive=modes[name], command=command) for name in sorted(modes)]
 
 
 def installed_containers() -> list[str]:

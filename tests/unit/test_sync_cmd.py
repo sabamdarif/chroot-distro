@@ -234,7 +234,8 @@ def test_delete_leaves_alone_a_destination_the_mirror_could_not_write(rootfs, tm
     assert (mirror / "pipe").read_text() == "older payload"
 
 
-def test_delete_declines_when_the_source_root_could_not_be_listed(rootfs, tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("failed_listing", [1, 2])
+def test_delete_declines_when_the_source_root_could_not_be_listed(rootfs, tmp_path, monkeypatch, capsys, failed_listing):
     """An unlistable source leaves every destination entry looking like an orphan."""
     src = tmp_path / "src"
     src.mkdir()
@@ -248,7 +249,7 @@ def test_delete_declines_when_the_source_root_could_not_be_listed(rootfs, tmp_pa
 
     def fail_first(fd):
         calls.append(fd)
-        if len(calls) == 1:
+        if len(calls) == failed_listing:
             raise OSError(errno.EACCES, os.strerror(errno.EACCES))
         return real_listdir(fd)
 
@@ -407,6 +408,7 @@ def test_a_destination_that_cannot_hold_an_owner_is_not_reported_every_run(tmp_p
         raise OSError(errno.EPERM, os.strerror(errno.EPERM))
 
     monkeypatch.setattr(os, "fchown", refuse)
+    monkeypatch.setattr(dirfd, "unsupported_metadata", lambda _fd, exc: exc.errno == errno.EPERM)
     with opened(dest) as fd:
         assert _refresh_file_metadata(src_st, fd, "a.txt") == _META_OK
 
@@ -488,3 +490,190 @@ def test_an_unknown_chown_name_is_refused_before_anything_is_synced(rootfs, tmp_
     with pytest.raises(ChrootDistroError, match="unknown user 'ghost'"):
         sync(src, "distro:/opt/dest", chown="ghost")
     assert not (rootfs / "opt").exists()
+
+
+def test_delete_aborts_before_removing_anything_if_destination_scan_fails(rootfs, tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir()
+    mirror = rootfs / "mirror"
+    (mirror / "closed").mkdir(parents=True)
+    (mirror / "closed" / "inside").write_text("retained")
+    (mirror / "extra").write_text("retained")
+    blocked = (mirror / "closed").stat()
+    real_listdir = dirfd.listdir_at
+
+    def listdir(fd):
+        if os.path.samestat(os.fstat(fd), blocked):
+            raise OSError(errno.EIO, "injected scan error")
+        return real_listdir(fd)
+
+    monkeypatch.setattr(dirfd, "listdir_at", listdir)
+    assert sync(src, "distro:/mirror", delete=True) == 1
+    assert (mirror / "closed" / "inside").read_text() == (mirror / "extra").read_text() == "retained"
+
+
+def test_delete_keeps_orphan_replaced_after_scan(rootfs, tmp_path, monkeypatch):
+    import importlib
+
+    command = importlib.import_module("chroot_distro.commands.sync")
+    src = tmp_path / "src"
+    src.mkdir()
+    mirror = rootfs / "mirror"
+    mirror.mkdir()
+    orphan = mirror / "extra"
+    orphan.write_text("old")
+    collect = command._collect_extras_at
+
+    def collect_then_replace(*args, **kwargs):
+        collect(*args, **kwargs)
+        orphan.rename(tmp_path / "saved")
+        orphan.write_text("replacement")
+
+    monkeypatch.setattr(command, "_collect_extras_at", collect_then_replace)
+    assert sync(src, "distro:/mirror", delete=True) == 1
+    assert orphan.read_text() == "replacement"
+
+
+@pytest.mark.parametrize("incoming_directory", [False, True])
+def test_sync_preserves_destination_across_directory_type_conflict(rootfs, tmp_path, incoming_directory):
+    src = tmp_path / "src"
+    src.mkdir()
+    mirror = rootfs / "mirror"
+    mirror.mkdir()
+    old, new = mirror / "entry", src / "entry"
+    if incoming_directory:
+        new.mkdir()
+        old.write_text("retained")
+    else:
+        new.symlink_to("anywhere")
+        old.mkdir()
+        (old / "kept").write_text("retained")
+    assert sync(src, "distro:/mirror", delete=True) == 1
+    assert (old if incoming_directory else old / "kept").read_text() == "retained"
+
+
+def test_file_metadata_error_preserves_destination_and_vetoes_prune(rootfs, tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "entry").write_text("new payload")
+    mirror = rootfs / "mirror"
+    mirror.mkdir()
+    (mirror / "entry").write_text("old")
+    (mirror / "extra").write_text("retained")
+    real_utime = os.utime
+
+    def utime(path, *args, **kwargs):
+        if isinstance(path, int) and stat.S_ISREG(os.fstat(path).st_mode):
+            raise OSError(errno.EIO, "injected time error")
+        return real_utime(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "utime", utime)
+    assert sync(src, "distro:/mirror", delete=True) == 1
+    assert (mirror / "entry").read_text() == "old"
+    assert (mirror / "extra").read_text() == "retained"
+
+
+def test_same_target_symlink_gets_requested_owner(rootfs, tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "link").symlink_to("target")
+    mirror = rootfs / "mirror"
+    mirror.mkdir()
+    (mirror / "link").symlink_to("target")
+    seen = []
+
+    def chown(name, uid, gid, **kwargs):
+        seen.append((name, uid, gid, kwargs["follow_symlinks"]))
+
+    monkeypatch.setattr(os, "chown", chown)
+    monkeypatch.setattr(os, "fchown", lambda *_: None)
+    assert sync(src, "distro:/mirror", chown=":4243") == 0
+    assert seen == [("link", (mirror / "link").lstat().st_uid, 4243, False)]
+
+
+@pytest.mark.parametrize("hardlink", [False, True])
+def test_group_only_content_or_hardlink_rewrite_preserves_destination_uid(tmp_path, monkeypatch, hardlink):
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.write_text("new")
+    dst.write_text("new" if hardlink else "old differently sized")
+    os.utime(dst, ns=(src.stat().st_atime_ns, src.stat().st_mtime_ns))
+    if hardlink:
+        os.link(dst, tmp_path / "other")
+    seen = []
+    monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: seen.append((uid, gid)))
+
+    assert sync(src, dst, chown=":4243") == 0
+    assert seen == [(dst.stat().st_uid, 4243)]
+
+
+def test_owner_refresh_restores_setid_bits(tmp_path, monkeypatch):
+    dest = tmp_path / "entry"
+    dest.write_text("payload")
+    dest.chmod(0o4755)
+    original = _with_owner(dest.stat(), 4242, dest.stat().st_gid)
+    monkeypatch.setattr(os, "fchown", lambda fd, *_: os.fchmod(fd, 0o755))
+
+    with opened(tmp_path) as fd:
+        assert _refresh_file_metadata(original, fd, dest.name) == _META_FIXED
+    assert stat.S_IMODE(dest.stat().st_mode) == 0o4755
+
+
+def test_sync_keeps_old_symlink_when_staged_metadata_fails(rootfs, tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir()
+    (src / "link").symlink_to("new")
+    mirror = rootfs / "mirror"
+    mirror.mkdir()
+    link = mirror / "link"
+    link.symlink_to("old")
+
+    def refuse(*args, **kwargs):
+        raise OSError(errno.EIO, "injected link metadata failure")
+
+    monkeypatch.setattr(os, "chown", refuse)
+    assert sync(src, "distro:/mirror") == 1
+    assert os.readlink(link) == "old"
+    assert list(mirror.iterdir()) == [link]
+
+
+def test_delete_declines_if_orphan_tree_contains_nested_mount(rootfs, tmp_path, monkeypatch):
+    src = tmp_path / "src"
+    src.mkdir()
+    mirror = rootfs / "mirror"
+    (mirror / "orphan" / "mounted").mkdir(parents=True)
+    protected = mirror / "orphan" / "mounted" / "protected"
+    protected.write_text("retained")
+    other = mirror / "other"
+    other.write_text("retained")
+    mounted = protected.parent.stat()
+    mount_id = dirfd._mount_id
+
+    def nested_mount(fd):
+        if os.path.samestat(os.fstat(fd), mounted):
+            return -1
+        return mount_id(fd)
+
+    monkeypatch.setattr(dirfd, "_mount_id", nested_mount)
+    assert sync(src, "distro:/mirror", delete=True) == 1
+    assert protected.read_text() == other.read_text() == "retained"
+
+
+def test_prune_deep_restrictive_directory_preserves_mirror_metadata(rootfs, tmp_path, monkeypatch):
+    monkeypatch.setattr(dirfd, "MAX_OPEN_LEVELS", 2)
+    src, mirror = tmp_path / "src", rootfs / "mirror"
+    src.mkdir()
+    mirror.mkdir()
+    orphan = mirror / "stale"
+    inner = orphan
+    for depth in range(12):
+        inner = inner / f"d{depth}"
+    inner.mkdir(parents=True)
+    (inner / "payload").write_text("old")
+    inner.chmod(0o500)
+    src.chmod(0o500)
+    os.utime(src, (1234000, 1234000))
+
+    assert sync(src, "distro:/mirror", delete=True) == 0
+    assert not orphan.exists()
+    assert stat.S_IMODE(mirror.stat().st_mode) == 0o500
+    assert mirror.stat().st_mtime == 1234000

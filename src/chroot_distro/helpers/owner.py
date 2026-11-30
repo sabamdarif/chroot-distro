@@ -20,25 +20,21 @@ fails the lookup instead of the transfer.
 """
 
 import grp
+import os
 import pwd
 
-from chroot_distro.commands.login.passwd import (
-    find_passwd_by_uid,
-    read_group_gid,
-    read_passwd_field,
-)
+from chroot_distro.commands.login.passwd import account_id, read_account_records
 from chroot_distro.exceptions import ChrootDistroError
-from chroot_distro.paths import container_from_spec, container_rootfs
-
-_UID_MAX = 0xFFFFFFFE
+from chroot_distro.message import quote_path
+from chroot_distro.paths import container_from_spec, open_container_rootfs
 
 
 def _as_id(text: str) -> int | None:
     """*text* as an id if it is written as one, else None."""
-    if not text.isdigit():
+    try:
+        return account_id(text)
+    except ValueError:
         return None
-    value = int(text)
-    return value if value <= _UID_MAX else None
 
 
 def _unknown(kind: str, name: str, where: str) -> ChrootDistroError:
@@ -69,24 +65,46 @@ def _host_group(group: str) -> int:
         raise _unknown("group", group, "this host") from None
 
 
-def _guest_user(rootfs: str, container: str, user: str) -> tuple[int, int | None]:
+def _guest_records(container: str, database: str) -> list[list[str]]:
+    try:
+        fd = open_container_rootfs(container)
+        try:
+            return read_account_records(fd, database)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        detail = quote_path(exc.strerror or str(exc))
+        raise ChrootDistroError(f"--chown: cannot read {database} in container '{container}' ({detail}).") from None
+
+
+def _guest_user(container: str, user: str, *, primary: bool) -> tuple[int, int | None]:
     numeric = _as_id(user)
+    if numeric is not None and not primary:
+        return numeric, None
+    for fields in _guest_records(container, "passwd"):
+        if len(fields) < 3:
+            continue
+        uid = _as_id(fields[2])
+        if (numeric is not None and uid == numeric) or (numeric is None and fields[0] == user):
+            if uid is not None:
+                return uid, _as_id(fields[3]) if len(fields) > 3 else None
+            break
     if numeric is not None:
-        return numeric, _as_id(find_passwd_by_uid(rootfs, str(numeric))[2])
-    uid = _as_id(read_passwd_field(rootfs, user, 2))
-    if uid is None:
-        raise _unknown("user", user, f"container '{container}'")
-    return uid, _as_id(read_passwd_field(rootfs, user, 3))
+        return numeric, None
+    raise _unknown("user", user, f"container '{container}'")
 
 
-def _guest_group(rootfs: str, container: str, group: str) -> int:
+def _guest_group(container: str, group: str) -> int:
     numeric = _as_id(group)
     if numeric is not None:
         return numeric
-    gid = _as_id(read_group_gid(rootfs, group))
-    if gid is None:
-        raise _unknown("group", group, f"container '{container}'")
-    return gid
+    for fields in _guest_records(container, "group"):
+        if len(fields) >= 3 and fields[0] == group:
+            gid = _as_id(fields[2])
+            if gid is not None:
+                return gid
+            break
+    raise _unknown("group", group, f"container '{container}'")
 
 
 def resolve_owner(spec: str, dest_spec: str) -> tuple[int, int]:
@@ -105,9 +123,8 @@ def resolve_owner(spec: str, dest_spec: str) -> tuple[int, int]:
 
     container = container_from_spec(dest_spec)
     if container is not None:
-        rootfs = container_rootfs(container)
-        uid, primary = _guest_user(rootfs, container, user) if user else (-1, None)
-        gid = _guest_group(rootfs, container, group) if group else primary
+        uid, primary = _guest_user(container, user, primary=not group) if user else (-1, None)
+        gid = _guest_group(container, group) if group else primary
     else:
         uid, primary = _host_user(user) if user else (-1, None)
         gid = _host_group(group) if group else primary

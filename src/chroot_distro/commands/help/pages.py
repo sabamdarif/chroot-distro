@@ -416,7 +416,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
         ),
         "options": [
             ("-h, --help", "Show this help."),
-            ("-m, --move", "Delete source file after a successful copy."),
+            ("-m, --move", "Move the source. Keep it idle during a cross-filesystem move."),
             ("-r, --recursive", "Recursive mode for copying directories."),
             (
                 "--chown USER[:GROUP]",
@@ -1019,9 +1019,9 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
             ),
             (
                 "-d, --delete",
-                "After syncing, remove destination files and "
-                "directories that have no counterpart in the source. "
-                "Only effective when source is a directory.",
+                "After a complete sync and destination scan, remove entries "
+                "that have no counterpart in the source. Requires a directory "
+                "source and stays on the selected destination mount.",
             ),
             (
                 "--chown USER[:GROUP]",
