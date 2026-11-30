@@ -132,7 +132,7 @@ def decode_mount_path(path: str) -> str:
 
 def read_mountinfo() -> dict[int, MountInfo]:
     """Read the kernel's mount topology and per-mount options."""
-    with open("/proc/self/mountinfo", errors="surrogateescape") as stream:
+    with open("/proc/self/mountinfo", errors="surrogateescape", newline="\n") as stream:
         mounts = {}
         for line in stream:
             mount_id, parent_id, device, root, target, options, _ = line.split(" ", 6)

@@ -9,11 +9,9 @@ tree through the same extractor an install uses, whiteouts resolved and all, so
 the export is exactly the rootfs the image describes rather than the documents
 about it.
 
-`write_rootfs_tar` streams that tree out through the numeric-ownership walk
-`commands/backup.py` uses, so a non-root image survives the round trip and
-device nodes are dropped (a session recreates /dev itself). The arcnames sit at
-the archive root with no wrapper directory, so the tar is a plain rootfs tar
-the way `type=local`/`type=tar` mean one, not a backup.
+`write_rootfs_tar` streams the pinned tree through the same archive writer as
+backup. The plain tar keeps numeric ownership and places entries at the
+archive root. Device nodes are skipped because a session recreates /dev.
 
 `export_local_dir` copies the same tree out to a directory the caller owns.
 """
@@ -21,7 +19,6 @@ the way `type=local`/`type=tar` mean one, not a backup.
 import contextlib
 import itertools
 import os
-import stat
 import sys
 import typing
 
@@ -32,9 +29,9 @@ else:
 
 from chroot_distro import dirfd
 from chroot_distro.atomic import atomic_write
-from chroot_distro.commands.backup import _add_path, _iter_entries
 from chroot_distro.helpers.docker.cache import layer_cache_path
 from chroot_distro.helpers.docker.layers import apply_layer
+from chroot_distro.helpers.tar_write import write_tree
 from chroot_distro.progress import REDRAW_THRESHOLD_BYTES, clear_bar, draw_bytes_bar
 
 _TAR_MODES = {
@@ -89,9 +86,8 @@ def _materialized_rootfs(
 
     Made under the build's own scratch root, so teardown removes it with the
     rest; the tag only names the subdirectory, and an itertools count keeps two
-    exports of one image from colliding on it. The path is the real one
-    (*scratch_path* joined with the name), since the tar walk addresses members
-    by name, and the fd is what the layer application writes through.
+    exports of one image from colliding on it. The fd is used for layer
+    application and tar export, while the directory export uses the path.
     """
     name = f"export-{next(_export_seq)}-{tag.replace('/', '_')}"
     os.mkdir(name, 0o700, dir_fd=scratch_fd)
@@ -120,40 +116,25 @@ def write_rootfs_tar(
         raise RuntimeError("No layers to export; cannot write a rootfs tarball.")
 
     mode = _detect_tar_mode(out_path)
-    with _materialized_rootfs(layers, scratch_path, scratch_fd, tag) as (rootfs_path, _fd):
-        entries = list(_iter_entries(rootfs_path, ""))
-        total_size = 0
-        for src, _arc in entries:
-            try:
-                st = os.lstat(src)
-            except OSError:
-                continue
-            if stat.S_ISREG(st.st_mode):
-                total_size += st.st_size
-
+    with _materialized_rootfs(layers, scratch_path, scratch_fd, tag) as (_, rootfs_fd):
         done_size = 0
-        _last_shown = 0
+        last_shown = 0
 
-        def _on_read(n: int) -> None:
-            nonlocal done_size, _last_shown
+        def on_read(n: int) -> None:
+            nonlocal done_size, last_shown
             done_size += n
-            if done_size - _last_shown >= REDRAW_THRESHOLD_BYTES:
-                draw_bytes_bar(done_size, total_size)
-                _last_shown = done_size
+            if done_size - last_shown >= REDRAW_THRESHOLD_BYTES:
+                draw_bytes_bar(done_size, noun="archived")
+                last_shown = done_size
 
-        out_abs = os.path.abspath(out_path)
-        with (
-            atomic_write(out_abs, binary_mode=True) as tmp_fh,
-            tarfile.open(fileobj=tmp_fh, mode=mode) as tf,  # type: ignore[call-overload]
-        ):
-            dropped = 0
-            for src, arc in entries:
-                if not _add_path(tf, src, arc, on_read=_on_read):
-                    dropped += 1
-        clear_bar()
-        if dropped:
-            plural = "entry" if dropped == 1 else "entries"
-            raise RuntimeError(f"{dropped} {plural} could not be archived.")
+        try:
+            with (
+                atomic_write(os.path.abspath(out_path), binary_mode=True) as tmp_fh,
+                tarfile.open(fileobj=tmp_fh, mode=mode) as tf,  # type: ignore[call-overload]
+            ):
+                write_tree(tf, rootfs_fd, "", on_read=on_read, output=os.fstat(tmp_fh.fileno()))
+        finally:
+            clear_bar()
 
 
 def export_local_dir(

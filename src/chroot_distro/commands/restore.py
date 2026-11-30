@@ -7,17 +7,17 @@ member fixes the container name and takes its lock. The first rootfs member
 starts a marked install. Extraction and retries use pinned directories, and
 hardlinks become copies of files in the guest rootfs.
 The incomplete marker survives errors and interrupts and is removed only after
-the tar terminator and compression stream have been checked and the optional
-manifest has been written.
+the tar terminator and compression stream have been checked. A valid optional
+manifest is published as a regular host metadata file.
 """
 
 import contextlib
 import errno
+import json
 import os
 import shutil
 import stat
 import sys
-import tempfile
 import typing
 
 if sys.version_info >= (3, 14):
@@ -46,6 +46,7 @@ from chroot_distro.message import (
     log_info,
     msg,
     quote_path,
+    warn,
 )
 from chroot_distro.names import is_valid_name
 from chroot_distro.paths import (
@@ -61,11 +62,16 @@ from chroot_distro.progress import (
 )
 from chroot_distro.syscalls.mount import fd_path
 
+_MANIFEST_LIMIT = 16 << 20
+
 
 def _dest_path(path: str) -> tuple[str, tuple[str, ...] | None] | None:
     """Map to a container and rootfs-relative parts, using None for its manifest."""
     parts = tuple(path.lstrip("/").split("/"))
-    if len(parts) < 2 or not is_valid_name(parts[0]) or any(part in ("..", ".", "") for part in parts):
+    if (
+        "\0" in path or len(parts) < 2 or not is_valid_name(parts[0])
+        or any(part in ("..", ".", "") for part in parts)
+    ):
         return None
 
     name, sub = parts[:2]
@@ -231,6 +237,54 @@ def _apply_dir_modes(rootfs_fd: int, modes: _DirModes) -> None:
             os.close(fd)
 
 
+def _validate_tar_metadata(member: tar.TarInfo) -> None:
+    for key in ("uid", "gid", "size"):
+        value = member.pax_headers.get(key)
+        if value is not None and not (value.isascii() and value.isdecimal()):
+            raise tar.ReadError(f"invalid PAX {key} for {member.name!r}")
+    if (
+        member.size < 0 or not 0 <= member.mode <= 0o7777
+        or not 0 <= member.uid < 0xFFFFFFFF or not 0 <= member.gid < 0xFFFFFFFF
+    ):
+        raise tar.ReadError(f"invalid tar size, mode or ownership for {member.name!r}")
+    if member.issym() and (not member.linkname or "\0" in member.linkname):
+        raise tar.ReadError(f"invalid symlink target for {member.name!r}")
+
+
+def _invalid_json_constant(value: str) -> typing.NoReturn:
+    raise ValueError(f"invalid JSON constant {value}")
+
+
+def _read_manifest(tf: tar.TarFile, member: tar.TarInfo) -> bytes | None:
+    if member.size > _MANIFEST_LIMIT:
+        warn("Backup manifest exceeds 16 MiB and was skipped.")
+        return None
+    content = tf.extractfile(member)
+    if content is None:
+        raise tar.ReadError("manifest has no data stream")
+    with content:
+        payload = content.read()
+    if len(payload) != member.size:
+        raise tar.ReadError("incomplete manifest data")
+
+    try:
+        data = json.loads(payload.decode("utf-8"), parse_constant=_invalid_json_constant)
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        for key, field_type in (("image_ref", str), ("arch", str), ("manifest", dict), ("image_config", dict)):
+            value = data.get(key)
+            if value is not None and not isinstance(value, field_type):
+                raise ValueError(f"invalid {key} field")
+        image_config = data.get("image_config") or {}
+        config = image_config.get("config")
+        if config is not None and not isinstance(config, dict):
+            raise ValueError("invalid image_config.config field")
+    except (ValueError, RecursionError) as exc:
+        warn(f"Invalid backup manifest was skipped: {escape_controls(str(exc))}")
+        return None
+    return payload
+
+
 def _restore_stream(
     tf: tar.TarFile,
     on_entry: typing.Callable[[int, str], None],
@@ -239,12 +293,9 @@ def _restore_stream(
     name = None
     opened = None
     manifest = None
-    manifest_mode = 0
+    manifest_seen = False
     modes: _DirModes = {}
     for member in tf:
-        if not (member.isdir() or member.isreg() or member.issym() or member.islnk()):
-            continue
-
         destination = _dest_path(member.name)
         if destination is None:
             raise ChrootDistroError("archive members must use <name>/rootfs/... or <name>/manifest.json.")
@@ -253,6 +304,7 @@ def _restore_stream(
             raise ChrootDistroError("the archive rootfs entry must be a directory.")
         if parts is None and member.isdir():
             raise ChrootDistroError("the archive manifest entry cannot be a directory.")
+        _validate_tar_metadata(member)
         if name is None:
             name = member_name
             lock = ContainerLock(name, exclusive=True, command="restore")
@@ -266,22 +318,18 @@ def _restore_stream(
                 "Restore handles a single container at a time."
             )
 
+        if not (member.isdir() or member.isreg() or member.issym() or member.islnk()):
+            continue
         if parts is not None:
             if opened is None:
                 opened = _start_restore(name, pins)
             _, rootfs_fd, _ = opened
             _restore_member(tf, member, name, rootfs_fd, parts, modes)
         elif member.isreg():
-            if manifest is None:
-                manifest = pins.enter_context(tempfile.SpooledTemporaryFile(max_size=1 << 20))  # noqa: SIM115
-            manifest.seek(0)
-            manifest.truncate()
-            content = tf.extractfile(member)
-            if content is None:
-                raise tar.ReadError("manifest has no data stream")
-            with content:
-                shutil.copyfileobj(content, manifest, 1 << 17)
-            manifest_mode = stat.S_IMODE(member.mode)
+            if manifest_seen:
+                raise ChrootDistroError("archive contains more than one regular manifest.")
+            manifest_seen = True
+            manifest = _read_manifest(tf, member)
         else:
             continue
         on_entry(member.size, member.name)
@@ -295,10 +343,9 @@ def _restore_stream(
     container_fd, rootfs_fd, marker = opened
     _apply_dir_modes(rootfs_fd, modes)
     if manifest is not None:
-        manifest.seek(0)
         manifest_leaf = os.path.basename(container_manifest(name))
-        with atomic_write(manifest_leaf, binary_mode=True, mode=manifest_mode, dir_fd=container_fd) as out:
-            shutil.copyfileobj(manifest, out, 1 << 17)
+        with atomic_write(manifest_leaf, binary_mode=True, mode=0o644, dir_fd=container_fd) as out:
+            out.write(manifest)
     return name, container_fd, rootfs_fd, marker
 
 

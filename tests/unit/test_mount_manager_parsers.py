@@ -1,10 +1,12 @@
 import errno
+import io
 from unittest.mock import Mock
 
 import pytest
 
 from chroot_distro.exceptions import MountError
 from chroot_distro.helpers import mount_manager as mm
+from chroot_distro.syscalls import mount
 from chroot_distro.syscalls.mount import MountInfo
 
 
@@ -20,6 +22,18 @@ def test_decode_mount_path_tab_and_newline():
 
 def test_decode_mount_path_no_escapes():
     assert mm.decode_mount_path("/plain/path") == "/plain/path"
+
+
+def test_mountinfo_preserves_non_separator_whitespace(monkeypatch):
+    target = "/root/unicode\u2003space\rchild"
+    data = f"1 2 0:1 / {target} rw - tmpfs tmpfs rw\n".encode()
+
+    def open_mountinfo(path, **kwargs):
+        assert path == "/proc/self/mountinfo"
+        return io.TextIOWrapper(io.BytesIO(data), **kwargs)
+
+    monkeypatch.setattr(mount, "open", open_mountinfo, raising=False)
+    assert mount.read_mountinfo()[1].target == target
 
 
 # ── _mounts_under_rootfs_from_lines ─────────────────────────────────────────────

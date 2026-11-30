@@ -62,10 +62,11 @@ import logging
 import os
 import stat
 import sys
+from collections.abc import Callable
 from functools import partial
 from typing import TYPE_CHECKING
 
-from chroot_distro.dirfd import _chmod_fd
+from chroot_distro.dirfd import _chmod_fd, _mount_id
 from chroot_distro.exceptions import MountError, MountRefusedError, MountRollbackError
 from chroot_distro.helpers import mount_targets
 from chroot_distro.message import warn
@@ -144,9 +145,43 @@ def get_active_mounts(
 def refuse_rootfs_mounts(rootfs_fd: int) -> None:
     """Require a readable mount table with no mounts at or under the pinned rootfs."""
     rootfs = os.readlink(fd_path(rootfs_fd))
-    mounts = _mounts_under_rootfs_from_lines(_read_proc_mounts_lines(None), rootfs, include_root=True)
+    try:
+        table = read_mountinfo()
+    except (OSError, ValueError) as exc:
+        raise MountError(f"Failed to read mountinfo: {exc}") from exc
+    if os.readlink(fd_path(rootfs_fd)) != rootfs:
+        raise MountError(f"Rootfs moved while checking mounts at {rootfs}. Retry once it is idle.")
+    prefix = rootfs.rstrip("/") + "/"
+    mounts = [entry.target for entry in table.values() if entry.target == rootfs or entry.target.startswith(prefix)]
     if mounts:
         raise MountError(f"Active mounts at or under {rootfs}: {mounts}. Unmount them before retrying.")
+
+
+def rootfs_mount_check(rootfs_fd: int) -> Callable[[int], None]:
+    """Check the rootfs mount table and return a guard for opened entries."""
+    refuse_rootfs_mounts(rootfs_fd)
+    try:
+        mount_id = _mount_id(rootfs_fd)
+    except OSError as exc:
+        if exc.errno != errno.ENOTSUP:
+            raise
+        device = os.fstat(rootfs_fd).st_dev
+
+        # Older Android kernels lack fdinfo mount IDs. Recheck before descending a directory.
+        def check_legacy(fd: int) -> None:
+            st = os.fstat(fd)
+            if st.st_dev != device:
+                raise OSError(errno.EXDEV, "rootfs entry is on another filesystem")
+            if stat.S_ISDIR(st.st_mode):
+                refuse_rootfs_mounts(fd)
+
+        return check_legacy
+
+    def check(fd: int) -> None:
+        if _mount_id(fd) != mount_id:
+            raise OSError(errno.EXDEV, "rootfs entry is on another mount")
+
+    return check
 
 
 def is_mounted(target: str, holder: NamespaceHolder | None = None) -> bool:

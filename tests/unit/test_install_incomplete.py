@@ -16,8 +16,9 @@ import pytest
 
 from chroot_distro.commands.install import _run_install
 from chroot_distro.commands import install, reset
-from chroot_distro.helpers import download
+from chroot_distro.helpers import download, mount_manager
 from chroot_distro.paths import container_incomplete_marker
+from chroot_distro.syscalls.mount import MountInfo
 
 
 @pytest.fixture
@@ -93,6 +94,25 @@ def test_interrupted_leftover_is_wiped_and_reinstalled(mock_log, mock_pull, cont
     assert rootfs.is_dir()  # fresh install created a new rootfs
     mock_pull.assert_called_once()
     mock_log.assert_any_call("Found remnants of an interrupted install of 'ubuntu'; removing and reinstalling...")
+
+
+def test_install_refuses_retry_if_rootfs_moves_during_mount_check(containers, monkeypatch, capsys):
+    container, rootfs, marker = _paths(containers, "box")
+    rootfs.mkdir(parents=True)
+    marker.touch()
+    (rootfs / "preserved").write_text("keep")
+    moved = container.with_name("moved")
+
+    def move_during_scan():
+        container.rename(moved)
+        return {}
+
+    monkeypatch.setattr(mount_manager, "read_mountinfo", move_during_scan)
+    with pytest.raises(SystemExit, match="1"):
+        _run_install("box", "alpine", None, None, "x86_64")
+    assert "Rootfs moved while checking mounts" in capsys.readouterr().err
+    assert (moved / rootfs.name / "preserved").read_text() == "keep"
+    assert (moved / marker.name).is_file()
 
 
 @patch("chroot_distro.commands.install.pull_image", return_value=None)
@@ -201,7 +221,8 @@ def test_reset_preserves_rootfs_when_root_mount_is_still_live(containers, monkey
     (container / "manifest.json").write_text(json.dumps({"image_ref": "alpine:latest", "arch": "amd64"}))
     monkeypatch.setattr(reset, "ContainerLock", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(reset.session, "get_active_chroot_pids", lambda _: [])
-    monkeypatch.setattr(reset.mount_manager, "_read_proc_mounts_lines", lambda _: [f"tmpfs {rootfs} tmpfs rw 0 0"])
+    mount = MountInfo(1, 2, "0:1", "/", str(rootfs), "rw")
+    monkeypatch.setattr(reset.mount_manager, "read_mountinfo", lambda: {1: mount})
     with pytest.raises(SystemExit, match="1"):
         reset.command_reset(SimpleNamespace(container_name="box"))
     assert preserved.exists()

@@ -3,6 +3,7 @@
 # locks, and an export runs after the solve, once per destination, against the
 # host's platform.
 
+import io
 import os
 import tarfile
 from types import SimpleNamespace
@@ -131,3 +132,21 @@ def test_incomplete_layer_prevents_rootfs_export(run, monkeypatch, capsys, tmp_p
     assert exc.value.code == 1
     assert "Invalid image layer tar" in capsys.readouterr().err
     assert not destination.exists()
+
+
+def test_tar_export_keeps_plain_rootfs_layout(run, monkeypatch, tmp_path):
+    layer = tmp_path / "layer.tar"
+    with tarfile.open(layer, "w") as tf:
+        entry = tarfile.TarInfo("hello")
+        entry.uid, entry.gid = os.getuid(), os.getgid()
+        entry.size = 4
+        tf.addfile(entry, io.BytesIO(b"data"))
+    destination = tmp_path / "rootfs.tar"
+    monkeypatch.setattr(build_cmd, "write_rootfs_tar", export_rootfs.write_rootfs_tar)
+    monkeypatch.setattr(export_rootfs, "layer_cache_path", lambda _digest: str(layer))
+
+    run(exports=[f"type=tar,dest={destination}"])
+
+    with tarfile.open(destination) as tf:
+        assert tf.getmembers()[0].isdir()
+        assert tf.extractfile("hello").read() == b"data"
