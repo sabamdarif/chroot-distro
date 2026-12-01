@@ -4,21 +4,24 @@
 # Verify (advanced): rebuild uses cache + cache mount persists
 # Needs: 01-build.sh, whose run populated the cache mount.
 
-set -e
+set -eo pipefail
 
 sudo chroot-distro unmount test-build-adv || true
 sudo chroot-distro remove test-build-adv
-# Different APP_VERSION: early layers stay CACHED, the
-# cache-mount RUN re-executes and must see the marker
-# written by the first build.
+# The chmod RUN precedes APP_VERSION. The cache-mount RUN sees the changed
+# argument and must re-execute with the marker left by the first build.
 sudo chroot-distro build /tmp/adv-build \
 	-t test-build-adv:latest \
 	--build-arg APP_VERSION=2.5.2 \
 	--secret id=apikey,src=/tmp/adv-secret.txt \
 	--progress plain \
 	--install-as test-build-adv 2>&1 | tee /tmp/adv-build-2.log
-grep -q "CACHED" /tmp/adv-build-2.log
-echo "PASS: rebuild reused cached layers"
+awk '
+	/Step [0-9]+\/[0-9]+/ { chmod_step = index($0, "chmod +x /build/src/main.sh") > 0 }
+	chmod_step && /CACHED/ { hit = 1 }
+	END { exit !hit }
+' /tmp/adv-build-2.log
+echo "PASS: rebuild reused the chmod layer"
 
 sudo chroot-distro login test-build-adv -- cat /opt/app/version.txt | grep -qx "version=2.5.2"
 echo "PASS: changed --build-arg invalidated dependent layer"

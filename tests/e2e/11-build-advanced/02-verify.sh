@@ -11,7 +11,7 @@ run() { sudo chroot-distro login test-build-adv -- "$@"; }
 out=$(run /opt/app/bin/src/main.sh)
 echo "main.sh output: $out"
 echo "$out" | grep -q "hello from util"
-echo "PASS: COPY --parents structure + heredoc chmod + COPY --from work"
+echo "PASS: COPY --parents, executable mode and COPY --from work"
 
 run cat /opt/app/version.txt | grep -qx "version=2.5.1"
 echo "PASS: --build-arg reached RUN env"
