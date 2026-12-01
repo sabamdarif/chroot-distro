@@ -10,6 +10,7 @@
 # same shape one level up: `build-tmp` is a predictable name and mkdtemp()
 # resolved it.
 
+import contextlib
 import errno
 import os
 import shutil
@@ -102,6 +103,46 @@ def test_publish_leaves_a_user_destination_alone(blob, layer_cache, tmp_path, ou
     publish_file(blob, str(tmp_path / "chosen" / "image.tar"))
 
     assert (outside / "image.tar").read_bytes() == b"layer bytes"
+
+
+@pytest.mark.parametrize("fail_copy", [False, True])
+def test_cross_mount_publish_is_atomic(blob, layer_cache, monkeypatch, fail_copy):
+    os.chmod(blob, 0o640)
+    destination = layer_cache / "sha256_deadbeef"
+    destination.write_bytes(b"old blob")
+    replace = os.replace
+
+    def cross_mount(src, dst, **kwargs):
+        if src == os.path.basename(blob):
+            raise OSError(errno.EXDEV, "different mounts")
+        return replace(src, dst, **kwargs)
+
+    monkeypatch.setattr(os, "replace", cross_mount)
+    if fail_copy:
+        atomic_write = atomic.atomic_write
+
+        @contextlib.contextmanager
+        def interrupted_copy(*args, **kwargs):
+            with atomic_write(*args, **kwargs) as target:
+                class BrokenOutput:
+                    def write(self, data):
+                        target.write(data[:3])
+                        raise OSError(errno.ENOSPC, "injected write failure")
+                yield BrokenOutput()
+
+        monkeypatch.setattr(atomic, "atomic_write", interrupted_copy)
+        with pytest.raises(OSError) as failure:
+            publish_file(blob, str(destination))
+        assert failure.value.errno == errno.ENOSPC
+        assert destination.read_bytes() == b"old blob"
+        with open(blob, "rb") as source:
+            assert source.read() == b"layer bytes"
+    else:
+        publish_file(blob, str(destination))
+        assert destination.read_bytes() == b"layer bytes"
+        assert stat.S_IMODE(destination.stat().st_mode) == 0o640
+        assert not os.path.exists(blob)
+    assert list(layer_cache.iterdir()) == [destination]
 
 
 # ── the build's scratch root ───────────────────────────────────────────────────

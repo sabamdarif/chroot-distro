@@ -25,10 +25,9 @@ A path outside those roots is the user's own (`backup -o`, `build --output`) and
 keeps the plain behaviour. Where the user points it is not this program's
 business.
 
-`publish_file` is the same ending without the beginning, for a writer whose final
-name cannot be known until its bytes exist: a build's layer blob is named by the
-digest of its own content, so it is packed into the build's scratch directory and
-renamed into the cache afterwards, through the same walk.
+`publish_file` publishes a file whose name depends on its content. A build packs
+the layer in scratch space and tries to rename it into the cache. Across mounts,
+the cache receives an atomic copy before the scratch file is removed.
 
 `atomic_write(dir_fd=...)` keeps the caller's directory pin and checks the staged
 inode before and after publication. Modes are applied through the live file
@@ -43,6 +42,7 @@ writes can use a no-replace rename when the filesystem cannot create a hard link
 import contextlib
 import errno
 import os
+import stat
 import sys
 import tempfile
 import typing
@@ -100,31 +100,38 @@ def _open_dest_dir(path: str) -> int | None:
     return dir_fd
 
 
-def publish_file(src_path: str, dest_path: str) -> None:
-    """Rename an already-written file onto *dest_path*.
+def publish_file(src_path: str, dest_path: str, *, src_dir_fd: int | None = None) -> None:
+    """Publish a complete file, copying atomically when the mounts differ."""
+    src_parent, src_name = os.path.split(src_path)
+    dst_parent, dst_name = os.path.split(dest_path)
+    with contextlib.ExitStack() as stack:
+        if src_dir_fd is None:
+            src_dir_fd = os.open(src_parent or ".", os.O_RDONLY | os.O_DIRECTORY)
+            stack.callback(os.close, src_dir_fd)
+        dst_fd = _open_dest_dir(dest_path)
+        if dst_fd is None:
+            dst_fd = os.open(dst_parent or ".", os.O_RDONLY | os.O_DIRECTORY)
+        stack.callback(os.close, dst_fd)
+        try:
+            os.replace(src_name, dst_name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_fd)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+        else:
+            return
 
-    For a writer that cannot name its destination up front: a layer blob is
-    named by the digest of its own bytes, so a build packs it into its scratch
-    directory and publishes it once the digest is known. Spelled by hand that was
-    `os.makedirs(os.path.dirname(dest))` followed by `os.replace(tmp, dest)`,
-    which resolved the destination directory by name twice, so a guest that left
-    `cache/oci_layers -> <host dir>` behind collected every layer a build
-    produced. The directory is walked down to instead and the rename runs
-    `dst_dir_fd` on the descriptor that walk validated. rename(2) follows no
-    symlink at the destination name either, so a link planted *as* the blob is
-    replaced rather than written through.
-
-    A destination outside the state tree is the user's own and keeps the plain
-    behaviour.
-    """
-    dir_fd = _open_dest_dir(dest_path)
-    if dir_fd is None:
-        os.replace(src_path, dest_path)
-        return
-    try:
-        os.replace(src_path, os.path.basename(dest_path), dst_dir_fd=dir_fd)
-    finally:
-        os.close(dir_fd)
+        fd, initial = dirfd.open_regular_at(src_dir_fd, src_name, os.O_RDONLY)
+        with os.fdopen(fd, "rb") as source:
+            with atomic_write(dst_name, binary_mode=True, dir_fd=dst_fd, mode=stat.S_IMODE(initial.st_mode)) as out:
+                copied = 0
+                while chunk := source.read(min(1 << 20, initial.st_size - copied + 1)):
+                    copied += len(chunk)
+                    if copied > initial.st_size:
+                        break
+                    out.write(chunk)
+                if copied != initial.st_size or dirfd.source_version(initial) != dirfd.source_version(os.fstat(fd)):
+                    raise OSError(errno.ESTALE, "source changed during publication", src_path)
+            dirfd._cleanup_entry(src_dir_fd, src_name, initial)
 
 
 @contextlib.contextmanager

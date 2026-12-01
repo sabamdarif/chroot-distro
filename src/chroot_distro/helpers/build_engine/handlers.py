@@ -200,7 +200,7 @@ def do_workdir(engine: typing.Any, instr: dict[str, typing.Any]) -> None:
     )
     digest, size, diff_id = write_files_layer(file_map, tmp_layer_path, synthesize_parents=False)
     # See run_step: the layer cache is walked down to, not named.
-    publish_file(tmp_layer_path, layer_cache_path(digest))
+    publish_file(tmp_layer_path, layer_cache_path(digest), src_dir_fd=getattr(engine, "tmp_root_fd", None))
     engine.current.layers.append({"digest": digest, "size": size, "diff_id": diff_id})
     engine.current.parent_layer_digest = digest
 
