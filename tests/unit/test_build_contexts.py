@@ -62,6 +62,8 @@ def test_a_git_source_is_refused_with_the_alternative(value):
         assert "/archive/" in message
 
 
+pytestmark = pytest.mark.usefixtures("mock_build_ownership")
+
 def test_an_http_tarball_is_refused_as_a_context():
     with pytest.raises(BuildError, match="not a build context"):
         build_contexts.parse_build_contexts(["src=https://example.com/repo.tar.gz"])

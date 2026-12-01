@@ -36,231 +36,155 @@ hashing bounds that trust to content the directory actually holds.
 """
 
 import contextlib
-import hashlib
+import fcntl
 import json
 import os
 import re
 import shutil
-import stat
+import tempfile
 import typing
-import zlib
 
 from chroot_distro import dirfd
-from chroot_distro.atomic import atomic_replace, atomic_write
-from chroot_distro.constants import LAYER_CACHE_DIR
+from chroot_distro.atomic import _open_dest_dir, atomic_write
 from chroot_distro.helpers import build_cache
-from chroot_distro.helpers.docker import layer_cache_path
+from chroot_distro.helpers.docker.cache import layer_cache_path, open_blob_parent, snapshot_blob
 
 INDEX_NAME = "build-cache.json"
 BLOBS_NAME = "blobs"
 
 _SCHEMA_VERSION = 1
 _READ_CHUNK = 1 << 20
-
-# What `build_cache.compute_recipe_hash` produces. A recipe hash is a dictionary
-# key and never a path, so this refuses nothing dangerous; it keeps the index
-# this program merges into to records it could have written itself.
-_RECIPE_RE = re.compile(r"^[0-9a-f]{64}$")
+_RECIPE_RE = re.compile(r"[0-9a-f]{64}")
 
 
-class _RefusedError(Exception):
-    """Raised inside a publishing block so the temporary goes and nothing lands."""
+def _snapshot(parent_fd: int, name: str, entry: dict[str, typing.Any], out: typing.BinaryIO) -> None:
+    snapshot_blob(parent_fd, name, entry["layer_digest"], entry["size"], out, diff_id=entry["diff_id"])
+
+
+def _verified(parent_fd: int, name: str, entry: dict[str, typing.Any]) -> bool:
+    try:
+        with tempfile.TemporaryFile() as blob:
+            _snapshot(parent_fd, name, entry, blob)
+    except (OSError, RuntimeError):
+        return False
+    return True
 
 
 def export_cache(dest: str, recipes: typing.Iterable[str]) -> tuple[int, int]:
-    """Write the cache entries for *recipes* into *dest*. Returns (steps, bytes).
+    """Serialize a portable cache merge and publish its verified blobs before the index."""
+    os.makedirs(dest, mode=0o755, exist_ok=True)
+    with contextlib.ExitStack() as stack:
+        root_fd = dirfd.opendir(dest)
+        stack.callback(os.close, root_fd)
+        fcntl.flock(root_fd, fcntl.LOCK_EX)
+        entries = _read_dir_index(root_fd, dest)
+        blobs_fd = dirfd.descend_at(root_fd, (BLOBS_NAME,), create=True)
+        stack.callback(os.close, blobs_fd)
 
-    An entry whose blob has left the layer cache is dropped rather than exported:
-    a record pointing at bytes the directory does not carry is a refusal on the
-    next import and a rebuild either way.
+        exported = 0
+        total = 0
+        for recipe, entry in sorted(build_cache.entries_for(recipes).items()):
+            path = layer_cache_path(entry["layer_digest"])
+            name = os.path.basename(path)
+            with tempfile.TemporaryFile() as blob:
+                try:
+                    source_fd = open_blob_parent(path)
+                    try:
+                        _snapshot(source_fd, name, entry, blob)
+                    finally:
+                        os.close(source_fd)
+                except (OSError, RuntimeError):
+                    continue
+                if not _verified(blobs_fd, name, entry):
+                    with atomic_write(name, binary_mode=True, mode=0o644, dir_fd=blobs_fd) as out:
+                        shutil.copyfileobj(blob, out, _READ_CHUNK)
+            entries[recipe] = entry
+            exported += 1
+            total += entry["size"]
 
-    The index and the blobs are written 0644 and the directories 0755, because
-    the build that writes them is root and whoever archives the directory
-    afterwards usually is not.
-    """
-    existing = _read_dir_index(dest)
-    blobs_dir = os.path.join(dest, BLOBS_NAME)
-    os.makedirs(blobs_dir, 0o755, exist_ok=True)
-
-    exported: dict[str, dict[str, typing.Any]] = {}
-    total = 0
-    for recipe, entry in sorted(build_cache.entries_for(recipes).items()):
-        name = os.path.basename(layer_cache_path(entry["layer_digest"]))
-        src = os.path.join(LAYER_CACHE_DIR, name)
-        try:
-            st = os.lstat(src)
-        except OSError:
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            continue
-        if not _blob_already_there(blobs_dir, name, st.st_size):
-            with (
-                open(src, "rb") as fh,
-                atomic_write(os.path.join(blobs_dir, name), binary_mode=True, mode=0o644) as out,
-            ):
-                shutil.copyfileobj(fh, out, _READ_CHUNK)
-        exported[recipe] = entry
-        total += st.st_size
-
-    with atomic_write(os.path.join(dest, INDEX_NAME), mode=0o644) as fh:
-        json.dump({"version": _SCHEMA_VERSION, "entries": {**existing, **exported}}, fh, indent=2, sort_keys=True)
-    return len(exported), total
-
-
-def _blob_already_there(blobs_dir: str, name: str, size: int) -> bool:
-    """True when a plain file of the right size already stands under *name*.
-
-    The name is the digest of the content, so the size is as much as a re-copy
-    would establish without hashing back what it wrote. Anything else standing
-    there, a symlink or a directory included, is replaced by the copy.
-    """
-    try:
-        st = os.lstat(os.path.join(blobs_dir, name))
-    except OSError:
-        return False
-    return stat.S_ISREG(st.st_mode) and st.st_size == size
+        with atomic_write(INDEX_NAME, mode=0o644, dir_fd=root_fd) as fh:
+            json.dump({"version": _SCHEMA_VERSION, "entries": entries}, fh, indent=2, sort_keys=True)
+    return exported, total
 
 
 def import_cache(src: str) -> tuple[int, int]:
-    """Merge the cache directory at *src* into this machine's build cache.
-
-    Returns (steps added, entries refused). A directory that is not there, or one
-    holding no index, adds nothing and refuses nothing: the first build in a fresh
-    checkout is the case a shared cache directory exists for, not an error. A
-    `ValueError` is a directory that is there and is not one.
-    """
-    entries = _read_dir_index(src)
-    if not entries:
-        return 0, 0
-
-    blobs_fd = _open_blobs(src)
-    if blobs_fd is None:
-        return 0, len(entries)
-
-    accepted: dict[str, dict[str, typing.Any]] = {}
-    refused = 0
+    """Merge verified portable recipes. Return (entries added, entries refused)."""
     try:
+        root_fd = dirfd.opendir(src)
+    except FileNotFoundError:
+        return 0, 0
+    with contextlib.ExitStack() as stack:
+        stack.callback(os.close, root_fd)
+        entries = _read_dir_index(root_fd, src)
+        if not entries:
+            return 0, 0
+        try:
+            blobs_fd = dirfd.opendir_at(root_fd, BLOBS_NAME)
+        except OSError:
+            return 0, len(entries)
+        stack.callback(os.close, blobs_fd)
+        accepted = {}
+        refused = 0
         for recipe, entry in sorted(entries.items()):
             if _take_entry(blobs_fd, recipe, entry):
                 accepted[recipe] = entry
             else:
                 refused += 1
-    finally:
-        os.close(blobs_fd)
-    return build_cache.merge_entries(accepted), refused
-
-
-def _open_blobs(src: str) -> int | None:
-    """A descriptor on *src*'s blob directory, or None when there is not one."""
-    try:
-        root_fd = dirfd.opendir(src)
-    except OSError:
-        return None
-    try:
-        return dirfd.opendir_at(root_fd, BLOBS_NAME)
-    except OSError:
-        return None
-    finally:
-        os.close(root_fd)
+        return build_cache.merge_entries(accepted), refused
 
 
 def _take_entry(blobs_fd: int, recipe: str, entry: typing.Any) -> bool:
-    """Verify one entry's blob into the layer cache. True when the entry is usable.
+    if not _RECIPE_RE.fullmatch(recipe) or not isinstance(entry, dict) or not build_cache.entry_is_usable(entry):
+        return False
+    dest = layer_cache_path(entry["layer_digest"])
+    name = os.path.basename(dest)
 
-    Every field is checked before a byte is read, because every one of them is
-    read back out: the digest becomes a filename, and the size and the diff_id go
-    into the manifest a later build publishes. sha256 alone, which is what the
-    only other writer of this cache (`docker/layers.download_blob`) accepts, since
-    an algorithm nothing here can compute cannot be verified.
-    """
-    if not _RECIPE_RE.match(recipe) or not isinstance(entry, dict) or not build_cache.entry_is_usable(entry):
-        return False
-    digest = entry["layer_digest"]
-    algo, _, expected_hex = digest.partition(":")
-    if algo.lower() != "sha256":
-        return False
-    dest = layer_cache_path(digest)
-    if os.path.isfile(dest):
-        # Already the verified bytes for that digest, or absent: the layer
-        # cache's own invariant leaves nothing here to check or to copy.
-        return True
-    try:
-        fd, st = dirfd.open_regular_at(blobs_fd, os.path.basename(dest), os.O_RDONLY)
-    except OSError:
-        return False
-    try:
-        if st.st_size != entry["size"]:
+    with contextlib.ExitStack() as stack:
+        try:
+            cache_fd = open_blob_parent(dest)
+        except FileNotFoundError:
+            cache_fd = None
+        except OSError:
             return False
-        return _publish_verified(fd, dest, expected_hex, entry["diff_id"])
-    finally:
-        os.close(fd)
+        if cache_fd is not None:
+            stack.callback(os.close, cache_fd)
+            if _verified(cache_fd, name, entry):
+                return True
 
-
-def _publish_verified(fd: int, dest: str, expected_hex: str, diff_id: str) -> bool:
-    """Copy the blob behind *fd* into *dest*, or publish nothing at all.
-
-    One pass and two hashes: the bytes as they stand against the digest that names
-    the file, and their gunzipped form against the diff_id the entry claims a
-    manifest will carry. Both are compared inside the `atomic_replace` block, the
-    way `download_blob` compares its own, so a mismatch removes the temporary
-    instead of renaming it over a name the rest of the program then trusts.
-    """
-    compressed = hashlib.sha256()
-    plain = hashlib.sha256()
-    inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    try:
-        with atomic_replace(dest, mode=0o644) as tmp, open(tmp, "wb") as out:
-            while chunk := os.read(fd, _READ_CHUNK):
-                compressed.update(chunk)
-                plain.update(inflate.decompress(chunk))
-                out.write(chunk)
-            plain.update(inflate.flush())
-            out.flush()
-            os.fsync(out.fileno())
-            if compressed.hexdigest() != expected_hex.lower() or f"sha256:{plain.hexdigest()}" != diff_id.lower():
-                raise _RefusedError
-    except (OSError, zlib.error, _RefusedError):
-        return False
+        try:
+            blob = stack.enter_context(tempfile.TemporaryFile())
+            _snapshot(blobs_fd, name, entry, blob)
+            if cache_fd is None:
+                cache_fd = _open_dest_dir(dest)
+                if cache_fd is None:
+                    cache_fd = open_blob_parent(dest)
+                stack.callback(os.close, cache_fd)
+            with atomic_write(name, binary_mode=True, mode=0o644, dir_fd=cache_fd) as out:
+                shutil.copyfileobj(blob, out, _READ_CHUNK)
+        except (OSError, RuntimeError):
+            return False
     return True
 
 
-def _read_dir_index(path: str) -> dict[str, typing.Any]:
-    """The entries the cache directory at *path* holds; {} when it holds none.
-
-    Anything standing under `build-cache.json` that is not one raises, in both
-    directions: on the way in the user asked for it by name, and on the way out an
-    export merges into it, so a document this cannot read is one it must not write
-    over either. A schema version it does not know is that same refusal.
-
-    The read is capped through the function `build_cache` caps its own index with,
-    and for the reason that module gives: `json.loads` stops at end of file, so
-    without a ceiling whoever wrote the directory decides how many bytes a build
-    holds in memory before finding out the document is nonsense.
-    """
+def _read_dir_index(dir_fd: int, path: str) -> dict[str, typing.Any]:
+    """Read a capped index from the same pinned directory as its blobs."""
     name = os.path.join(path, INDEX_NAME)
     try:
-        dir_fd = dirfd.opendir(path)
-    except OSError:
-        return {}
-    try:
-        fd, _st = dirfd.open_regular_at(dir_fd, INDEX_NAME, os.O_RDONLY)
+        fd, _ = dirfd.open_regular_at(dir_fd, INDEX_NAME, os.O_RDONLY)
     except FileNotFoundError:
         return {}
     except OSError as exc:
         raise ValueError(f"'{name}' is not a readable file ({exc.strerror or exc})") from exc
-    finally:
-        os.close(dir_fd)
     try:
         data = json.loads(build_cache._read_capped(fd))
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValueError(f"'{name}' is not a build cache index ({exc})") from exc
     finally:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+        os.close(fd)
 
     if not isinstance(data, dict) or not isinstance(data.get("entries"), dict):
         raise ValueError(f"'{name}' is not a build cache index")
-    if data.get("version") != _SCHEMA_VERSION:
+    if type(data.get("version")) is not int or data["version"] != _SCHEMA_VERSION:
         raise ValueError(f"'{name}' records schema version {data.get('version')!r}, not {_SCHEMA_VERSION}")
     entries: dict[str, typing.Any] = data["entries"]
     return entries

@@ -3,6 +3,7 @@
 # `prune()` evicts least-recently-used first until the pinned size is under the
 # cap.
 
+import hashlib
 import json
 
 from chroot_distro.helpers import build_cache
@@ -18,7 +19,7 @@ def _redirect(monkeypatch, tmp_path):
     return index
 
 
-def _record(monkeypatch, tmp_path, recipe, size, last_used=None):
+def _record(monkeypatch, tmp_path, recipe, size, last_used=None, digest=None):
     """Write one entry directly, controlling last_used."""
     _redirect(monkeypatch, tmp_path)
     index = tmp_path / "build_cache_index.json"
@@ -26,7 +27,7 @@ def _record(monkeypatch, tmp_path, recipe, size, last_used=None):
     if index.exists():
         data = json.loads(index.read_text())
     data["entries"][recipe] = {
-        "layer_digest": LAYER,
+        "layer_digest": digest or "sha256:" + hashlib.sha256(recipe.encode()).hexdigest(),
         "diff_id": DIFF,
         "size": size,
         "image_config_patch": {},
@@ -101,3 +102,11 @@ def test_touch_is_one_index_write_for_a_whole_build(monkeypatch, tmp_path):
     monkeypatch.setattr(build_cache, "_save_index", lambda d: (writes.append(len(d["entries"])), orig_save(d)))
     build_cache.touch(["a", "b"])
     assert writes == [2]
+
+
+
+def test_prune_counts_shared_blob_once(monkeypatch, tmp_path):
+    _record(monkeypatch, tmp_path, "a", 100, last_used=1.0, digest=LAYER)
+    _record(monkeypatch, tmp_path, "b", 100, last_used=2.0, digest=LAYER)
+    assert build_cache.prune(100) == (0, 0)
+    assert build_cache.referenced_layer_digests() == {LAYER}

@@ -159,6 +159,7 @@ def solve_platform(request: BuildRequest) -> PlatformResult:
             target_platform=request.target_platform,
             build_platform=request.build_platform,
             build_contexts=request.build_contexts,
+            progress=request.progress,
         )
         stage = engine.run(request.instructions)
         manifest, image_config = build_manifest_and_config(

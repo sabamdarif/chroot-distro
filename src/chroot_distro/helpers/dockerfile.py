@@ -33,13 +33,11 @@ unset, which is what `${VAR-default}` and `${VAR+value}` test, while `:-` and
 plain lookups.
 """
 
+import io
 import json
-import logging
 import re
 import shlex
 import typing
-
-log = logging.getLogger(__name__)
 
 # All Dockerfile instructions, per
 # https://docs.docker.com/reference/dockerfile/. MAINTAINER is
@@ -69,11 +67,13 @@ _INSTRUCTIONS: frozenset[str] = frozenset(
 
 # Instructions that may carry a here-doc body (<<TAG ... TAG).
 _HEREDOC_INSTRUCTIONS: frozenset[str] = frozenset({"ADD", "COPY", "RUN"})
+_JSON_INSTRUCTIONS = frozenset({"ADD", "CMD", "COPY", "ENTRYPOINT", "RUN", "SHELL", "VOLUME"})
+_FLAG_INSTRUCTIONS = frozenset({"ADD", "COPY", "FROM", "HEALTHCHECK", "RUN"})
 
 # Instructions an ONBUILD may not wrap: another ONBUILD (chaining), and the two
 # that answer for the build rather than for the image it produces. Docker
 # refuses all three.
-_ONBUILD_FORBIDDEN: frozenset[str] = frozenset({"ONBUILD", "FROM", "MAINTAINER"})
+ONBUILD_FORBIDDEN: frozenset[str] = frozenset({"ONBUILD", "FROM", "MAINTAINER"})
 
 # Parser-directive names recognised at the top of a Dockerfile. All
 # other `# k=v` lines after the first non-directive line become
@@ -217,7 +217,7 @@ def _parse_instructions(raw_lines: list[str], start_idx: int, escape_char: str) 
             cur = raw_lines[i]
             accumulated_parts.append(cur)
 
-        accumulated = " ".join(p.strip() for p in accumulated_parts).strip()
+        accumulated = "".join(accumulated_parts).strip()
         if not accumulated:
             i += 1
             continue
@@ -238,17 +238,20 @@ def _parse_instructions(raw_lines: list[str], start_idx: int, escape_char: str) 
         if is_onbuild:
             name, rest = _onbuild_inner(rest, line_no)
 
-        flags, rest = _parse_flags(rest)
+        flags, rest = _parse_flags(rest, line_no)
+        if flags and name not in _FLAG_INSTRUCTIONS:
+            raise DockerfileSyntaxError(f"{name} --{next(iter(flags))} is not supported at line {line_no}.")
         value = rest.strip()
+        exec_form, parsed_value = _try_exec_form(value, name, line_no)
 
         heredocs = []
-        here_tags = _extract_heredoc_tags(value) if name in _HEREDOC_INSTRUCTIONS else []
+        here_tags = _extract_heredoc_tags(value) if not exec_form and name in _HEREDOC_INSTRUCTIONS else []
         # Past the instruction's own line first, then one body after another:
         # each starts where the one before it stopped, which is the line after
         # its closing tag, so a second `<<TAG` does not lose its first line.
         i += 1
         for strip_indent, expand, tag in here_tags:
-            body, i = _collect_heredoc_body(raw_lines, i, tag, strip_indent)
+            body, i = _collect_heredoc_body(raw_lines, i, tag, strip_indent, line_no)
             heredocs.append(
                 {
                     "tag": tag,
@@ -257,8 +260,6 @@ def _parse_instructions(raw_lines: list[str], start_idx: int, escape_char: str) 
                     "body": body,
                 }
             )
-
-        exec_form, parsed_value = _try_exec_form(value)
 
         record: dict[str, typing.Any] = {
             "name": name,
@@ -297,7 +298,7 @@ def _onbuild_inner(rest: str, line_no: int) -> tuple[str, str]:
     if not m:
         raise DockerfileSyntaxError(f"ONBUILD without inner instruction at line {line_no}.")
     inner_name = m.group(1).upper()
-    if inner_name in _ONBUILD_FORBIDDEN:
+    if inner_name in ONBUILD_FORBIDDEN:
         raise DockerfileSyntaxError(f"'{inner_name}' is not allowed as an ONBUILD trigger at line {line_no}.")
     if inner_name not in _INSTRUCTIONS:
         raise DockerfileSyntaxError(f"Invalid ONBUILD inner instruction '{inner_name}' at line {line_no}.")
@@ -341,7 +342,7 @@ def _strip_trailing_escape(line: str, escape_char: str) -> str:
     s = line.rstrip()
     if s.endswith(escape_char):
         s = s[:-1]
-    return s.rstrip()
+    return s
 
 
 # Flags that may legally repeat on one instruction (RUN --mount). Repeats
@@ -360,7 +361,7 @@ def _record_flag(flags: dict[str, typing.Any], key: str, val: str) -> None:
         flags[key] = val
 
 
-def _parse_flags(text: str) -> tuple[dict[str, typing.Any], str]:
+def _parse_flags(text: str, lineno: int) -> tuple[dict[str, typing.Any], str]:
     """Pull leading --key[=value] flags off `text`.
 
     Returns (flags_dict, remaining_text). Flag values that contain
@@ -376,44 +377,22 @@ def _parse_flags(text: str) -> tuple[dict[str, typing.Any], str]:
             break
         key = m.group(1)
         val = m.group(2) if m.group(2) is not None else ""
-        # If the matched value contains quote chars that shlex would
-        # strip, re-parse a single token via shlex to recover the
-        # unquoted form.
-        if "=" in m.group(0):
-            after_eq = m.group(0).split("=", 1)[1]
-            if after_eq and after_eq[0] in ('"', "'"):
-                try:
-                    rest_after = text[m.start() + m.group(0).index("=") + 1 :]
-                    lex = shlex.shlex(rest_after, posix=True)
-                    lex.whitespace_split = True
-                    lex.commenters = ""
-                    val = next(iter(lex))
-                    consumed = m.start() + m.group(0).index("=") + 1 + _shlex_consumed_len(rest_after, val)
-                    _record_flag(flags, key, val)
-                    text = text[consumed:]
-                    continue
-                except (StopIteration, ValueError) as exc:
-                    log.debug("Failed to parse flag with shlex: %s", exc)
+        if val.startswith(('"', "'")):
+            start = m.start(2)
+            source = io.StringIO(text[start:])
+            lex = shlex.shlex(source, posix=True)
+            lex.whitespace_split = True
+            lex.commenters = ""
+            try:
+                val = next(lex)
+            except (StopIteration, ValueError) as exc:
+                raise DockerfileSyntaxError(f"Invalid --{key} at line {lineno}: {exc}.") from exc
+            _record_flag(flags, key, val)
+            text = text[start + source.tell() :]
+            continue
         _record_flag(flags, key, val)
         text = text[m.end() :]
     return flags, text
-
-
-def _shlex_consumed_len(source: str, parsed_token: str) -> int:
-    """Best-effort: count source bytes that shlex consumed for one token."""
-    if not source:
-        return 0
-    quote = source[0]
-    if quote in ('"', "'"):
-        i = 1
-        while i < len(source) and source[i] != quote:
-            # Honour POSIX backslash-escape inside double quotes.
-            if quote == '"' and source[i] == "\\" and i + 1 < len(source):
-                i += 2
-                continue
-            i += 1
-        return i + 1
-    return len(parsed_token)
 
 
 def _extract_heredoc_tags(value: str) -> list[tuple[bool, bool, str]]:
@@ -424,12 +403,30 @@ def _extract_heredoc_tags(value: str) -> list[tuple[bool, bool, str]]:
     COPY/ADD side acts on it: a RUN body is the shell's to expand.
     """
     tags = []
-    for m in _HEREDOC_RE.finditer(value):
-        tags.append((bool(m.group(1)), not m.group(2), m.group(3)))
+    quote = ""
+    i = 0
+    while i < len(value):
+        char = value[i]
+        if char == "\\" and quote != "'":
+            i += 2
+            continue
+        if quote:
+            if char == quote:
+                quote = ""
+        elif char in ("'", '"'):
+            quote = char
+        elif value.startswith("<<<", i):
+            i += 3
+            continue
+        elif match := _HEREDOC_RE.match(value, i):
+            tags.append((bool(match.group(1)), not match.group(2), match.group(3)))
+            i = match.end()
+            continue
+        i += 1
     return tags
 
 
-def _collect_heredoc_body(raw_lines: list[str], start_i: int, tag: str, strip_indent: bool) -> tuple[str, int]:
+def _collect_heredoc_body(raw_lines: list[str], start_i: int, tag: str, strip_indent: bool, lineno: int) -> tuple[str, int]:
     """Read raw lines until the line that exactly matches `tag`.
 
     With strip_indent (i.e. <<-TAG), leading tabs are stripped from
@@ -447,22 +444,23 @@ def _collect_heredoc_body(raw_lines: list[str], start_i: int, tag: str, strip_in
             return "\n".join(body) + ("\n" if body else ""), i + 1
         body.append(line.lstrip("\t") if strip_indent else line)
         i += 1
-    raise DockerfileSyntaxError(f"Unterminated here-doc body for tag '{tag}'.")
+    raise DockerfileSyntaxError(f"Unterminated here-doc body for tag '{tag}' at line {lineno}.")
 
 
-def _try_exec_form(value: str) -> tuple[bool, list[str] | None]:
+def _try_exec_form(value: str, name: str, lineno: int) -> tuple[bool, list[str] | None]:
     """Detect JSON-array exec form. Returns (is_exec_form, parsed_list_or_None)."""
-    s = value.strip()
-    if not (s.startswith("[") and s.endswith("]")):
+    if name not in _JSON_INSTRUCTIONS or not value.startswith("["):
         return False, None
     try:
-        parsed = json.loads(s)
-    except (json.JSONDecodeError, ValueError):
-        return False, None
-    if not isinstance(parsed, list):
+        parsed = json.loads(value)
+    except (ValueError, RecursionError) as exc:
+        if value.startswith('["') or re.match(r'^\[\s*"(?:[^"\\]|\\.)*"\s*,', value):
+            raise DockerfileSyntaxError(f"Invalid {name} JSON array at line {lineno}: {exc}.") from exc
         return False, None
     if not all(isinstance(x, str) for x in parsed):
-        return False, None
+        raise DockerfileSyntaxError(f"{name} JSON array must contain only strings at line {lineno}.")
+    if not parsed and name in {"RUN", "SHELL"}:
+        raise DockerfileSyntaxError(f"{name} needs a command at line {lineno}.")
     return True, parsed
 
 

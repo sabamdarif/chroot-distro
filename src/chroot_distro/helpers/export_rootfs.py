@@ -17,6 +17,7 @@ archive root. Device nodes are skipped because a session recreates /dev.
 """
 
 import contextlib
+import errno
 import itertools
 import os
 import sys
@@ -30,9 +31,10 @@ else:
 from chroot_distro import dirfd
 from chroot_distro.atomic import atomic_write
 from chroot_distro.helpers.docker.cache import layer_cache_path
-from chroot_distro.helpers.docker.layers import apply_layer
+from chroot_distro.helpers.docker.layers import apply_cached_layer
 from chroot_distro.helpers.tar_write import write_tree
 from chroot_distro.progress import REDRAW_THRESHOLD_BYTES, clear_bar, draw_bytes_bar
+from chroot_distro.syscalls._libc import rename_noreplace_at
 
 _TAR_MODES = {
     ".tar": "w",
@@ -72,7 +74,7 @@ def _materialize(layers: list[dict[str, typing.Any]], rootfs_fd: int) -> None:
         layer_path = layer_cache_path(digest)
         if not os.path.isfile(layer_path):
             raise RuntimeError(f"Layer blob {digest} is missing from the cache; cannot rebuild the rootfs.")
-        apply_layer(layer_path, rootfs_fd)
+        apply_cached_layer(layer_path, digest, layer.get("size"), rootfs_fd)
 
 
 @contextlib.contextmanager
@@ -87,7 +89,7 @@ def _materialized_rootfs(
     Made under the build's own scratch root, so teardown removes it with the
     rest; the tag only names the subdirectory, and an itertools count keeps two
     exports of one image from colliding on it. The fd is used for layer
-    application and tar export, while the directory export uses the path.
+    application and both forms of export.
     """
     name = f"export-{next(_export_seq)}-{tag.replace('/', '_')}"
     os.mkdir(name, 0o700, dir_fd=scratch_fd)
@@ -112,9 +114,6 @@ def write_rootfs_tar(
     `oci_writer.write_oci_archive` gives: the output directory is the user's,
     and a reopened temporary can be swapped before the rename publishes it.
     """
-    if not layers:
-        raise RuntimeError("No layers to export; cannot write a rootfs tarball.")
-
     mode = _detect_tar_mode(out_path)
     with _materialized_rootfs(layers, scratch_path, scratch_fd, tag) as (_, rootfs_fd):
         done_size = 0
@@ -129,7 +128,7 @@ def write_rootfs_tar(
 
         try:
             with (
-                atomic_write(os.path.abspath(out_path), binary_mode=True) as tmp_fh,
+                atomic_write(os.path.abspath(out_path), binary_mode=True, replace=False) as tmp_fh,
                 tarfile.open(fileobj=tmp_fh, mode=mode) as tf,  # type: ignore[call-overload]
             ):
                 write_tree(tf, rootfs_fd, "", on_read=on_read, output=os.fstat(tmp_fh.fileno()))
@@ -150,17 +149,29 @@ def export_local_dir(
     copy lands in a tree made here rather than merging into one the user pointed
     at.
     """
-    if not layers:
-        raise RuntimeError("No layers to export; cannot copy out a rootfs.")
-
-    with _materialized_rootfs(layers, scratch_path, scratch_fd, tag) as (rootfs_path, _fd):
-        os.makedirs(dest_dir, mode=0o755)
-        # Reopen by path: the materialized descriptor's offset sits at the end
-        # after the layer walk, and a scandir off it would see an empty tree.
-        src_fd = dirfd.opendir(rootfs_path)
-        dest_fd = dirfd.opendir(dest_dir)
-        try:
-            dirfd.copy_tree_at(src_fd, dest_fd)
-        finally:
-            os.close(src_fd)
-            os.close(dest_fd)
+    parent, name = os.path.split(os.path.abspath(dest_dir))
+    os.makedirs(parent, exist_ok=True)
+    parent_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with (
+            _materialized_rootfs(layers, scratch_path, scratch_fd, tag) as (_, rootfs_fd),
+            dirfd.scratch_dir_at(parent_fd) as (temporary, dest_fd),
+        ):
+            original = os.fstat(dest_fd)
+            try:
+                source_fd = dirfd.reopen(rootfs_fd)
+                try:
+                    dirfd.copy_tree_at(source_fd, dest_fd)
+                finally:
+                    os.close(source_fd)
+                os.fchmod(dest_fd, 0o755)
+                os.fsync(dest_fd)
+                if not dirfd._same_entry_at(parent_fd, temporary, original):
+                    raise OSError(errno.ESTALE, "staged rootfs directory was replaced", dest_dir)
+                rename_noreplace_at(parent_fd, temporary, parent_fd, name)
+                os.fsync(parent_fd)
+            finally:
+                if dirfd._same_entry_at(parent_fd, temporary, original):
+                    dirfd.rmtree_at(parent_fd, temporary, force=True)
+    finally:
+        os.close(parent_fd)

@@ -12,6 +12,8 @@ from chroot_distro.helpers.build_engine.run_mounts import (
 )
 
 
+pytestmark = pytest.mark.usefixtures("mock_build_ownership")
+
 def _instr(flags, lineno=7):
     return {"name": "RUN", "flags": flags, "lineno": lineno}
 
@@ -212,7 +214,7 @@ def test_bind_escape_rejected(env):
     """.. components are clamped inside the context, so ../../etc is not found."""
     engine, stage = env
     m = _mount("type=bind,target=/x,source=../../etc")
-    with pytest.raises(BuildError, match="not found"), run_mount_session(engine, stage, [m]):
+    with pytest.raises(BuildError, match="escapes"), run_mount_session(engine, stage, [m]):
         pass
 
 
@@ -245,7 +247,7 @@ def test_bind_ro_mounted_and_unmounted(env):
         with run_mount_session(engine, stage, [m]):
             sm.assert_called_once()
             args, kwargs = sm.call_args
-            assert args[0] == os.path.join(engine.build_dir, "sub")
+            assert args[0].startswith(engine.tmp_root) and os.path.isdir(args[0])
             assert args[1] == os.path.join(stage.rootfs_dir, "mnt/x")
             assert kwargs["options"] == "ro"
         su.assert_called_once_with(os.path.join(stage.rootfs_dir, "mnt/x"), holder=None)
@@ -351,8 +353,8 @@ def test_tmpfs_uses_special_mount(env):
 
 def test_secret_without_cli_secret_rejected(env):
     engine, stage = env
-    m = _mount("type=secret,id=tok")
-    with pytest.raises(BuildError, match="--secret id=tok"), run_mount_session(engine, stage, [m]):
+    m = _mount("type=secret,id=tok,required")
+    with pytest.raises(BuildError, match="requires --secret"), run_mount_session(engine, stage, [m]):
         pass
 
 
@@ -473,7 +475,7 @@ def test_ssh_sets_auth_sock_env(env, tmp_path):
 
 def test_ssh_without_cli_flag_rejected(env):
     engine, stage = env
-    m = _mount("type=ssh")
+    m = _mount("type=ssh,required")
     with pytest.raises(BuildError, match="--ssh"), run_mount_session(engine, stage, [m]):
         pass
 
@@ -513,7 +515,7 @@ def test_bind_from_stage_rootfs(env, tmp_path):
         patch("chroot_distro.helpers.mount_manager.safe_unmount"),
         run_mount_session(engine, stage, [m]),
     ):
-        assert sm.call_args[0][0] == os.path.join(_Ref.rootfs_dir, "opt")
+        assert os.path.isdir(sm.call_args[0][0]) and sm.call_args[0][0].startswith(engine.tmp_root)
 
 
 # ── the target is a name the image can aim ────────────────────────────────────
@@ -618,3 +620,19 @@ def test_the_scratch_removal_follows_the_pinned_root_not_the_name(env, tmp_path)
 
     assert not os.path.exists(os.path.join(moved, scratch))
     assert os.path.isfile(os.path.join(engine.tmp_root, scratch, "kept"))
+
+
+def test_missing_optional_secret_and_ssh_are_skipped(env):
+    engine, stage = env
+    with (
+        patch("chroot_distro.helpers.mount_manager.safe_mount") as mount,
+        run_mount_session(engine, stage, [_mount("type=secret,id=tok"), _mount("type=ssh")]) as added_env,
+    ):
+        assert added_env == {}
+        mount.assert_not_called()
+
+
+@pytest.mark.parametrize("flag", ["mode=10000", "uid=-1", "gid=4294967295", "source=x", "rw"])
+def test_secret_mount_rejects_invalid_or_unsupported_options(flag):
+    with pytest.raises(BuildError, match="line"):
+        _mount(f"type=secret,id=tok,{flag}")

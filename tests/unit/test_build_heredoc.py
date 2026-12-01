@@ -20,6 +20,8 @@ from chroot_distro.helpers.dockerfile import parse_dockerfile
 SHELL = ["/bin/sh", "-c"]
 
 
+pytestmark = pytest.mark.usefixtures("mock_build_ownership")
+
 def _run(text):
     """The single RUN record `text` parses to."""
     _, instructions = parse_dockerfile(text)

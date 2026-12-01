@@ -588,9 +588,9 @@ Build an image from a Dockerfile, like `docker build` but without Docker. `PATH`
 | `--platform LIST`                 | Build one image per platform, comma-separated (`linux/amd64,linux/arm64`). Can be given more than once.                                                                                |
 | `--target STAGE`                  | Stop at a named stage of a multi-stage build.                                                                                                                                          |
 | `-o`, `--output FILE`             | Also save the image as an OCI tarball (`.oci.tar`, `.oci.tar.gz`, `.oci.tar.xz`). Can be given more than once.                                                                         |
-| `--export type=...,dest=...`      | Export the rootfs itself: `type=local,dest=DIR` as a directory, `type=tar,dest=FILE` as a plain tarball. One platform, your own CPU. More than once.                                   |
+| `--export type=...,dest=...`      | Export the rootfs itself: `type=local,dest=DIR` as a directory, `type=tar,dest=FILE` as a plain tarball. A platform runnable on the host is selected from a matrix. More than once.                                   |
 | `--install-as NAME`               | Install the built image under a new container name after the build.                                                                                                                      |
-| `--secret id=NAME[,src=PATH]`     | Give a secret to `RUN --mount=type=secret` steps. Without `src=`, the value comes from the environment variable `NAME`. Secrets never end up in the image.                             |
+| `--secret id=NAME[,src=PATH]`     | Mount a secret for a RUN step. Without `src=`, read it from the environment variable `NAME`. A step can copy that data into the image. |
 | `--ssh ID[=SOCK]`                 | Give an SSH agent socket to `RUN --mount=type=ssh` steps. Default socket is `$SSH_AUTH_SOCK`.                                                                                          |
 | `--no-cache`                      | Rebuild every step from scratch instead of reusing cached steps.                                                                                                                       |
 | `--allow-insecure`                | Allow untrusted certificates and plain HTTP when importing or exporting registry build cache. Docker Hub always uses verified HTTPS. |
@@ -598,7 +598,7 @@ Build an image from a Dockerfile, like `docker build` but without Docker. `PATH`
 | `--cache-to type=local,dest=DIR`  | Save this build's cached steps into `DIR`. `type=registry,ref=REF` pushes them to a registry. Can be given more than once.                                                             |
 | `--progress MODE`                 | Output style: `auto`, `plain`, `tty`, or `rawjson`.                                                                                                                                    |
 | `-v`, `--verbose`                 | Show each instruction and full `RUN` output.                                                                                                                                           |
-| `-q`, `--quiet`                   | Only show errors.                                                                                                                                                                      |
+| `-q`, `--quiet`                   | Hide build progress and RUN stdout. RUN stderr remains visible. |
 
 `RUN` steps need root because they execute inside the half-built image.
 
@@ -631,7 +631,11 @@ These fail with a clear error rather than being ignored:
 
 A `# syntax=` line naming anything but `docker/dockerfile` asks for a frontend program that this cannot fetch or run. The build warns and reads the file as an ordinary Dockerfile.
 
-A `.dockerignore` file in the context excludes files from `COPY` and `ADD`, with Docker's own rules: `*` and `?` stop at a `/`, `**` spans any number of folders, `!` puts a file back, the last matching line decides, and naming a folder covers everything inside it.
+For raw JSON progress, stdout contains only JSON events. Guest stdout and stderr both go to stderr.
+
+A missing secret or SSH agent is skipped unless its mount declares `required=true`. Secret files are read-only and are removed after the step.
+
+A `.dockerignore` file in the context excludes files from `COPY` and `ADD`: `*` and `?` stop at a `/`, `**` spans any number of folders, `!` puts a file back, the last matching line decides, and naming a folder covers everything inside it.
 
 #### Named build contexts
 
@@ -646,7 +650,7 @@ A Dockerfile then refers to the name from `FROM` or from `COPY --from=`:
 ```dockerfile
 FROM alpine
 COPY --from=assets logo.png /usr/share/myapp/
-FROM assets AS bundled   # a local folder: scratch plus the tree copied in
+FROM assets AS bundled
 ```
 
 The value is a local folder or an image reference. A folder is read like the main build context, with its own `.dockerignore`; a stage `FROM` one starts empty and copies the folder in. An image reference is pulled and used as a base. A stage declared with `AS` in the same Dockerfile still wins over a same-named context, as in Docker. Git URLs are refused (there is no git client here): clone the repository yourself and pass the checkout as a local folder.
@@ -663,6 +667,9 @@ Where those images end up:
 - Every `--tag` records every platform in the local cache: `install myapp:1.0` installs yours, `install myapp:1.0 -a arm64` the other.
 - `--install-as` installs one container, so it takes the platform your host can run and refuses a set with nothing your host runs.
 
+Each output is published separately after all platform builds succeed. If a later
+export or install fails, earlier outputs and published tags remain available.
+
 ```sh
 chroot-distro build -t myapp:1.0 --install-as myapp .
 chroot-distro build -t myapp:1.0 --platform linux/amd64,linux/arm64 -o myapp.oci.tar .
@@ -677,9 +684,13 @@ chroot-distro build -t myapp:1.0 --export type=tar,dest=rootfs.tar.gz .
 chroot-distro build -t myapp:1.0 --export type=local,dest=./rootfs .
 ```
 
-`type=tar` writes a plain tarball (compression picked from the extension), `type=local` a plain directory. Both hold the rootfs the image describes and nothing else: no manifest, no layer blobs. Ownership stays numeric, so an image built for a non-root user extracts correctly. Neither destination may already exist.
+`type=tar` writes a plain tarball (compression picked from the extension), `type=local` a plain directory. Both hold the rootfs the image describes and nothing else: no manifest, no layer blobs. Ownership stays numeric, so an image built for a non-root user extracts correctly. Neither destination may already exist. A zero-layer image exports an empty directory or tarball.
 
 #### Cache import and export
+
+RUN steps with bind mounts or requested namespace isolation execute again on
+each build. Other RUN steps can reuse cache entries whose execution inputs and
+layer bytes match.
 
 `build` remembers every `RUN` it executed, but only on the machine that ran it. `--cache-to` writes what this build's steps produced somewhere else, and `--cache-from` reads it back, so a fresh CI runner can start with the cache the last one finished with.
 

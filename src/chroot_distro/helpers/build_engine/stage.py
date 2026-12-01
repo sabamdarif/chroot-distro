@@ -39,6 +39,7 @@ class Stage:
         "base_image_ref",
         "base_manifest_digest",
         "declared_args",
+        "declared_cmd",
         "dir_fd",
         "env",
         "image_config",
@@ -79,6 +80,7 @@ class Stage:
         self.env: dict[str, str] = {}
         self.args: dict[str, str] = {}
         self.declared_args: set[str] = set()
+        self.declared_cmd = False
         self.workdir = "/"
         self.user = ""
         self.shell = ["/bin/sh", "-c"]

@@ -296,7 +296,13 @@ def _run() -> None:
         handler = _resolve_handler(canonical)
         if handler is None:
             raise ChrootDistroError(f"unknown command {command!a}.")
-        handler(args)
+        if canonical in {"build", "clear-cache", "diff", "install", "push", "rename", "reset", "restore"}:
+            from chroot_distro.locking import cache_activity
+
+            with cache_activity(exclusive=canonical == "clear-cache"):
+                handler(args)
+        else:
+            handler(args)
     except StdoutError:
         raise
     except (ChrootDistroError, NotImplementedError) as exc:

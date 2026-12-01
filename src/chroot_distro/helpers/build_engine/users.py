@@ -15,9 +15,8 @@ regular file, or that leads out, reads as absent.
 Nothing bounds how large an image's passwd file is, so the read is capped and a
 line the cap cut in half is dropped rather than parsed.
 
-Every failure falls back to the caller's default: uid 0 for a USER, and the
-resolved uid for a group that was not named. A name this lookup cannot find
-therefore builds as root rather than failing the build.
+Named users and groups must exist. COPY uses the UID as the GID for a
+numeric owner without a group. RUN uses the passwd entry when available.
 """
 
 import contextlib
@@ -27,6 +26,7 @@ import stat
 import typing
 
 from chroot_distro import dirfd
+from chroot_distro.helpers.build_engine.errors import BuildError
 
 log = logging.getLogger(__name__)
 
@@ -157,26 +157,88 @@ def resolve_id(rootfs_dir: str, name: str, is_group: bool, default: int, *, root
     return default
 
 
-def resolve_chown(rootfs_dir: str, chown: str, *, root_fd: int | None = None) -> tuple[int, int]:
-    """Resolve --chown=user[:group] against the rootfs /etc/passwd."""
-    if ":" in chown:
-        user, group = chown.split(":", 1)
+def _account_id(value: str) -> int | None:
+    if value.isascii() and value.isdecimal() and len(value.lstrip("0")) <= 10:
+        number = int(value.lstrip("0") or "0")
+        if number < 2**32 - 1:
+            return number
+    return None
+
+
+def _read_accounts(rootfs: str, path: str, root_fd: int | None) -> list[list[str]]:
+    stream = _open_guest_file(rootfs, path, root_fd)
+    if stream is None:
+        return []
+    with stream:
+        return [line.split(":") for line in _read_capped(stream).splitlines()]
+
+
+def _identity(
+    rootfs: str, spec: str, root_fd: int | None, *, for_copy: bool,
+) -> tuple[int, int, list[str]]:
+    user, separator, group = spec.partition(":")
+    uid = _account_id(user)
+    username = ""
+    if uid is None and (not user or user.isdecimal()):
+        raise BuildError(f"Invalid build user {user!r}.")
+    if separator and not group:
+        raise BuildError(f"Missing group in build identity {spec!r}.")
+
+    if uid is None or not for_copy:
+        for row in _read_accounts(rootfs, "/etc/passwd", root_fd):
+            if len(row) < 4:
+                continue
+            account_uid = _account_id(row[2])
+            if (uid is None and row[0] == user) or (uid is not None and account_uid == uid):
+                uid = account_uid
+                primary = _account_id(row[3])
+                if uid is None or primary is None:
+                    raise BuildError(f"Invalid IDs for build user {user!r}.")
+                username = row[0]
+                break
+        else:
+            primary = 0
     else:
-        user, group = chown, ""
-    uid = resolve_id(rootfs_dir, user, is_group=False, default=0, root_fd=root_fd)
-    gid = resolve_id(rootfs_dir, group, is_group=True, default=uid, root_fd=root_fd) if group else uid
+        primary = uid
+    if uid is None:
+        raise BuildError(f"Build user {user!r} was not found in the image.")
+
+    if group:
+        gid = _account_id(group)
+        if gid is None and not group.isdecimal():
+            for row in _read_accounts(rootfs, "/etc/group", root_fd):
+                if len(row) >= 3 and row[0] == group:
+                    gid = _account_id(row[2])
+                    break
+        if gid is None:
+            raise BuildError(f"Build group {group!r} is invalid or missing from the image.")
+        return uid, gid, []
+
+    groups: list[str] = []
+    if username and not for_copy:
+        for row in _read_accounts(rootfs, "/etc/group", root_fd):
+            if len(row) < 4 or username not in row[3].split(","):
+                continue
+            gid = _account_id(row[2])
+            if gid is not None and gid != primary and str(gid) not in groups:
+                groups.append(str(gid))
+    return uid, primary, groups
+
+
+def resolve_chown(rootfs_dir: str, chown: str, *, root_fd: int | None = None) -> tuple[int, int]:
+    """Resolve a COPY or ADD ownership override."""
+    uid, gid, _ = _identity(rootfs_dir, chown, root_fd, for_copy=True)
     return uid, gid
 
 
-def resolve_user_for_chroot(rootfs_dir: str, user_spec: str, *, root_fd: int | None = None) -> tuple[int, int]:
-    """Resolve a USER directive's value into a (uid, gid) pair."""
+def resolve_run_identity(rootfs_dir: str, user_spec: str, *, root_fd: int | None = None) -> tuple[int, int, list[str]]:
+    """Resolve RUN UID, primary GID and supplementary groups through the pinned image."""
     if not user_spec:
-        return (0, 0)
-    spec = str(user_spec).strip()
-    if ":" in spec:
-        u, g = spec.split(":", 1)
-    else:
-        u, g = spec, ""
-    uid = resolve_id(rootfs_dir, u, is_group=False, default=0, root_fd=root_fd)
-    gid = resolve_id(rootfs_dir, g, is_group=True, default=uid, root_fd=root_fd) if g else uid
+        return 0, 0, []
+    return _identity(rootfs_dir, user_spec, root_fd, for_copy=False)
+
+
+def resolve_user_for_chroot(rootfs_dir: str, user_spec: str, *, root_fd: int | None = None) -> tuple[int, int]:
+    """Resolve the owner of a directory created by WORKDIR."""
+    uid, gid, _ = resolve_run_identity(rootfs_dir, user_spec, root_fd=root_fd)
     return uid, gid

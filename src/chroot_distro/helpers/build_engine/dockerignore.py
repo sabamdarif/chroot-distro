@@ -27,12 +27,16 @@ that will not compile is dropped the same way, for the same reason.
 `Dockerfile` and `.dockerignore` are never ignored, matching Docker.
 """
 
+import contextlib
 import functools
 import glob as _glob
 import logging
 import os
 import posixpath
 import re
+
+from chroot_distro import dirfd
+from chroot_distro.message import quote_path
 
 log = logging.getLogger(__name__)
 
@@ -45,12 +49,17 @@ _BOM = "\ufeff"
 _ESCAPE = frozenset(".+()|{}$")
 
 
-def load_dockerignore(build_dir: str) -> list[str]:
+def load_dockerignore(build_dir: str, *, root_fd: int | None = None) -> list[str]:
     """Return the cleaned `.dockerignore` patterns from *build_dir*."""
     path = os.path.join(build_dir, ".dockerignore")
     patterns: list[str] = []
     try:
-        with open(path) as fh:
+        with contextlib.ExitStack() as stack:
+            if root_fd is None:
+                fh = stack.enter_context(open(path, encoding="utf-8", errors="replace"))
+            else:
+                fd, _ = dirfd.open_regular_at(root_fd, ".dockerignore", os.O_RDONLY)
+                fh = stack.enter_context(os.fdopen(fd, encoding="utf-8", errors="replace"))
             for lineno, line in enumerate(fh):
                 raw = line.rstrip("\n").rstrip("\r")
                 if lineno == 0:
@@ -66,7 +75,7 @@ def load_dockerignore(build_dir: str) -> list[str]:
     except FileNotFoundError as exc:
         log.debug("No .dockerignore found at %s: %s", path, exc)
     except OSError as exc:
-        log.warning("Failed to load .dockerignore at %s: %s", path, exc)
+        log.warning("Failed to load .dockerignore at %s: %s", quote_path(path), quote_path(str(exc)))
     return patterns
 
 

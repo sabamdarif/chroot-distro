@@ -55,9 +55,7 @@ from chroot_distro.helpers.build_engine.constants import (
     EXPANDS_VARS,
     PREDEFINED_ARGS,
     is_host_exec_var,
-    needs_chroot,
 )
-from chroot_distro.helpers.build_engine.dockerignore import load_dockerignore
 from chroot_distro.helpers.build_engine.errors import BuildError
 from chroot_distro.helpers.build_engine.events import (
     BuildEvent,
@@ -70,18 +68,21 @@ from chroot_distro.helpers.build_engine.parsing import split_args
 from chroot_distro.helpers.build_engine.stage import Stage
 from chroot_distro.helpers.docker import (
     InvalidReferenceError,
-    apply_layer,
     layer_cache_path,
     parse_reference,
     pull_image,
 )
-from chroot_distro.helpers.dockerfile import DockerfileSyntaxError, expand_vars, parse_dockerfile
+from chroot_distro.helpers.docker.layers import apply_cached_layer
+from chroot_distro.helpers.dockerfile import ONBUILD_FORBIDDEN, DockerfileSyntaxError, expand_vars, parse_dockerfile
 from chroot_distro.helpers.rootfs import write_hosts, write_resolv_conf
-from chroot_distro.message import log_info
+from chroot_distro.message import log_info, quote_path
 
 log = logging.getLogger(__name__)
 
 _FROM_RE = re.compile(r"^\s*(\S+)(?:\s+AS\s+(\S+))?\s*$", re.IGNORECASE)
+
+
+_STAGE_NAME = re.compile(r"[a-z][a-z0-9_.-]*")
 
 
 @dataclasses.dataclass
@@ -96,6 +97,7 @@ class StagePlan:
 
     name: str
     platform: Platform
+    base: str
     runs: bool = False
 
 
@@ -126,7 +128,7 @@ def _from_parts(value: str, lineno: int) -> tuple[str, str]:
     m = _FROM_RE.match(value)
     if not m:
         raise BuildError(f"Invalid FROM at line {lineno}: {value!r}")
-    return m.group(1), m.group(2) or ""
+    return m.group(1), (m.group(2) or "").lower()
 
 
 def _from_platform(raw: typing.Any, scope: dict[str, str | None], default: Platform, lineno: int) -> Platform:
@@ -135,13 +137,20 @@ def _from_platform(raw: typing.Any, scope: dict[str, str | None], default: Platf
         return default
     if not isinstance(raw, str) or not raw.strip():
         raise BuildError(f"FROM --platform needs a value (line {lineno}).")
-    value = expand_vars(raw, scope).strip()
+    value = _expand_at(raw, scope, "FROM", lineno).strip()
     if not value:
         raise BuildError(f"FROM --platform={raw} expanded to nothing (line {lineno}).")
     try:
         return parse_platform(value)
     except ValueError as exc:
         raise BuildError(f"FROM --platform={value}: {exc} (line {lineno}).") from exc
+
+
+def _expand_at(value: str, scope: dict[str, str | None], instruction: str, lineno: int) -> str:
+    try:
+        return expand_vars(value, scope)
+    except DockerfileSyntaxError as exc:
+        raise BuildError(f"{instruction} at line {lineno}: {exc}") from exc
 
 
 def plan_stages(
@@ -184,15 +193,15 @@ def plan_stages(
             if "platform" in flags:
                 raise BuildError(f"{name} --platform is not supported (line {lineno}); only FROM takes one.")
             if name == "ARG" and not seen_from:
-                for key, default in split_args(instr["value"]):
+                for key, default in split_args(instr["value"], lineno):
                     if not key:
                         continue
                     if key in user_build_args:
                         global_args[key] = user_build_args[key]
                     elif default is not None:
                         scope = _from_scope(global_args, target_platform, build_platform)
-                        global_args[key] = expand_vars(default, scope)
-            elif plans and needs_chroot([instr]):
+                        global_args[key] = _expand_at(default, scope, name, lineno)
+            elif plans and name == "RUN":
                 plans[-1].runs = True
             continue
 
@@ -203,11 +212,16 @@ def plan_stages(
 
         scope = _from_scope(global_args, target_platform, build_platform)
         value = instr["value"] if isinstance(instr["value"], str) else ""
-        base_ref, stage_name = _from_parts(expand_vars(value, scope), lineno)
+        base_ref, stage_name = _from_parts(_expand_at(value, scope, name, lineno), lineno)
+        if stage_name:
+            if stage_name in {"scratch", "context"} or _STAGE_NAME.fullmatch(stage_name) is None:
+                raise BuildError(f"Invalid stage name {stage_name!r} at line {lineno}.")
+            if stage_name in by_name:
+                raise BuildError(f"Duplicate stage name {stage_name!r} at line {lineno}.")
         platform = _from_platform(flags.get("platform"), scope, target_platform, lineno)
-        if base_ref in by_name:
-            platform = by_name[base_ref]
-        plans.append(StagePlan(name=stage_name, platform=platform))
+        if base_ref.lower() in by_name:
+            platform = by_name[base_ref.lower()]
+        plans.append(StagePlan(name=stage_name, platform=platform, base=base_ref))
         # `COPY --from=0` and `FROM 0` reach a stage by index, so the engine
         # registers both names and the plan has to know both as well.
         by_name[str(len(plans) - 1)] = platform
@@ -383,6 +397,7 @@ class BuildEngine:
         target_platform: Platform | None = None,
         build_platform: Platform | None = None,
         build_contexts: dict[str, str] | None = None,
+        progress: str = "",
     ):
         self.build_dir = os.path.abspath(build_dir)
         # `--build-context name=...`, keys lowercased: FROM and COPY --from
@@ -401,9 +416,10 @@ class BuildEngine:
         self.target_arch_docker = self.target_platform.architecture
         self.host_arch_docker = self.build_platform.architecture
         self.user_build_args = dict(user_build_args)
-        self.target_stage = target_stage
+        self.target_stage = target_stage.lower() if target_stage else None
         self.verbose = verbose
         self.quiet = quiet
+        self.progress = progress
         self.no_cache = no_cache
         self.emulator = emulator
         # How RUN steps are separated from the host: "none" (plain chroot),
@@ -428,10 +444,6 @@ class BuildEngine:
         # The recipe hash of every RUN this run dispatched, hit or built. What
         # `--cache-to` exports is the index entries these name.
         self.step_recipes: set[str] = set()
-        self.ignore_patterns = load_dockerignore(self.build_dir)
-        # One .dockerignore per named local context, loaded when a COPY first
-        # reads from it; the pattern lists are small and most builds name none.
-        self._context_ignore: dict[str, list[str]] = {}
         # LD_* names the Dockerfile set and the host-side chroot exec was
         # refused (run_step._refuse_host_exec). Kept per build so a name is
         # named once rather than once per RUN step.
@@ -439,7 +451,6 @@ class BuildEngine:
         # True only while the base image's ONBUILD triggers run, so do_env can
         # tell a stranger's ENV line from the author's.
         self.firing_onbuild = False
-        self._stop_after = False
         self._step_no = 0
         self._step_total = 0
 
@@ -449,13 +460,16 @@ class BuildEngine:
 
         self._step_total = len(instructions)
         for instr in instructions:
+            if instr["name"] == "FROM" and self.target_stage and self.current and self.current.name == self.target_stage:
+                break
             self._step_no += 1
             self._announce(instr)
             t0 = time.monotonic()
-            self._dispatch(instr)
+            try:
+                self._dispatch(instr)
+            except DockerfileSyntaxError as exc:
+                raise BuildError(f"{instr['name']} at line {instr['lineno']}: {exc}") from exc
             self.reporter.emit(self._event("step_finished", instr, duration=time.monotonic() - t0))
-            if self._stop_after:
-                break
 
         if self.current is None:
             raise BuildError("Dockerfile contains no FROM instruction.")
@@ -483,10 +497,6 @@ class BuildEngine:
                 f"the Dockerfile (known stages: "
                 f"{', '.join(named_stages) or 'none'})."
             )
-
-    def _expand_for_from(self, value: str) -> str:
-        """Expand variables for a FROM line using global ARGs only."""
-        return expand_vars(value, _from_scope(self.global_args, self.target_platform, self.build_platform))
 
     def platform_args(self) -> dict[str, str]:
         """The automatic TARGET*/BUILD* values a bare `ARG NAME` re-exposes in a stage."""
@@ -530,7 +540,7 @@ class BuildEngine:
     def _dispatch(self, instr: dict[str, typing.Any]) -> None:
         name = instr["name"]
         if name == "FROM":
-            self._do_from(instr)
+            self._do_from()
             return
         if self.current is None:
             if name == "ARG":
@@ -605,6 +615,8 @@ class BuildEngine:
         raw_value = instr.get("value", "")
         if expand_value and isinstance(raw_value, str):
             new["value"] = expand_vars(raw_value, env)
+        elif expand_value and isinstance(raw_value, list):
+            new["value"] = [expand_vars(item, env) for item in raw_value]
 
         def _expand_flag(v: typing.Any) -> typing.Any:
             if isinstance(v, str):
@@ -637,21 +649,10 @@ class BuildEngine:
             scope[k] = v
         return scope
 
-    def _do_from(self, instr: dict[str, typing.Any]) -> None:
-        # The FROM after the --target stage ends this invocation.
-        if self.target_stage and self.current is not None and self.current.name == self.target_stage:
-            self._stop_after = True
-            return
-
-        value = self._expand_for_from(
-            instr["value"] if isinstance(instr["value"], str) else "",
-        )
-        base_ref, stage_name = _from_parts(value, instr["lineno"])
-
+    def _do_from(self) -> None:
         idx = len(self.stages_by_idx)
-        # Every FROM before this one made a stage, so the prescan's plans and
-        # the stage list are indexed alike.
-        stage_platform = self.stage_plans[idx].platform
+        plan = self.stage_plans[idx]
+        base_ref, stage_name, stage_platform = plan.base, plan.name, plan.platform
         rootfs_dir = os.path.join(self.tmp_root, f"stage-{idx}", "rootfs")
         stage_fd, rootfs_fd = self._make_stage_dirs(idx)
         stage = Stage(
@@ -668,8 +669,8 @@ class BuildEngine:
         try:
             if base_ref.lower() == "scratch":
                 stage.image_config = {"config": {}}
-            elif base_ref in self.stages:
-                self._inherit_from_stage(stage, self.stages[base_ref])
+            elif base_ref.lower() in self.stages:
+                self._inherit_from_stage(stage, self.stages[base_ref.lower()])
             else:
                 context_value = self.build_contexts.get(base_ref.lower())
                 if context_value is not None and os.path.isdir(context_value):
@@ -693,12 +694,6 @@ class BuildEngine:
         if cfg.get("Shell"):
             stage.shell = list(cfg["Shell"])
 
-        # Re-declare global ARGs as available (no value unless declared
-        # again in this stage). Docker semantics: they start unset and
-        # become visible only after a bare `ARG NAME` re-declares them.
-        stage.args = {}
-        stage.declared_args = set()
-
         self.stages_by_idx.append(stage)
         if stage_name:
             self.stages[stage_name] = stage
@@ -713,7 +708,7 @@ class BuildEngine:
             write_resolv_conf(rootfs_dir, root_fd=stage.rootfs_fd)
             write_hosts(rootfs_dir, root_fd=stage.rootfs_fd)
         except OSError as exc:
-            log.warning("Failed to configure DNS for build stage: %s", exc)
+            log.warning("Failed to configure DNS for build stage: %s", quote_path(str(exc)))
 
         base_onbuild = (stage.image_config.get("config") or {}).get("OnBuild") or []
         if base_onbuild:
@@ -746,16 +741,19 @@ class BuildEngine:
                     _, trig_instrs = parse_dockerfile(trig + "\n")
                 except DockerfileSyntaxError as exc:
                     raise BuildError(f"FROM {base_ref}: ONBUILD trigger {trig!r} does not parse: {exc}") from exc
-                for ti in trig_instrs:
-                    self._step_no += 1
-                    self._announce(ti)
-                    trig_instr = self._expanded(ti)
-                    h = HANDLERS.get(trig_instr["name"])
-                    if h is None:
-                        raise BuildError(
-                            f"FROM {base_ref}: ONBUILD trigger uses unsupported instruction '{trig_instr['name']}'."
-                        )
-                    self._run_with_history(h, trig_instr)
+                if len(trig_instrs) != 1:
+                    raise BuildError(f"FROM {base_ref}: each ONBUILD trigger must contain one instruction.")
+                ti = trig_instrs[0]
+                if ti["name"] in ONBUILD_FORBIDDEN:
+                    raise BuildError(
+                        f"FROM {base_ref}: ONBUILD trigger uses unsupported instruction '{ti['name']}'."
+                    )
+                self._step_no += 1
+                self._announce(ti)
+                try:
+                    self._dispatch(ti)
+                except DockerfileSyntaxError as exc:
+                    raise BuildError(f"FROM {base_ref}: ONBUILD {ti['name']} at line {ti['lineno']}: {exc}") from exc
         finally:
             self.firing_onbuild = False
 
@@ -816,19 +814,12 @@ class BuildEngine:
                 allow_url=False,
                 auto_extract=False,
                 tree=copy_step._SourceTree(context_dir),
-                ignore=self.context_ignore_patterns(context_dir),
             )
 
         # Through the history wrapper, not the bare handler: the copy packs a
         # layer, and the count of non-empty history entries has to equal the
         # diff_ids count in the image this build publishes.
         self._run_with_history(_copy_tree, instr)
-
-    def context_ignore_patterns(self, context_dir: str) -> list[str]:
-        """The .dockerignore of one named local context, loaded once."""
-        if context_dir not in self._context_ignore:
-            self._context_ignore[context_dir] = load_dockerignore(context_dir)
-        return self._context_ignore[context_dir]
 
     def _inherit_from_stage(self, new_stage: Stage, parent: Stage) -> None:
         """Apply parent's layers to new_stage.rootfs_dir; copy config.
@@ -849,9 +840,11 @@ class BuildEngine:
                     raise BuildError(
                         f"Layer {layer['digest']} of stage '{parent.name or parent.index}' is missing from the cache."
                     )
-                apply_layer(cache_path, rootfs_fd)
+                apply_cached_layer(cache_path, layer["digest"], layer.get("size"), rootfs_fd)
         finally:
             os.close(rootfs_fd)
+        new_stage.args = dict(parent.args)
+        new_stage.declared_args = set(parent.declared_args)
         new_stage.layers = list(parent.layers)
         new_stage.parent_layer_digest = parent.parent_layer_digest
         new_stage.base_image_ref = parent.base_image_ref
@@ -903,9 +896,16 @@ class BuildEngine:
             if not isinstance(size, int) or isinstance(size, bool):
                 size = 0
             diff_id = config_diff_ids[i] if i < len(config_diff_ids) else digest
-            stage.layers.append({"digest": digest, "size": size, "diff_id": diff_id})
+            saved = {"digest": digest, "size": size, "diff_id": diff_id}
+            media = layer.get("mediaType")
+            if isinstance(media, str) and media != "application/vnd.docker.image.rootfs.diff.tar.gzip":
+                saved["media_type"] = media
+            stage.layers.append(saved)
         if stage.layers:
             stage.parent_layer_digest = stage.layers[-1]["digest"]
+            history = stage.image_config.get("history") or []
+            if sum(isinstance(entry, dict) and not entry.get("empty_layer") for entry in history) != len(stage.layers):
+                stage.image_config["history"] = [{"created_by": f"FROM {image_ref}"} for _ in stage.layers]
 
     def _target(self) -> Stage:
         if self.target_stage:

@@ -9,14 +9,12 @@
 # found in readdir(), unlinked, and replaced with a symlink, and the archive's
 # bytes then land on whatever that named.
 
-import contextlib
 import json
 import os
 import tarfile
 
 import pytest
 
-from chroot_distro import atomic
 from chroot_distro.arch import Platform
 from chroot_distro.helpers import oci_writer
 from chroot_distro.helpers.build_engine import PlatformResult
@@ -61,19 +59,19 @@ def test_the_published_archive_holds_the_whole_image(tmp_path):
 
 
 def test_a_temporary_swapped_for_a_symlink_is_not_written_through(tmp_path, monkeypatch, decoy):
-    staged = atomic._staged
+    add_bytes = oci_writer._add_bytes
 
-    @contextlib.contextmanager
-    def swapping(path, suffix, mode, replace=True):
-        with staged(path, suffix, mode, replace) as (fd, tmp):
-            os.unlink(tmp)
-            os.symlink(decoy, tmp)
-            yield fd, tmp
+    def swapping(tf, name, data):
+        if name == "oci-layout":
+            temporary = next(tmp_path.glob("*.tmp"))
+            temporary.unlink()
+            temporary.symlink_to(decoy)
+        add_bytes(tf, name, data)
 
-    monkeypatch.setattr(atomic, "_staged", swapping)
-
+    monkeypatch.setattr(oci_writer, "_add_bytes", swapping)
     out = tmp_path / "img.tar"
-    _write(str(out))
+    with pytest.raises(OSError, match="staging file was replaced"):
+        _write(str(out))
 
     assert decoy.read_text() == "host content\n"
-    assert os.path.islink(out)
+    assert not os.path.lexists(out)

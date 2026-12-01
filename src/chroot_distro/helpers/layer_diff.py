@@ -70,7 +70,7 @@ log = logging.getLogger(__name__)
 _CRC_CHUNK = 65536
 
 
-def _file_crc32(dir_fd: int, name: str) -> int:
+def _file_crc32(dir_fd: int, name: str, *, strict: bool = False) -> int:
     """Return the zlib.crc32 of *name*'s content as an unsigned int.
 
     A 32-bit CRC is fast (C-implemented in zlib, ~GB/s) and good enough
@@ -89,6 +89,8 @@ def _file_crc32(dir_fd: int, name: str) -> int:
     try:
         fd, _st = dirfd.open_regular_at(dir_fd, name, os.O_RDONLY)
     except OSError:
+        if strict:
+            raise
         return 0xFFFFFFFF
     try:
         with open(fd, "rb", closefd=False) as fh:
@@ -98,6 +100,8 @@ def _file_crc32(dir_fd: int, name: str) -> int:
                     break
                 crc = zlib.crc32(chunk, crc)
     except OSError:
+        if strict:
+            raise
         return 0xFFFFFFFF
     finally:
         os.close(fd)
@@ -238,13 +242,15 @@ class _ParentFds:
             os.close(self._root_fd)
 
 
-def snapshot(rootfs: str, *, rootfs_fd: int | None = None) -> dict[str, tuple[typing.Any, ...]]:
+def snapshot(
+    rootfs: str, *, rootfs_fd: int | None = None, strict: bool = False,
+) -> dict[str, tuple[typing.Any, ...]]:
     """Return {rel_path: fingerprint_tuple} for every entry under rootfs.
 
     Tuple kinds:
-        ("dir", mode)
-        ("symlink", target)
-        ("file", size, mtime_ns, mode, crc32)
+        ("dir", mode, uid, gid)
+        ("symlink", target, uid, gid)
+        ("file", size, mtime_ns, mode, crc32, uid, gid)
     Block/char devices, FIFOs, sockets, etc. are skipped silently.
 
     Comparison semantics (via tuple equality during `diff_snapshots`):
@@ -271,6 +277,8 @@ def snapshot(rootfs: str, *, rootfs_fd: int | None = None) -> dict[str, tuple[ty
     try:
         root_fd = dirfd.reopen(rootfs_fd) if rootfs_fd is not None else dirfd.opendir(rootfs)
     except OSError:
+        if strict:
+            raise
         return state
 
     stack: list[dirfd._Frame] = [[root_fd, None, None, "", True]]
@@ -283,6 +291,8 @@ def snapshot(rootfs: str, *, rootfs_fd: int | None = None) -> dict[str, tuple[ty
                 try:
                     pending = frame[2] = dirfd.listdir_at(fd)
                 except OSError:
+                    if strict:
+                        raise
                     pending = frame[2] = []
             if not pending:
                 levels.pop()
@@ -295,16 +305,23 @@ def snapshot(rootfs: str, *, rootfs_fd: int | None = None) -> dict[str, tuple[ty
             try:
                 st = dirfd.lstat_at(fd, name)
             except OSError:
+                if strict:
+                    raise
                 continue
             mode = st.st_mode
             if stat.S_ISLNK(mode):
-                with contextlib.suppress(OSError):
-                    state[rel] = ("symlink", os.readlink(name, dir_fd=fd))
+                try:
+                    state[rel] = ("symlink", os.readlink(name, dir_fd=fd), st.st_uid, st.st_gid)
+                except OSError:
+                    if strict:
+                        raise
             elif stat.S_ISDIR(mode):
-                state[rel] = ("dir", stat.S_IMODE(mode))
+                state[rel] = ("dir", stat.S_IMODE(mode), st.st_uid, st.st_gid)
                 try:
                     sub = dirfd.opendir_at(fd, name)
                 except OSError:
+                    if strict:
+                        raise
                     continue
                 levels.push([sub, None, None, rel + "/", True])
             elif stat.S_ISREG(mode):
@@ -313,7 +330,9 @@ def snapshot(rootfs: str, *, rootfs_fd: int | None = None) -> dict[str, tuple[ty
                     st.st_size,
                     st.st_mtime_ns,
                     stat.S_IMODE(mode),
-                    _file_crc32(fd, name),
+                    _file_crc32(fd, name, strict=strict),
+                    st.st_uid,
+                    st.st_gid,
                 )
             # Other types intentionally skipped.
     except BaseException:
@@ -646,40 +665,32 @@ def write_layer_tar(
     joined path, which is a second resolve of every name in the layer.
     """
     sorted_paths = sorted(paths_to_pack)
+    parents = _ParentFds(rootfs, rootfs_fd=rootfs_fd)
     try:
-        parents: _ParentFds | None = _ParentFds(rootfs, rootfs_fd=rootfs_fd)
-    except OSError:
-        parents = None
-
-    total = 0
-    if parents is not None:
+        total = 0
         for rel in sorted_paths:
             parent_rel, _, name = rel.rpartition("/")
-            dir_fd = parents.open(parent_rel)
-            if dir_fd is None:
-                continue
-            try:
-                st = dirfd.lstat_at(dir_fd, name)
-            except OSError:
-                continue
-            if stat.S_ISREG(st.st_mode):
-                total += st.st_size
+            fd = parents.open(parent_rel)
+            if fd is None:
+                raise FileNotFoundError(rel)
+            info = dirfd.lstat_at(fd, name)
+            if stat.S_ISREG(info.st_mode):
+                total += info.st_size
 
-    def _populate(tf: tarfile.TarFile) -> None:
-        for rel in sorted_paths:
-            if parents is not None:
+        def _populate(tf: tarfile.TarFile) -> None:
+            for rel in sorted_paths:
                 _add_entry(tf, parents, rel)
-        for wh in _whiteout_paths(deleted, opaque_dirs):
-            _add_whiteout(tf, wh)
+            for wh in _whiteout_paths(deleted, opaque_dirs):
+                _add_whiteout(tf, wh)
 
-    try:
         return _pack_stream(out_path, total, _populate)
     finally:
-        if parents is not None:
-            parents.close()
+        parents.close()
 
 
-def write_files_layer(file_map: dict[str, typing.Any], out_path: str) -> tuple[str, int, str]:
+def write_files_layer(
+    file_map: dict[str, typing.Any], out_path: str, *, synthesize_parents: bool = True
+) -> tuple[str, int, str]:
     """Pack a {arcname → entry} mapping into a gzipped OCI layer.
 
     Every entry is a dict describing what to write: a "dir", a "symlink", or a
@@ -696,7 +707,7 @@ def write_files_layer(file_map: dict[str, typing.Any], out_path: str) -> tuple[s
         # Synthesise parent directory entries so the layer applies
         # cleanly even when intermediate dirs were not COPY'd.
         seen_dirs = set()
-        for arcname, _ in sorted_items:
+        for arcname, _ in sorted_items if synthesize_parents else ():
             parts = arcname.split("/")
             for k in range(1, len(parts)):
                 dpath = "/".join(parts[:k])
@@ -724,58 +735,34 @@ def _add_entry(tf: tarfile.TarFile, parents: _ParentFds, rel: str) -> None:
     parent_rel, _, name = rel.rpartition("/")
     dir_fd = parents.open(parent_rel)
     if dir_fd is None:
-        return
-    try:
-        st = dirfd.lstat_at(dir_fd, name)
-    except OSError:
-        return
-
+        raise FileNotFoundError(rel)
+    st = dirfd.lstat_at(dir_fd, name)
     tinfo = tarfile.TarInfo(rel)
-    tinfo.uid = 0
-    tinfo.gid = 0
-    tinfo.uname = ""
-    tinfo.gname = ""
+    tinfo.uid = st.st_uid
+    tinfo.gid = st.st_gid
     tinfo.mtime = int(st.st_mtime)
     tinfo.mode = stat.S_IMODE(st.st_mode)
 
     if stat.S_ISLNK(st.st_mode):
-        try:
-            target = os.readlink(name, dir_fd=dir_fd)
-        except OSError:
-            return
-
-        try:
-            tinfo.type = tarfile.SYMTYPE
-            tinfo.linkname = target
-            tinfo.size = 0
-            tf.addfile(tinfo)
-        except OSError as exc:
-            log.warning("Failed to add symlink %s to tar: %s", rel, exc)
+        tinfo.type = tarfile.SYMTYPE
+        tinfo.linkname = os.readlink(name, dir_fd=dir_fd)
+        if not os.path.samestat(st, dirfd.lstat_at(dir_fd, name)):
+            raise OSError(f"Symlink changed while packing layer: {rel}")
+        tf.addfile(tinfo)
     elif stat.S_ISDIR(st.st_mode):
         tinfo.type = tarfile.DIRTYPE
-        tinfo.size = 0
         tf.addfile(tinfo)
     elif stat.S_ISREG(st.st_mode):
-        # The size comes off the fstat of the descriptor that is about to be
-        # read, not off the earlier lstat of the name: those are two different
-        # files the moment anything replaces the entry, and tarfile writes
-        # exactly tinfo.size bytes from what it is handed.
-        try:
-            fd, fst = dirfd.open_regular_at(dir_fd, name, os.O_RDONLY)
-        except OSError as exc:
-            log.warning("Failed to add file %s to tar: %s", rel, exc)
-            return
-        try:
-            tinfo.type = tarfile.REGTYPE
+        fd, fst = dirfd.open_regular_at(dir_fd, name, os.O_RDONLY)
+        with os.fdopen(fd, "rb") as stream:
+            if dirfd.source_version(st) != dirfd.source_version(fst):
+                raise OSError(f"File changed before packing layer: {rel}")
             tinfo.size = fst.st_size
-            try:
-                with open(fd, "rb", closefd=False) as fobj:
-                    tf.addfile(tinfo, fobj)
-            except OSError as exc:
-                log.warning("Failed to add file %s to tar: %s", rel, exc)
-        finally:
-            os.close(fd)
-    # Other types intentionally skipped (devices, FIFOs).
+            tf.addfile(tinfo, stream)
+            if dirfd.source_version(fst) != dirfd.source_version(os.fstat(fd)):
+                raise OSError(f"File changed while packing layer: {rel}")
+    else:
+        raise OSError(f"Path changed type while packing layer: {rel}")
 
 
 def _add_whiteout(tf: tarfile.TarFile, arcname: str) -> None:
@@ -833,17 +820,13 @@ def _add_file_map_entry(
     if kind != "file":
         return
 
-    try:
-        fd, fst = sources.open(entry)
-    except OSError as exc:
-        log.warning("Failed to add file %s to tar: %s", arcname, exc)
-        return
+    fd, fst = sources.open(entry)
     try:
         tinfo = tarfile.TarInfo(arcname)
         tinfo.type = tarfile.REGTYPE
         tinfo.size = fst.st_size
         tinfo.mode = entry.get("mode", stat.S_IMODE(fst.st_mode))
-        tinfo.mtime = int(fst.st_mtime)
+        tinfo.mtime = entry.get("mtime", int(fst.st_mtime))
         tinfo.uid = entry.get("uid", 0)
         tinfo.gid = entry.get("gid", 0)
         with open(fd, "rb", closefd=False) as fobj:

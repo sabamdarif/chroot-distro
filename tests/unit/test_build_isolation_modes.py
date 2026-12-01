@@ -1,3 +1,4 @@
+import json
 import os
 import signal
 import sys
@@ -91,8 +92,7 @@ def _stage(tmp_path):
 def _dispatch(engine, stage):
     """Run _exec_chroot with everything below the dispatch stubbed out."""
     with (
-        patch.object(run_step, "resolve_user_for_chroot", return_value=(0, 0)),
-        patch("chroot_distro.commands.login.passwd.find_user_groups", return_value=[]),
+        patch.object(run_step, "resolve_run_identity", return_value=(0, 0, [])),
         patch.object(run_step, "_run_plain", return_value=0) as run_plain,
         patch.object(run_step, "_run_in_holder", return_value=0) as run_in_holder,
     ):
@@ -351,3 +351,20 @@ def test_guest_namespace_error_propagates_through_isolation_context(tmp_path, wr
             raise failure
     assert raised.value is failure
     teardown.assert_called_once()
+
+
+def test_rawjson_keeps_real_child_writes_off_stdout(monkeypatch, capfd):
+    from chroot_distro.helpers.build_engine.events import BuildEvent, JSONReporter
+
+    monkeypatch.setattr(run_step, "enter_chroot", lambda *args, **kwargs: None)
+    child = ChrootConfig(
+        rootfs="/", command=[sys.executable, "-c", "import os; os.write(1, b'one\\xff'); os.write(2, b'two')"],
+    )
+    reporter = JSONReporter()
+    reporter.emit(BuildEvent(kind="step_started"))
+    assert run_step._execute_step(child, dict(os.environ), quiet=True, output="stderr") == 0
+    reporter.emit(BuildEvent(kind="step_finished"))
+
+    stdout, stderr = capfd.readouterr()
+    assert [json.loads(line)["kind"] for line in stdout.splitlines()] == ["step_started", "step_finished"]
+    assert "one" in stderr and "two" in stderr

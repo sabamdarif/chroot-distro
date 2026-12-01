@@ -118,15 +118,15 @@ def test_compute_recipe_hash_folds_heredocs_and_flags(monkeypatch, tmp_path):
     assert build_cache.compute_recipe_hash(None, no_flags) != build_cache.compute_recipe_hash(None, with_flags)
 
 
-def test_canonical_value_lists_are_json(monkeypatch, tmp_path):
-    assert build_cache._canonical_value(["a", "b"]) == '["a","b"]'
-    assert build_cache._canonical_value("plain") == "plain"
+def test_recipe_keeps_shell_and_exec_values_distinct():
+    argv = {"name": "RUN", "value": ["echo", "a"], "exec_form": True}
+    shell = {"name": "RUN", "value": '["echo","a"]'}
+    assert build_cache.compute_recipe_hash(None, argv) != build_cache.compute_recipe_hash(None, shell)
 
 
-def test_canonical_flags_handles_list_values():
-    flags = {"mount": ["type=cache,target=/a", "type=tmpfs,target=/b"], "network": "host"}
-    canon = build_cache._canonical_flags(flags)
-    assert canon == 'mount=["type=cache,target=/a","type=tmpfs,target=/b"]&network=host'
+def test_recipe_keeps_earlier_parent_layers():
+    command = {"name": "RUN", "value": "echo"}
+    assert build_cache.compute_recipe_hash(["a", "z"], command) != build_cache.compute_recipe_hash(["b", "z"], command)
 
 
 def test_recipe_hash_perturbed_by_mount_flag():

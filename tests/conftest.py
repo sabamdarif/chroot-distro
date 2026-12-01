@@ -67,3 +67,11 @@ def protected_runtime(tmp_path, monkeypatch):
 
     monkeypatch.setattr(holder_state, "authority", authority)
     return directory
+
+
+@pytest.fixture
+def mock_build_ownership(monkeypatch):
+    from chroot_distro.helpers.build_engine import copy_step
+
+    monkeypatch.setattr(os, "fchown", lambda *_args: None)
+    monkeypatch.setattr(copy_step, "chown_fd", lambda *_args: None)

@@ -44,7 +44,7 @@ RUN echo `
     assert directives == {"escape": "`"}
     assert len(instructions) == 2
     assert instructions[1]["name"] == "RUN"
-    assert instructions[1]["value"] == "echo hello"
+    assert instructions[1]["value"] == "echo     hello"
 
 
 # ── the parser directives, and where their zone ends ──────────────────────────
@@ -65,7 +65,7 @@ def test_an_escape_the_spec_does_not_allow_falls_back_to_backslash():
     # an ordinary comment, and the continuation below still has to work.
     directives, instructions = parse_dockerfile("# escape=@\nFROM alpine\nRUN echo \\\n  hi\n")
     assert "escape" not in directives
-    assert instructions[1]["value"] == "echo hi"
+    assert instructions[1]["value"] == "echo   hi"
 
 
 def test_a_directive_after_an_ordinary_comment_is_a_comment():
@@ -101,7 +101,7 @@ RUN echo \
     _, instructions = parse_dockerfile(content)
     assert len(instructions) == 2
     assert instructions[1]["name"] == "RUN"
-    assert instructions[1]["value"] == "echo first second"
+    assert instructions[1]["value"] == "echo     first     second"
 
 
 def test_parse_dockerfile_flags():
@@ -289,3 +289,23 @@ def test_expand_vars_errors():
     with pytest.raises(DockerfileSyntaxError) as exc_info:
         expand_vars("hello ${UNCLOSED", {})
     assert "Unterminated ${...}" in str(exc_info.value)
+
+
+def test_continuation_does_not_insert_spaces_into_shell_words():
+    _, instructions = parse_dockerfile("FROM scratch\nRUN echo one\\\ntwo\n")
+    assert instructions[-1]["value"] == "echo onetwo"
+
+
+def test_json_and_shell_quotes_do_not_open_heredocs():
+    _, instructions = parse_dockerfile(
+        'FROM scratch\nRUN ["printf", "<<JSON"]\nRUN echo "<<QUOTED"\nRUN [ "$value" = ok ]\n'
+    )
+    assert instructions[1]["exec_form"]
+    assert not any(instruction["heredocs"] for instruction in instructions)
+    assert not instructions[-1]["exec_form"]
+
+
+@pytest.mark.parametrize("line", ['CMD ["echo", 3]', 'RUN ["echo",]', "ENV --unknown A=1", "RUN cat <<EOF"])
+def test_malformed_instruction_names_its_source_line(line):
+    with pytest.raises(DockerfileSyntaxError, match="line 2"):
+        parse_dockerfile(f"FROM scratch\n{line}\n")

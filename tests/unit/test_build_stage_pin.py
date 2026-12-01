@@ -15,6 +15,7 @@
 # re-point the name, and check the work still lands on the inode.
 
 import io
+import hashlib
 import os
 import sys
 from types import SimpleNamespace
@@ -33,6 +34,8 @@ from chroot_distro.helpers.build_engine import engine as build_engine
 from chroot_distro.helpers.build_engine.stage import Stage
 from chroot_distro.helpers.build_engine.users import resolve_user_for_chroot
 
+
+pytestmark = pytest.mark.usefixtures("mock_build_ownership")
 
 @pytest.fixture
 def staged(tmp_path):
@@ -97,7 +100,7 @@ def test_layer_packs_the_pinned_inode(staged, tmp_path):
     out = tmp_path / "layer.tar.gz"
     layer_diff.write_layer_tar(
         stage.rootfs_dir,
-        ["real", "HOST-SECRET"],
+        ["real"],
         [],
         str(out),
         rootfs_fd=stage.rootfs_fd,
@@ -116,7 +119,8 @@ def test_incomplete_layer_prevents_stage_inheritance(staged, monkeypatch, tmp_pa
     directory.type = tarfile.DIRTYPE
     layer.write_bytes(directory.tobuf())
     monkeypatch.setattr(build_engine, "layer_cache_path", lambda _digest: str(layer))
-    parent = SimpleNamespace(layers=[{"digest": "sha256:fixture"}], image_config={})
+    digest = "sha256:" + hashlib.sha256(layer.read_bytes()).hexdigest()
+    parent = SimpleNamespace(layers=[{"digest": digest}], image_config={})
     engine = build_engine.BuildEngine(
         build_dir=str(tmp_path), tmp_root=str(tmp_path), target_arch_pd="x86_64",
         user_build_args={}, target_stage=None, verbose=False, quiet=True,
@@ -352,3 +356,16 @@ def test_the_add_spool_writes_and_reads_through_its_descriptor(scratch):
                 os.close(src_fd)
     finally:
         spool.close()
+
+
+def test_workdir_leaves_an_existing_directory_untouched(staged, tmp_path):
+    stage, rootfs, _ = staged
+    original = rootfs / "exists"
+    original.mkdir(mode=0o711)
+    engine = SimpleNamespace(current=stage, tmp_root=str(tmp_path))
+
+    handlers.do_workdir(engine, {"value": "/exists", "lineno": 5})
+
+    assert os.stat(original).st_mode & 0o777 == 0o711
+    assert stage.workdir == "/exists"
+    assert not stage.layers

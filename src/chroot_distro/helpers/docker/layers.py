@@ -51,7 +51,7 @@ else:
     from backports.zstd import tarfile
 
 from chroot_distro.atomic import atomic_replace
-from chroot_distro.helpers.docker.cache import layer_cache_path
+from chroot_distro.helpers.docker.cache import layer_cache_path, verified_blob
 from chroot_distro.helpers.docker.transport import (
     _ua,
     auth_opener,
@@ -71,7 +71,7 @@ from chroot_distro.helpers.download import (
     new_request,
     retry_http,
 )
-from chroot_distro.helpers.tar_extract import extract_tar_to_rootfs
+from chroot_distro.helpers.tar_extract import extract_tar_stream, extract_tar_to_rootfs
 from chroot_distro.message import log_info
 from chroot_distro.progress import REDRAW_THRESHOLD_BYTES, AggregateByteProgress, clear_bar, draw_bytes_bar
 
@@ -375,16 +375,34 @@ def download_blob(
     return dest
 
 
-def apply_layer(layer_path: str, rootfs_fd: int) -> None:
+def apply_layer(
+    layer_path: str, rootfs_fd: int, *, digest: str | None = None, size: int | None = None,
+) -> None:
     """Apply one OCI/Docker layer (gzipped tar) into the *rootfs_fd* tree.
 
     The rootfs is a **descriptor**, not a path: every member goes in as
     (dir_fd, name) beneath it, so nothing between the caller's check of the
     tree and the last byte written resolves its name a second time.
     """
+    if digest is not None:
+        apply_cached_layer(layer_path, digest, size, rootfs_fd)
+        return
     try:
         extract_tar_to_rootfs(layer_path, rootfs_fd, handle_whiteouts=True)
     except tarfile.TarError as exc:
+        raise OSError(f"Invalid image layer tar: {exc}") from exc
+
+
+def apply_cached_layer(path: str, digest: str, size: int | None, rootfs_fd: int) -> None:
+    """Verify compressed layer bytes before writing any part of the guest tree."""
+    with verified_blob(path, digest, size) as layer:
+        apply_layer_stream(layer, rootfs_fd)
+
+
+def apply_layer_stream(layer: typing.BinaryIO, rootfs_fd: int) -> None:
+    try:
+        extract_tar_stream(layer, os.fstat(layer.fileno()).st_size, rootfs_fd, handle_whiteouts=True)
+    except (tarfile.TarError, EOFError) as exc:
         raise OSError(f"Invalid image layer tar: {exc}") from exc
 
 
@@ -400,4 +418,4 @@ def materialize_rootfs(layers: list[dict[str, typing.Any]], rootfs_fd: int) -> N
         layer_path = layer_cache_path(digest)
         if not os.path.isfile(layer_path):
             raise RuntimeError(f"Layer blob {digest} is missing from the cache; cannot rebuild the rootfs.")
-        apply_layer(layer_path, rootfs_fd)
+        apply_cached_layer(layer_path, digest, layer.get("size"), rootfs_fd)

@@ -776,6 +776,7 @@ def _wait_for_child_with_signals(
     escalate: typing.Callable[[], None] | None = None,
     supervised: bool = False,
     restore_sigmask: typing.Iterable[int] | None = None,
+    fail_on_signal: bool = False,
 ) -> int:
     """Wait for *pid* while forwarding terminal signals to the child.
 
@@ -790,14 +791,17 @@ def _wait_for_child_with_signals(
     never gets orphaned.
     """
     signal_times: list[float] = []
+    first_signal = 0
     deferred: list[int] = []
     waiting = False
     reaped = False
 
     def _relay(signum: int, _frame: object) -> None:
+        nonlocal first_signal
         if waiting:
             deferred.append(signum)
         elif not reaped:
+            first_signal = first_signal or signum
             signal_times.append(time.monotonic())
             _signal_child(pid, signum)
 
@@ -844,7 +848,7 @@ def _wait_for_child_with_signals(
             with contextlib.suppress(OSError, ValueError):
                 signal.signal(sig, handler)
 
-    return returncode
+    return returncode or (128 + first_signal if fail_on_signal and first_signal else 0)
 
 
 def _kill_child(pid: int) -> None:

@@ -1,3 +1,4 @@
+import contextlib
 import io
 import json
 import os
@@ -76,7 +77,7 @@ def test_run_cache_hit_emits_event(tmp_path):
         rootfs_fd=None,
         layers=[],
         parent_layer_digest=None,
-        shell=["/bin/sh", "-c"],
+        shell=["/bin/sh", "-c"], user="", env={}, workdir="/", args={}, declared_args=set(),
         platform=Platform("linux", "arm64"),
         base_manifest_digest="sha256:m",
     )
@@ -97,7 +98,8 @@ def test_run_cache_hit_emits_event(tmp_path):
     with (
         patch.object(run_step, "cache_lookup", return_value=hit),
         patch.object(run_step, "layer_cache_path", return_value=str(layer)),
-        patch.object(run_step, "apply_layer") as apply,
+        patch.object(run_step, "verified_blob", return_value=contextlib.nullcontext(io.BytesIO())),
+        patch.object(run_step, "apply_layer_stream") as apply,
     ):
         run_step.do_run(engine, instr)
     assert hits == ["RUN"]
@@ -232,7 +234,8 @@ def test_raw_json_build_stdout(tmp_path, stdout_mode):
         command.append("-u")
     command += [
         "-c",
-        "from chroot_distro import cli; cli._ensure_root_user = lambda args: None; cli.main()",
+        "from contextlib import nullcontext; from chroot_distro import cli, locking; "
+        "cli._ensure_root_user = lambda args: None; locking.cache_activity = lambda **kw: nullcontext(); cli.main()",
         "build", "--progress=rawjson", "-t", "stdout-test", str(tmp_path),
     ]
     options = {"stdout": subprocess.PIPE}
