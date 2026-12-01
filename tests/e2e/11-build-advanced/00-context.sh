@@ -27,13 +27,14 @@ cat >/tmp/adv-build/Dockerfile <<'DOCKERFILE'
 ARG ALPINE_TAG=latest
 
 FROM alpine:${ALPINE_TAG} AS builder
-ARG APP_VERSION=unset
 ENV BUILD_DIR=/build
 WORKDIR ${BUILD_DIR}
 
 # keep src/ structure relative to the /./ pivot
 COPY --parents ./app/./src/main.sh ./app/./src/lib/util.sh /build/
+RUN chmod +x /build/src/main.sh
 
+ARG APP_VERSION=unset
 RUN --mount=type=cache,target=/var/cache/adv \
     --mount=type=tmpfs,target=/scratch <<'EOF'
 set -e
@@ -46,7 +47,6 @@ else
     echo populated > /var/cache/adv/marker
 fi
 printf 'version=%s\n' "$APP_VERSION" > /build/version.txt
-chmod +x /build/src/main.sh
 EOF
 
 # secret is available during build but must not be baked in

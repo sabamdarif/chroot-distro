@@ -4,7 +4,7 @@
 # Build (advanced): run chroot-distro build
 # Needs: 00-context.sh (/tmp/adv-build, /tmp/adv-secret.txt).
 
-set -e
+set -eo pipefail
 
 sudo chroot-distro build /tmp/adv-build \
 	-t test-build-adv:latest \
