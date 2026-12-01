@@ -23,30 +23,16 @@ import typing
 
 from chroot_distro.helpers.build_engine.errors import BuildError
 
-# One whitespace-separated word of an ARG value, with a quoted run counting as
-# part of the word it sits in (`ARG A="x y" B=2` is two words).
-_ARG_WORD_RE = re.compile(r"""(?:[^\s"']|"[^"]*"|'[^']*')+""")
 
-
-def split_args(value: typing.Any) -> list[tuple[str, str | None]]:
-    """Parse an `ARG K[=V] [K[=V]...]` value. One (key, default_or_None) per name.
-
-    One ARG line may declare several names, which is what Docker accepts, so the
-    result is a list: read as a single pair, `ARG A=1 B=2` declared one variable
-    named A whose default was the text `1 B=2`.
-    """
+def split_args(value: typing.Any, lineno: int = 0) -> list[tuple[str, str | None]]:
+    """Parse ARG declarations before expanding their defaults."""
     if isinstance(value, list):
         value = " ".join(value)
-    return [_split_one_arg(word) for word in _ARG_WORD_RE.findall(str(value))]
-
-
-def _split_one_arg(word: str) -> tuple[str, str | None]:
-    if "=" not in word:
-        return (word, None)
-    k, _, v = word.partition("=")
-    if len(v) >= 2 and ((v.startswith('"') and v.endswith('"')) or (v.startswith("'") and v.endswith("'"))):
-        v = v[1:-1]
-    return (k, v)
+    try:
+        words = shlex.split(str(value))
+    except ValueError as exc:
+        raise BuildError(f"Invalid ARG at line {lineno}: {exc}.") from exc
+    return [(key, val if separator else None) for key, separator, val in (word.partition("=") for word in words)]
 
 
 def split_operands(value: typing.Any, instr: dict[str, typing.Any]) -> list[str]:

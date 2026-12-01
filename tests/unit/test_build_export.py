@@ -3,6 +3,7 @@
 # locks, and an export runs after the solve, once per destination, against the
 # host's platform.
 
+import hashlib
 import io
 import os
 import tarfile
@@ -55,7 +56,13 @@ def run(monkeypatch, tmp_path):
             return False
 
     def _solve(_request, platforms):
-        return [_result(platform) for platform in platforms]
+        results = [_result(platform) for platform in platforms]
+        if getattr(seen, "layer", None) is not None:
+            data = seen.layer.read_bytes()
+            for result in results:
+                digest = "sha256:" + hashlib.sha256(data).hexdigest()
+                result.layers = [{"size": len(data), "digest": digest, "diff_id": digest}]
+        return results
 
     monkeypatch.setattr(build_cmd, "BuildLock", _Lock)
     monkeypatch.setattr(
@@ -122,6 +129,7 @@ def test_incomplete_layer_prevents_rootfs_export(run, monkeypatch, capsys, tmp_p
     directory = tarfile.TarInfo("etc")
     directory.type = tarfile.DIRTYPE
     layer.write_bytes(directory.tobuf())
+    run.seen.layer = layer
     destination = tmp_path / "rootfs.tar"
     monkeypatch.setattr(build_cmd, "write_rootfs_tar", export_rootfs.write_rootfs_tar)
     monkeypatch.setattr(export_rootfs, "layer_cache_path", lambda _digest: str(layer))
@@ -141,6 +149,7 @@ def test_tar_export_keeps_plain_rootfs_layout(run, monkeypatch, tmp_path):
         entry.uid, entry.gid = os.getuid(), os.getgid()
         entry.size = 4
         tf.addfile(entry, io.BytesIO(b"data"))
+    run.seen.layer = layer
     destination = tmp_path / "rootfs.tar"
     monkeypatch.setattr(build_cmd, "write_rootfs_tar", export_rootfs.write_rootfs_tar)
     monkeypatch.setattr(export_rootfs, "layer_cache_path", lambda _digest: str(layer))
@@ -150,3 +159,43 @@ def test_tar_export_keeps_plain_rootfs_layout(run, monkeypatch, tmp_path):
     with tarfile.open(destination) as tf:
         assert tf.getmembers()[0].isdir()
         assert tf.extractfile("hello").read() == b"data"
+
+
+def test_tar_export_preserves_a_destination_created_while_writing(tmp_path, monkeypatch):
+    destination = tmp_path / "raced.tar"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    def write_tree(*_args, **_kwargs):
+        destination.write_bytes(b"existing data")
+
+    monkeypatch.setattr(export_rootfs, "write_tree", write_tree)
+    scratch_fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(FileExistsError):
+            export_rootfs.write_rootfs_tar(str(destination), [], str(scratch), scratch_fd, "linux/amd64")
+    finally:
+        os.close(scratch_fd)
+
+    assert destination.read_bytes() == b"existing data"
+
+
+def test_local_export_preserves_a_destination_created_while_copying(tmp_path, monkeypatch):
+    destination = tmp_path / "raced"
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+
+    def copy_tree(_source, _dest):
+        destination.mkdir()
+        (destination / "keep").write_text("existing data")
+
+    monkeypatch.setattr(export_rootfs.dirfd, "copy_tree_at", copy_tree)
+    scratch_fd = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(FileExistsError):
+            export_rootfs.export_local_dir(str(destination), [], str(scratch), scratch_fd, "linux/amd64")
+    finally:
+        os.close(scratch_fd)
+
+    assert (destination / "keep").read_text() == "existing data"
+    assert not list(tmp_path.glob(".cd-transfer-*"))

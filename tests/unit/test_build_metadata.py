@@ -21,11 +21,12 @@ def _engine():
         env={},
         args={},
         declared_args=set(),
+        declared_cmd=False,
         shell=["/bin/sh", "-c"],
         user="",
         workdir="/",
     )
-    return SimpleNamespace(current=stage, firing_onbuild=False)
+    return SimpleNamespace(current=stage, firing_onbuild=False, expansion_scope=dict)
 
 
 def _run(engine, text):
@@ -116,10 +117,16 @@ def test_a_shell_that_is_not_json_is_refused():
 
 
 def test_an_entrypoint_clears_the_inherited_cmd():
-    # Docker's rule, not an oversight: a Dockerfile wanting both puts CMD after.
-    cfg = _config('CMD ["a"]\nENTRYPOINT ["/entry"]\n')
+    engine = _engine()
+    engine.current.image_config["config"]["Cmd"] = ["inherited"]
+    cfg = _run(engine, 'ENTRYPOINT ["/entry"]\n')
     assert cfg["Entrypoint"] == ["/entry"]
     assert cfg["Cmd"] is None
+
+
+def test_same_stage_cmd_survives_entrypoint():
+    cfg = _config('CMD ["a"]\nENTRYPOINT ["/entry"]\n')
+    assert cfg["Cmd"] == ["a"]
 
 
 # ── the rest of the metadata ──────────────────────────────────────────────────

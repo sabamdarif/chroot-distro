@@ -23,21 +23,32 @@ unpacked entries are then held to `import_cache`'s own checks, so a corrupt or
 hostile artifact costs a rebuild rather than a poisoned cache.
 """
 
+import contextlib
 import hashlib
 import os
-import tarfile
+import re
+import shutil
+import sys
 import tempfile
 import typing
 import urllib.error
 
-from chroot_distro.helpers import build_cache_io
+if sys.version_info >= (3, 14):
+    import tarfile
+else:
+    from backports.zstd import tarfile
+
+from chroot_distro import dirfd
+from chroot_distro.helpers import build_cache, build_cache_io
+from chroot_distro.helpers.docker.cache import verified_blob
 from chroot_distro.helpers.docker.layers import download_blob
-from chroot_distro.helpers.docker.media import canonical_json
+from chroot_distro.helpers.docker.media import canonical_json, manifest_layers
 from chroot_distro.helpers.docker.pull import _get_manifest
 from chroot_distro.helpers.docker.push import (
     _blob_exists,
     _put_manifest,
     _upload_blob_bytes,
+    _upload_blob_file,
 )
 from chroot_distro.helpers.docker.refs import parse_tag_reference
 from chroot_distro.helpers.docker.transport import (
@@ -48,6 +59,7 @@ from chroot_distro.helpers.docker.transport import (
     registry_base_url,
 )
 from chroot_distro.message import log_info
+from chroot_distro.progress import fmt_size
 
 # The payload is the cache directory as one gzipped tar: build-cache.json plus
 # blobs/. The media types name it as something other than an image layer, so a
@@ -71,15 +83,25 @@ def push_cache(ref: str, recipes: typing.Iterable[str], insecure: bool = False) 
     registry, repo, tag, _ = parse_tag_reference(ref)
     insecure = insecure_for(registry, insecure)
 
-    with tempfile.TemporaryDirectory(prefix="cd-cache-push-") as stage:
+    with tempfile.TemporaryDirectory(prefix="cd-cache-push-") as workspace:
+        stage = os.path.join(workspace, "cache")
         steps, _size = build_cache_io.export_cache(stage, recipes)
         blob = _pack_directory(stage)
+        with open(blob, "rb") as stream:
+            hasher = hashlib.sha256()
+            while chunk := stream.read(1 << 18):
+                hasher.update(chunk)
+            blob_digest = "sha256:" + hasher.hexdigest()
+            blob_size = stream.tell()
+            stream.seek(0)
+            _push_document(repo, registry, tag, ref, stream, blob_digest, blob_size, steps, insecure)
+    return steps, blob_size
 
-    with open(blob, "rb") as fh:
-        blob_bytes = fh.read()
-    blob_digest = "sha256:" + hashlib.sha256(blob_bytes).hexdigest()
-    os.unlink(blob)
 
+def _push_document(
+    repo: str, registry: str, tag: str, ref: str, stream: typing.BinaryIO,
+    blob_digest: str, blob_size: int, steps: int, insecure: bool,
+) -> None:
     log_info(f"Authenticating with registry{auth_note()}...")
     auth, base = get_auth_token(repo, registry, actions="pull,push", insecure=insecure)
     base = base or registry_base_url(registry, insecure=insecure)
@@ -88,8 +110,8 @@ def push_cache(ref: str, recipes: typing.Iterable[str], insecure: bool = False) 
         if not _blob_exists(repo, _EMPTY_CONFIG_DIGEST, auth, base, insecure=insecure):
             _upload_blob_bytes(repo, _EMPTY_CONFIG_DIGEST, _EMPTY_CONFIG, auth, base, insecure=insecure)
         if not _blob_exists(repo, blob_digest, auth, base, insecure=insecure):
-            log_info(f"Uploading the build cache ({len(blob_bytes)} bytes, {steps} step(s))...")
-            _upload_blob_bytes(repo, blob_digest, blob_bytes, auth, base, insecure=insecure)
+            log_info(f"Uploading the build cache ({fmt_size(blob_size)}, {steps} step(s))...")
+            _upload_blob_file(repo, blob_digest, stream, blob_size, auth, base, insecure=insecure, label="build cache")
         else:
             log_info("The build cache blob is already on the registry.")
 
@@ -106,7 +128,7 @@ def push_cache(ref: str, recipes: typing.Iterable[str], insecure: bool = False) 
                 {
                     "mediaType": _CACHE_LAYER_MEDIA,
                     "digest": blob_digest,
-                    "size": len(blob_bytes),
+                    "size": blob_size,
                 }
             ],
         }
@@ -116,7 +138,6 @@ def push_cache(ref: str, recipes: typing.Iterable[str], insecure: bool = False) 
         if exc.code in (401, 403):
             raise RuntimeError(push_denied_msg(ref, exc.code)) from exc
         raise
-    return steps, len(blob_bytes)
 
 
 def pull_cache(ref: str, insecure: bool = False) -> tuple[int, int]:
@@ -136,18 +157,21 @@ def pull_cache(ref: str, insecure: bool = False) -> tuple[int, int]:
 
     log_info(f"Fetching the build cache manifest for '{ref}'...")
     manifest = _get_manifest(repo, tag, auth, base, insecure=insecure)
-    layers = manifest.get("layers", [])
-    if len(layers) != 1:
+    layers, sizes = manifest_layers(manifest)
+    if len(layers) != 1 or layers[0].get("mediaType") != _CACHE_LAYER_MEDIA:
         raise RuntimeError(
             f"'{ref}' is not a build cache this program wrote (expected one layer, found {len(layers)})."
         )
-    digest = layers[0]["digest"]
+    digest, size = next(iter(sizes.items()))
 
     log_info("Downloading the build cache blob...")
-    blob_path = download_blob(repo, digest, auth, base, insecure=insecure)
+    blob_path = download_blob(repo, digest, auth, base, insecure=insecure, expected_size=size)
 
-    with tempfile.TemporaryDirectory(prefix="cd-cache-pull-") as stage:
-        _unpack_directory(blob_path, stage)
+    with (
+        verified_blob(blob_path, digest, size) as blob,
+        tempfile.TemporaryDirectory(prefix="cd-cache-pull-") as stage,
+    ):
+        _unpack_directory(blob, stage)
         return build_cache_io.import_cache(stage)
 
 
@@ -162,17 +186,36 @@ def _pack_directory(stage: str) -> str:
     return out
 
 
-def _unpack_directory(blob_path: str, stage: str) -> None:
-    """Unpack the cache blob into *stage*, dropping anything outside it."""
-    with tarfile.open(blob_path, "r:*") as tf:
-        for member in tf.getmembers():
-            # The blob is nobody's to vouch for: only plain files under the two
-            # names the format holds are extracted, and no member may climb out.
-            name = member.name.lstrip("./")
-            if name.startswith("/") or ".." in name.split("/"):
-                continue
-            if not (name == build_cache_io.INDEX_NAME or name.startswith(build_cache_io.BLOBS_NAME + "/")):
-                continue
-            if not (member.isreg() or member.isdir()):
-                continue
-            tf.extract(member, stage, filter="data")
+def _unpack_directory(blob: str | typing.BinaryIO, stage: str) -> None:
+    """Stream only the index and digest-named regular files into a private directory."""
+    root_fd = dirfd.opendir(stage)
+    try:
+        blobs_fd = dirfd.descend_at(root_fd, (build_cache_io.BLOBS_NAME,), create=True)
+        try:
+            with contextlib.ExitStack() as stack:
+                source = stack.enter_context(open(blob, "rb")) if isinstance(blob, str) else blob
+                tf = stack.enter_context(tarfile.open(fileobj=source, mode="r|*"))
+                for member in tf:
+                    if not member.isreg():
+                        continue
+                    name = member.name.removeprefix("./")
+                    if name == build_cache_io.INDEX_NAME:
+                        if member.size > build_cache._MAX_INDEX_BYTES:
+                            raise RuntimeError("Registry build cache index is too large.")
+                        parent_fd, leaf = root_fd, name
+                    else:
+                        parent, _, leaf = name.partition("/")
+                        if parent != build_cache_io.BLOBS_NAME or not re.fullmatch(r"sha256_[0-9a-f]{64}", leaf):
+                            continue
+                        parent_fd = blobs_fd
+                    stream = tf.extractfile(member)
+                    assert stream is not None
+                    fd, _ = dirfd.open_regular_at(parent_fd, leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with stream, os.fdopen(fd, "wb") as out:
+                        shutil.copyfileobj(stream, out)
+        finally:
+            os.close(blobs_fd)
+    except (tarfile.TarError, EOFError) as exc:
+        raise RuntimeError(f"Invalid registry build cache archive: {exc}") from exc
+    finally:
+        os.close(root_fd)

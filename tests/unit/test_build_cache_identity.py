@@ -36,7 +36,10 @@ def _engine(tmp_path, **kwargs):
 
 
 def _stage(**kwargs):
-    fields = {"platform": TARGET, "base_manifest_digest": "sha256:base", "parent_layer_digest": "sha256:parent"}
+    fields = {
+        "platform": TARGET, "base_manifest_digest": "sha256:base", "parent_layer_digest": "sha256:parent",
+        "workdir": "/", "env": {},
+    }
     fields.update(kwargs)
     return SimpleNamespace(**fields)
 
@@ -46,7 +49,9 @@ def _mounts(*specs):
 
 
 def _inputs(engine, stage, mounts=()):
-    return run_step._run_extra_inputs(engine, stage, list(mounts))
+    return run_step._run_extra_inputs(
+        engine, stage, ["command"], (0, 0, []), stage.env, run_step.check_mount_credentials(engine, list(mounts)),
+    )
 
 
 # ── platform identity ─────────────────────────────────────────────────────────
@@ -94,8 +99,8 @@ def test_an_emulated_step_is_not_a_native_one(tmp_path):
     native = _engine(tmp_path, build_platform=TARGET)
     emulated = _engine(tmp_path, build_platform=BUILD)
 
-    assert "exec=native" in _inputs(native, _stage())
-    assert "exec=emulated" in _inputs(emulated, _stage())
+    assert '"native"' in _inputs(native, _stage())
+    assert '"emulated"' in _inputs(emulated, _stage())
 
 
 def test_the_isolation_mode_is_part_of_the_step(tmp_path):
@@ -113,10 +118,10 @@ def test_a_bound_context_file_changes_the_step(tmp_path):
     (src / "main.c").write_text("int main(void) { return 0; }\n")
     mounts = _mounts("type=bind,source=src,target=/src")
 
-    before = _inputs(engine, _stage(), mounts)
+    before = mount_cache_inputs(engine, mounts)
     (src / "main.c").write_text("int main(void) { return 1; }\n")
 
-    assert _inputs(engine, _stage(), mounts) != before
+    assert mount_cache_inputs(engine, mounts) != before
 
 
 def test_a_file_outside_the_bound_subtree_does_not(tmp_path):
@@ -125,10 +130,10 @@ def test_a_file_outside_the_bound_subtree_does_not(tmp_path):
     (tmp_path / "ctx" / "src" / "main.c").write_text("x\n")
     mounts = _mounts("type=bind,source=src,target=/src")
 
-    before = _inputs(engine, _stage(), mounts)
+    before = mount_cache_inputs(engine, mounts)
     (tmp_path / "ctx" / "elsewhere.txt").write_text("y\n")
 
-    assert _inputs(engine, _stage(), mounts) == before
+    assert mount_cache_inputs(engine, mounts) == before
 
 
 def test_a_bind_from_a_stage_is_identified_by_that_stage_tree(tmp_path):

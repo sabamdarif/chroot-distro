@@ -30,15 +30,20 @@ references. Only `<key>.json` entries are read, since an `atomic_write` temporar
 half a file by definition.
 """
 
+import contextlib
+import gzip
 import hashlib
 import json
 import logging
 import os
 import re
+import tempfile
 import typing
+import zlib
 
+from chroot_distro import dirfd
 from chroot_distro.arch import Platform
-from chroot_distro.atomic import atomic_write
+from chroot_distro.atomic import _state_location, atomic_write
 from chroot_distro.constants import LAYER_CACHE_DIR, MANIFEST_CACHE_DIR
 from chroot_distro.helpers.docker.media import normalized_variant
 from chroot_distro.helpers.docker.refs import canonical_ref
@@ -69,6 +74,77 @@ def layer_cache_path(digest: str) -> str:
     """Return the on-disk path of the cached blob for *digest*."""
     validate_digest(digest)
     return os.path.join(LAYER_CACHE_DIR, digest.replace(":", "_"))
+
+
+def open_blob_parent(path: str) -> int:
+    """Open the cache blob's parent without following fixed state-directory names."""
+    root, parts = _state_location(path)
+    if root is None:
+        return dirfd.opendir(os.path.dirname(path) or ".")
+    fd = dirfd.opendir(root)
+    try:
+        return dirfd.descend_at(fd, parts[:-1])
+    finally:
+        os.close(fd)
+
+
+def snapshot_blob(
+    parent_fd: int,
+    name: str,
+    digest: str,
+    size: int | None,
+    out: typing.BinaryIO,
+    *,
+    diff_id: str | None = None,
+) -> None:
+    """Copy and verify the same private bytes a caller will consume."""
+    fd, info = dirfd.open_regular_at(parent_fd, name, os.O_RDONLY)
+    copied = 0
+    expected_size = info.st_size if size is None else size
+    compressed = hashlib.sha256()
+    with os.fdopen(fd, "rb") as source:
+        if info.st_size != expected_size:
+            raise RuntimeError(f"Cached blob size mismatch for {digest}.")
+        while chunk := source.read(min(1 << 18, expected_size - copied + 1)):
+            copied += len(chunk)
+            if copied > expected_size:
+                break
+            compressed.update(chunk)
+            out.write(chunk)
+    if copied != expected_size:
+        raise RuntimeError(f"Cached blob size mismatch for {digest}.")
+    if "sha256:" + compressed.hexdigest() != digest.lower():
+        raise RuntimeError(f"Cached blob digest mismatch for {digest}.")
+
+    out.seek(0)
+    if diff_id is not None:
+        if out.read(2) != b"\x1f\x8b":
+            raise RuntimeError(f"Cached build layer {digest} is missing its gzip header.")
+        out.seek(0)
+        plain = hashlib.sha256()
+        try:
+            with gzip.GzipFile(fileobj=out) as archive:
+                while chunk := archive.read(1 << 18):
+                    plain.update(chunk)
+        except (OSError, EOFError, zlib.error) as exc:
+            raise RuntimeError(f"Cached build layer {digest} has invalid gzip data.") from exc
+        if "sha256:" + plain.hexdigest() != diff_id.lower():
+            raise RuntimeError(f"Cached build layer DiffID mismatch for {digest}.")
+    out.seek(0)
+
+
+@contextlib.contextmanager
+def verified_blob(
+    path: str, digest: str, size: int | None, *, diff_id: str | None = None
+) -> typing.Iterator[typing.BinaryIO]:
+    """Read a verified blob from a private snapshot rather than its mutable cache inode."""
+    with tempfile.TemporaryFile() as blob:
+        parent_fd = open_blob_parent(path)
+        try:
+            snapshot_blob(parent_fd, os.path.basename(path), digest, size, blob, diff_id=diff_id)
+        finally:
+            os.close(parent_fd)
+        yield blob
 
 
 def manifest_cache_path(image_ref: str, platform: Platform) -> str:
@@ -193,32 +269,50 @@ def referenced_blob_digests() -> tuple[set[str], list[str]]:
     digests: set[str] = set()
     unreadable: list[str] = []
     try:
-        names = sorted(os.listdir(MANIFEST_CACHE_DIR))
+        directory = open_blob_parent(os.path.join(MANIFEST_CACHE_DIR, "entry.json"))
     except FileNotFoundError:
         return digests, unreadable
     except OSError:
         return digests, [MANIFEST_CACHE_DIR]
 
-    for fname in names:
-        if not fname.endswith(".json"):
-            continue
-        path = os.path.join(MANIFEST_CACHE_DIR, fname)
-        try:
-            with open(path) as fh:
-                payload = json.load(fh)
-        except (OSError, json.JSONDecodeError):
-            unreadable.append(path)
-            continue
-        manifest = payload.get("manifest") if isinstance(payload, dict) else None
-        if not isinstance(manifest, dict):
-            unreadable.append(path)
-            continue
-        descriptors = list(manifest.get("layers") or [])
-        descriptors.append(manifest.get("config"))
-        for descriptor in descriptors:
-            if isinstance(descriptor, dict) and descriptor.get("digest"):
-                digests.add(descriptor["digest"])
+    try:
+        for name in sorted(dirfd.listdir_at(directory)):
+            if not name.endswith(".json"):
+                continue
+            try:
+                digests.update(read_blob_references(directory, name))
+            except (OSError, ValueError, RecursionError):
+                unreadable.append(os.path.join(MANIFEST_CACHE_DIR, name))
+    except OSError:
+        unreadable.append(MANIFEST_CACHE_DIR)
+    finally:
+        os.close(directory)
     return digests, unreadable
+
+
+def read_blob_references(parent_fd: int, name: str, *, allow_empty: bool = False) -> set[str]:
+    """Read all OCI blob references from a pinned manifest record."""
+    fd, _ = dirfd.open_regular_at(parent_fd, name, os.O_RDONLY)
+    with os.fdopen(fd, "rb") as stream:
+        raw = stream.read((1 << 24) + 1)
+    if len(raw) > 1 << 24:
+        raise ValueError("Image manifest record is too large.")
+    data = json.loads(raw)
+    manifest = data.get("manifest") if isinstance(data, dict) else None
+    if allow_empty and manifest == {}:
+        return set()
+    if not isinstance(manifest, dict) or not isinstance(manifest.get("layers"), list):
+        raise ValueError("Invalid image manifest record.")
+    result: set[str] = set()
+    descriptors = list(manifest["layers"])
+    if "config" in manifest:
+        descriptors.append(manifest["config"])
+    for descriptor in descriptors:
+        digest = descriptor.get("digest") if isinstance(descriptor, dict) else None
+        if not isinstance(digest, str) or not is_valid_digest(digest):
+            raise ValueError("Invalid blob digest in image manifest record.")
+        result.add(digest)
+    return result
 
 
 def all_layers_cached(layers: list) -> bool:

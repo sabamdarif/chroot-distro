@@ -146,7 +146,7 @@ def extract_tar_stream(
         for parts, (mtime, offset) in deferred_dirs.items():
             if _ancestor_removed(parts, offset, removed_dirs):
                 continue
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError, OverflowError, ValueError):
                 parent_fd = parents.get(parts[:-1], create=False)
                 fd = dirfd.opendir_at(parent_fd, parts[-1])
                 try:
@@ -401,7 +401,7 @@ def _write_symlink(parent_fd, name, member) -> None:
         return
     with contextlib.suppress(OSError):
         os.chown(name, member.uid, member.gid, dir_fd=parent_fd, follow_symlinks=False)
-    with contextlib.suppress(OSError):
+    with contextlib.suppress(OSError, OverflowError, ValueError):
         os.utime(name, (member.mtime, member.mtime), dir_fd=parent_fd, follow_symlinks=False)
 
 
@@ -536,7 +536,7 @@ def _write_regular(parent_fd, name, member, tf) -> None:
                 os.fchmod(fd, stat.S_IMODE(member.mode))
         finally:
             os.close(fd)
-        with contextlib.suppress(OSError):
+        with contextlib.suppress(OSError, OverflowError, ValueError):
             os.utime(name, (member.mtime, member.mtime), dir_fd=parent_fd, follow_symlinks=False)
     finally:
         fobj.close()

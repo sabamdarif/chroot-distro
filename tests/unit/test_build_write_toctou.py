@@ -27,6 +27,8 @@ from chroot_distro.helpers.build_engine import copy_step
 from chroot_distro.helpers.build_engine.errors import BuildError
 
 
+pytestmark = pytest.mark.usefixtures("mock_build_ownership")
+
 @pytest.fixture
 def tree(tmp_path):
     rootfs = tmp_path / "rootfs"
@@ -179,7 +181,7 @@ def test_parent_fds_reuses_the_cached_parent(tree):
         parents.close()
 
 
-def test_layer_omits_an_entry_under_a_symlinked_parent(tree, tmp_path):
+def test_layer_refuses_an_entry_under_a_symlinked_parent(tree, tmp_path):
     rootfs, outside = tree
     # The tree the snapshot saw: a real directory holding a real file.
     (rootfs / "a").mkdir()
@@ -193,10 +195,10 @@ def test_layer_omits_an_entry_under_a_symlinked_parent(tree, tmp_path):
     os.symlink(str(outside), str(rootfs / "a"))
 
     out = tmp_path / "layer.tar.gz"
-    layer_diff.write_layer_tar(str(rootfs), paths, [], str(out))
+    with pytest.raises(OSError):
+        layer_diff.write_layer_tar(str(rootfs), paths, [], str(out))
 
-    assert "a/secret" not in _members(str(out))
-    assert b"host secret" not in gzip.decompress(out.read_bytes())
+    assert not out.exists()
 
 
 def test_layer_packs_an_ordinary_tree(tree, tmp_path):
@@ -216,7 +218,7 @@ def test_layer_packs_an_ordinary_tree(tree, tmp_path):
     assert members["a/l"][0].linkname == "f"
 
 
-def test_layer_sizes_a_file_from_the_descriptor_it_reads(tree, tmp_path, monkeypatch):
+def test_layer_refuses_a_file_replaced_before_open(tree, tmp_path, monkeypatch):
     # tarfile writes exactly tinfo.size bytes from what it is handed, so a size
     # taken off the earlier lstat of the *name* describes a file that may no
     # longer be the one being read.
@@ -234,9 +236,10 @@ def test_layer_sizes_a_file_from_the_descriptor_it_reads(tree, tmp_path, monkeyp
     monkeypatch.setattr(layer_diff.dirfd, "lstat_at", stale_lstat)
 
     out = tmp_path / "layer.tar.gz"
-    layer_diff.write_layer_tar(str(rootfs), ["f"], [], str(out))
+    with pytest.raises(OSError, match="changed before packing"):
+        layer_diff.write_layer_tar(str(rootfs), ["f"], [], str(out))
 
-    assert _members(str(out))["f"][1] == b"short\n"
+    assert not out.exists()
 
 
 def _open_errno(sources, root, rel):

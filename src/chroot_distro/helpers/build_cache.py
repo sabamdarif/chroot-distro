@@ -50,6 +50,7 @@ import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import stat
 import time
@@ -367,39 +368,49 @@ def touch(recipes: typing.Iterable[str]) -> None:
             _save_index(data)
 
 
-def prune(keep_bytes: int) -> tuple[int, int]:
-    """Evict least-recently-used entries until the cache is under *keep_bytes*.
+def referenced_layer_digests() -> set[str]:
+    """Return the blobs named by the current usable recipes."""
+    return {
+        entry["layer_digest"]
+        for entry in _load_index()["entries"].values()
+        if isinstance(entry, dict) and entry_is_usable(entry)
+    }
 
-    Returns (entries_dropped, bytes_reclaimed). The total is the sum of each
-    entry's recorded `size`, which is the layer it pins; an entry with no
-    `last_used` (recorded before the stamp existed, or imported) sorts oldest,
-    so it is the first to go. Eviction removes the index entries only; the layer
-    blobs they pinned are collected by `clear-cache --build-cache`'s orphan
-    sweep, which runs next. `keep_bytes <= 0` is no cap and prunes nothing.
-    """
+
+def prune(keep_bytes: int) -> tuple[int, int]:
+    """Evict least-recently-used recipes, counting each shared blob once."""
     if keep_bytes <= 0:
         return 0, 0
     with _index_lock():
         data = _load_index()
-        entries = data.get("entries", {})
-        total = sum(e.get("size", 0) for e in entries.values() if isinstance(e, dict))
-        if total <= keep_bytes:
-            return 0, 0
-        # Oldest last_used first; a missing or null stamp counts as never used.
-        order = sorted(
-            (r for r, e in entries.items() if isinstance(e, dict)),
-            key=lambda r: entries[r].get("last_used") or 0.0,
-        )
+        entries = data["entries"]
+        sizes: dict[str, int] = {}
+        refs: dict[str, int] = {}
+        order = []
+        for recipe, entry in entries.items():
+            if not isinstance(entry, dict) or not entry_is_usable(entry):
+                continue
+            digest = entry["layer_digest"]
+            sizes[digest] = max(sizes.get(digest, 0), entry["size"])
+            refs[digest] = refs.get(digest, 0) + 1
+            stamp = entry.get("last_used")
+            if type(stamp) is not int and (type(stamp) is not float or not math.isfinite(stamp)):
+                stamp = 0
+            order.append((stamp, recipe, digest))
+        total = sum(sizes.values())
         dropped = 0
         reclaimed = 0
-        for recipe in order:
+        for _, recipe, digest in sorted(order):
             if total <= keep_bytes:
                 break
-            entry = entries.pop(recipe)
-            total -= entry.get("size", 0)
+            del entries[recipe]
             dropped += 1
-            reclaimed += entry.get("size", 0)
-        _save_index(data)
+            refs[digest] -= 1
+            if not refs[digest]:
+                total -= sizes[digest]
+                reclaimed += sizes[digest]
+        if dropped:
+            _save_index(data)
     return dropped, reclaimed
 
 
@@ -421,7 +432,8 @@ def merge_entries(entries: dict[str, dict[str, typing.Any]]) -> int:
         data = _load_index()
         recorded = data.setdefault("entries", {})
         for recipe, entry in entries.items():
-            if recipe in recorded:
+            old = recorded.get(recipe)
+            if isinstance(old, dict) and entry_is_usable(old):
                 continue
             recorded[recipe] = entry
             added += 1
@@ -430,50 +442,23 @@ def merge_entries(entries: dict[str, dict[str, typing.Any]]) -> int:
     return added
 
 
-def _canonical_value(value: typing.Any) -> str:
-    if isinstance(value, list):
-        return json.dumps(value, separators=(",", ":"))
-    return str(value)
-
-
-def _canonical_flags(flags: dict[str, typing.Any] | None) -> str:
-    if not flags:
-        return ""
-    # List values (repeated flags, e.g. RUN --mount) serialise as JSON so
-    # the hash is deterministic and distinct from a same-text string value.
-    return "&".join(f"{k}={_canonical_value(v)}" for k, v in sorted(flags.items()))
-
-
 def compute_recipe_hash(
-    parent_layer_digest: str | None,
+    parent_layers: str | list[str] | None,
     instr: dict[str, typing.Any],
     extra_inputs: str | bytes = "",
 ) -> str:
-    """Compute the recipe hash for `instr` chained onto `parent_layer_digest`.
-
-    `extra_inputs` is an opaque string that the caller appends to
-    capture inputs the instruction itself doesn't carry (e.g. the
-    digests of files referenced by COPY/ADD, or the relevant
-    env+ARG state visible to a RUN).
-    """
-    h = hashlib.sha256()
-    h.update((parent_layer_digest or "").encode())
-    h.update(b"\x00")
-    h.update(instr["name"].encode())
-    h.update(b"\x00")
-    h.update(_canonical_flags(instr.get("flags", {})).encode())
-    h.update(b"\x00")
-    h.update(_canonical_value(instr.get("value", "")).encode())
-    h.update(b"\x00")
-    for hd in instr.get("heredocs", []) or []:
-        h.update(b"<<")
-        h.update((hd.get("body") or "").encode())
-        h.update(b">>")
-    h.update(b"\x00")
-    if isinstance(extra_inputs, bytes):
-        h.update(extra_inputs)
-    else:
-        h.update(str(extra_inputs).encode())
+    """Hash the ordered parent chain, parsed instruction, and caller's execution inputs."""
+    fields = [
+        parent_layers,
+        instr["name"],
+        instr.get("flags", {}),
+        instr.get("value", ""),
+        instr.get("exec_form", False),
+        instr.get("heredocs") or [],
+    ]
+    h = hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode())
+    h.update(b"\0")
+    h.update(extra_inputs if isinstance(extra_inputs, bytes) else extra_inputs.encode("utf-8", "surrogatepass"))
     return h.hexdigest()
 
 

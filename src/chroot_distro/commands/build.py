@@ -154,7 +154,7 @@ def command_build(args: typing.Any) -> None:
     build_args = _parse_build_args(getattr(args, "build_args", None) or [], build_env)
     build_contexts = _parse_build_context_opts(getattr(args, "build_contexts", None) or [])
     override_arch = getattr(args, "override_arch", None) or ""
-    target_stage = getattr(args, "target_stage", None) or None
+    target_stage = (getattr(args, "target_stage", None) or "").lower() or None
     emulator = getattr(args, "emulator", None) or ""
     outputs = list(getattr(args, "outputs", []) or [])
     exports = _parse_export_specs(getattr(args, "exports", None) or [])
@@ -190,17 +190,17 @@ def command_build(args: typing.Any) -> None:
         dockerfile = os.path.abspath(os.path.expanduser(dockerfile_path))
 
     if not os.path.isdir(build_dir):
-        crit_error(f"build context '{build_dir}' is not a directory.")
+        crit_error(f"build context '{quote_path(build_dir)}' is not a directory.")
         sys.exit(1)
 
     if dockerfile != "-" and not os.path.isfile(dockerfile):
-        crit_error(f"required file '{dockerfile}' does not exist.")
+        crit_error(f"required file '{quote_path(dockerfile)}' does not exist.")
         sys.exit(1)
 
     try:
         raw = _read_dockerfile(dockerfile)
     except OSError as exc:
-        crit_error(f"cannot read Dockerfile: {exc}")
+        crit_error(f"cannot read Dockerfile: {quote_path(str(exc))}")
         sys.exit(1)
     if raw is None:
         crit_error(f"Dockerfile is larger than {MAX_DOCKERFILE_BYTES} bytes; refusing to read it.")
@@ -210,7 +210,7 @@ def command_build(args: typing.Any) -> None:
     try:
         _directives, instructions = parse_dockerfile(text)
     except DockerfileSyntaxError as exc:
-        crit_error(f"syntax error in Dockerfile: {exc}")
+        crit_error(f"syntax error in Dockerfile: {quote_path(str(exc))}")
         sys.exit(1)
 
     _warn_foreign_frontend(_directives)
@@ -241,6 +241,15 @@ def command_build(args: typing.Any) -> None:
         except BuildError as exc:
             crit_error(quote_path(_qualify(str(exc), platform, target_platforms)))
             sys.exit(1)
+        if target_stage:
+            for index, plan in enumerate(plans):
+                if plan.name == target_stage:
+                    plans = plans[: index + 1]
+                    break
+            else:
+                known = ", ".join(plan.name for plan in plans if plan.name) or "none"
+                crit_error(f"--target stage '{quote_path(target_stage)}' is not defined in the Dockerfile (known stages: {known}).")
+                sys.exit(1)
         stage_plans.extend(plans)
 
     # Every RUN step chroots into its own stage's rootfs, so a stage built for a
@@ -273,6 +282,8 @@ def command_build(args: typing.Any) -> None:
 
         install_platform = _install_platform(target_platforms)
 
+    export_platform = _install_platform(target_platforms, option="--export") if exports else None
+
     if not tags:
         derived = _derive_tag_from_path(build_dir, dockerfile)
         if not derived:
@@ -295,38 +306,49 @@ def command_build(args: typing.Any) -> None:
     tags = [with_explicit_tag(t) for t in tags]
     primary_tag = tags[0]
 
+    destinations = set()
+    for destination in [*outputs, *(dest for _, dest in exports)]:
+        expanded = os.path.abspath(os.path.expanduser(destination))
+        parent, leaf = os.path.split(expanded)
+        location = os.path.join(os.path.realpath(parent), leaf)
+        if location in destinations:
+            crit_error(f"Output destination '{quote_path(expanded)}' was specified more than once.")
+            sys.exit(1)
+        destinations.add(location)
+
     for out_file in outputs:
         out_abs = os.path.abspath(os.path.expanduser(out_file))
-        if os.path.exists(out_abs):
-            crit_error(f"file '{out_abs}' already exists. Please specify a different name.")
+        if os.path.lexists(out_abs):
+            crit_error(f"file '{quote_path(out_abs)}' already exists. Please specify a different name.")
             sys.exit(1)
 
     for kind, dest in cache_to:
         if kind == "local" and os.path.exists(dest) and not os.path.isdir(dest):
-            crit_error(f"--cache-to dest '{dest}' exists and is not a directory.")
+            crit_error(f"--cache-to dest '{quote_path(dest)}' exists and is not a directory.")
             sys.exit(1)
 
     for kind, dest in exports:
-        if os.path.exists(dest):
+        if os.path.lexists(dest):
             what = "directory" if os.path.isdir(dest) else "file"
-            crit_error(f"--export dest '{dest}' already exists as a {what}. Please specify a different name.")
+            crit_error(f"--export dest '{quote_path(dest)}' already exists as a {what}. Please specify a different name.")
             sys.exit(1)
         if kind == "tar" and os.path.isdir(dest):
-            crit_error(f"--export type=tar dest '{dest}' is a directory.")
+            crit_error(f"--export type=tar dest '{quote_path(dest)}' is a directory.")
             sys.exit(1)
 
     # Acquire one exclusive BuildLock per (tag, platform) for the duration of the
     # build: the manifest cache entry a build publishes is per pair, so that is
     # what two of them can collide on. Sorted by lock path so two concurrent
     # builds with overlapping but differently-ordered tag sets can't deadlock.
-    build_locks = sorted(
-        [BuildLock(t, p.to_arch(), command="build") for t in tags for p in target_platforms],
-        key=lambda lock: lock.lock_path,
-    )
+    build_locks: dict[str, BuildLock] = {}
+    for tag in tags:
+        for platform in target_platforms:
+            lock = BuildLock(tag, platform.to_arch(), command="build")
+            build_locks.setdefault(lock.lock_path, lock)
 
     with ExitStack() as lock_stack:
-        for lock in build_locks:
-            lock_stack.enter_context(lock)
+        for path in sorted(build_locks):
+            lock_stack.enter_context(build_locks[path])
 
         if cache_from and no_cache:
             warn("--no-cache leaves no step to serve from cache, so --cache-from is not imported.")
@@ -336,7 +358,9 @@ def command_build(args: typing.Any) -> None:
         tmp_root, tmp_parent_fd, tmp_root_fd = _make_build_tmp()
 
         try:
-            secrets = _parse_secret_opts(getattr(args, "secrets", None) or [], tmp_root, build_env)
+            secrets = _parse_secret_opts(
+                getattr(args, "secrets", None) or [], tmp_root, build_env, tmp_root_fd=tmp_root_fd,
+            )
             ssh_sockets = _parse_ssh_opts(getattr(args, "ssh", None) or [], build_env)
 
             request = BuildRequest(
@@ -385,23 +409,30 @@ def command_build(args: typing.Any) -> None:
                     try:
                         store_in_cache(t, result.platform, result.manifest, result.image_config)
                     except OSError as exc:
-                        log_error(f"Cannot write manifest cache for '{t}' ({result.platform}): {exc}")
+                        log_error(f"Cannot write manifest cache for '{t}' ({result.platform}): {quote_path(str(exc))}")
                         sys.exit(1)
 
+            published: list[str] = []
             for out_file in outputs:
                 out_abs = os.path.abspath(os.path.expanduser(out_file))
                 try:
                     if not quiet:
-                        log_info(f"Writing OCI archive to '{out_abs}'...")
+                        log_info(f"Writing OCI archive to '{quote_path(out_abs)}'...")
                     write_oci_archive(out_abs, results, primary_tag)
+                    published.append(out_abs)
                 except (OSError, RuntimeError) as exc:
-                    log_error(f"Cannot write '{out_file}': {exc}")
+                    log_error(f"Cannot write '{quote_path(out_file)}': {quote_path(str(exc))}")
+                    _report_published(tags, published)
                     sys.exit(1)
 
-            _export_cache_dirs(cache_to, results, quiet, insecure)
-
-            if exports:
-                _run_exports(exports, results, tmp_root, tmp_root_fd, quiet)
+            try:
+                _export_cache_dirs(cache_to, results, quiet, insecure)
+                if export_platform is not None:
+                    result = next(r for r in results if r.platform == export_platform)
+                    _run_exports(exports, result, tmp_root, tmp_root_fd, quiet, published)
+            except (SystemExit, KeyboardInterrupt):
+                _report_published(tags, published)
+                raise
 
             # One stamp for the whole build, then prune against the size cap.
             # Both are the build cache's own bookkeeping and run once, after the
@@ -415,6 +446,13 @@ def command_build(args: typing.Any) -> None:
                         f"Pruned {dropped} cached step(s) ({fmt_size(reclaimed)}) to stay under the build cache cap."
                     )
 
+            if install_as:
+                try:
+                    _install_as_container(install_as, primary_tag, install_platform.to_arch(), quiet)
+                except (SystemExit, KeyboardInterrupt):
+                    _report_published(tags, published)
+                    raise
+
             if not quiet:
                 log_info("Build complete.")
                 msg()
@@ -426,9 +464,6 @@ def command_build(args: typing.Any) -> None:
                         f"{C['CYAN']}{label}: {C['GREEN']}{len(result.layers)} ({fmt_size(total_size)} total){C['RST']}"
                     )
                 msg()
-
-            if install_as:
-                _install_as_container(install_as, primary_tag, install_platform.to_arch(), quiet)
 
             if not outputs and not install_as and not quiet:
                 msg(f"{C['CYAN']}Install with: {C['GREEN']}{PROGRAM_NAME} install {primary_tag}{C['RST']}")
@@ -598,14 +633,14 @@ def _import_cache_dirs(specs: list[tuple[str, str]], quiet: bool, insecure: bool
             else:
                 added, refused = import_cache(value)
         except (*NETWORK_ERRORS, ValueError, RuntimeError) as exc:
-            crit_error(f"cannot import the build cache from '{value}': {quote_path(str(exc))}.")
+            crit_error(f"cannot import the build cache from '{quote_path(value)}': {quote_path(str(exc))}.")
             sys.exit(1)
         if refused:
             warn(
-                f"Ignored {refused} cache entr{'y' if refused == 1 else 'ies'} from '{value}' that could not be verified."
+                f"Ignored {refused} cache entr{'y' if refused == 1 else 'ies'} from '{quote_path(value)}' that could not be verified."
             )
         if not quiet:
-            log_info(f"Imported {added} cached step(s) from '{value}'.")
+            log_info(f"Imported {added} cached step(s) from '{quote_path(value)}'.")
 
 
 def _export_cache_dirs(
@@ -629,20 +664,21 @@ def _export_cache_dirs(
             else:
                 steps, size = export_cache(value, recipes)
         except (*NETWORK_ERRORS, ValueError, RuntimeError) as exc:
-            log_error(f"Cannot export the build cache to '{value}': {quote_path(str(exc))}.")
+            log_error(f"Cannot export the build cache to '{quote_path(value)}': {quote_path(str(exc))}.")
             sys.exit(1)
         if not quiet:
-            log_info(f"Exported {steps} cached step(s) ({fmt_size(size)}) to '{value}'.")
+            log_info(f"Exported {steps} cached step(s) ({fmt_size(size)}) to '{quote_path(value)}'.")
 
 
 def _run_exports(
     exports: list[tuple[str, str]],
-    results: list[PlatformResult],
+    result: PlatformResult,
     scratch_path: str,
     scratch_fd: int,
     quiet: bool,
+    published: list[str],
 ) -> None:
-    """Write every `--export` destination from the built results.
+    """Write every `--export` destination from one built result.
 
     One platform each: an export is a single rootfs, so the host's platform is
     used, chosen the way `_install_platform` chooses the container
@@ -650,22 +686,28 @@ def _run_exports(
     that cannot be written does; the image is already published, so what is
     lost is the exported copy.
     """
-    platform = _install_platform([result.platform for result in results])
-    result = next(r for r in results if r.platform == platform)
+    platform = result.platform
     for kind, dest in exports:
         try:
             if not quiet:
-                log_info(f"Exporting the rootfs ({platform}) to '{dest}'...")
+                log_info(f"Exporting the rootfs ({platform}) to '{quote_path(dest)}'...")
             if kind == "tar":
                 write_rootfs_tar(dest, result.layers, scratch_path, scratch_fd, result.platform.format())
             else:
                 export_local_dir(dest, result.layers, scratch_path, scratch_fd, result.platform.format())
+            published.append(dest)
         except (OSError, RuntimeError) as exc:
-            log_error(f"Cannot export to '{dest}': {exc}")
+            log_error(f"Cannot export to '{quote_path(dest)}': {quote_path(str(exc))}")
             sys.exit(1)
 
 
-def _install_platform(platforms: list[Platform]) -> Platform:
+def _report_published(tags: list[str], paths: list[str]) -> None:
+    log_error(f"Published tags remain available: {', '.join(tags)}.")
+    for path in paths:
+        log_error(f"Published output remains at '{quote_path(path)}'.")
+
+
+def _install_platform(platforms: list[Platform], *, option: str = "--install-as") -> Platform:
     """Which of the requested platforms `--install-as` installs.
 
     One platform answers for itself, foreign or not: `-a aarch64 --install-as`
@@ -681,7 +723,7 @@ def _install_platform(platforms: list[Platform]) -> Platform:
     runnable = [p for p in platforms if p == host] or [p for p in platforms if not needs_emulation(p.to_arch())]
     if not runnable:
         crit_error(
-            f"--install-as cannot pick one of the platforms this build produces "
+            f"{option} cannot pick one of the platforms this build produces "
             f"({', '.join(str(p) for p in platforms)}): none of them runs on this "
             f"'{host}' host. Build one platform, or install one afterwards with "
             f"'{PROGRAM_NAME} install <tag> --architecture <arch>'."
@@ -746,7 +788,7 @@ def _make_build_tmp() -> tuple[str, int, int]:
         os.makedirs(RUNTIME_DIR, exist_ok=True)
     dir_fd = dirfd.opendir_under(RUNTIME_DIR, ("build-tmp",), create=True)
     if dir_fd is None:
-        warn(f"Failed to create build temporary directory '{build_tmp}', falling back to '/tmp'.")
+        warn(f"Failed to create build temporary directory '{quote_path(build_tmp)}', falling back to '/tmp'.")
         build_tmp = "/tmp"
         dir_fd = dirfd.opendir(build_tmp)
     try:
@@ -787,7 +829,9 @@ def _resolve_build_isolation_mode() -> str:
     return "none"
 
 
-def _parse_secret_opts(raw: list[str], tmp_root: str, env: Mapping[str, str]) -> dict[str, str]:
+def _parse_secret_opts(
+    raw: list[str], tmp_root: str, env: Mapping[str, str], *, tmp_root_fd: int | None = None,
+) -> dict[str, str]:
     """Parse --secret id=NAME[,src=PATH] items into {id: host_file_path}.
 
     Without src=, the secret value is taken from the environment variable
@@ -801,23 +845,28 @@ def _parse_secret_opts(raw: list[str], tmp_root: str, env: Mapping[str, str]) ->
             kv[k.strip()] = v
         sid = kv.pop("id", "")
         src = kv.pop("src", None) or kv.pop("source", None)
-        if not sid or kv or not _SECRET_ID_RE.match(sid):
-            crit_error(f"invalid --secret '{item}' (expected id=NAME[,src=PATH]).")
+        if not sid or kv or not _SECRET_ID_RE.fullmatch(sid):
+            crit_error(f"invalid --secret '{quote_path(item)}' (expected id=NAME[,src=PATH]).")
             sys.exit(1)
         if src:
             path = os.path.abspath(os.path.expanduser(src))
             if not os.path.isfile(path):
-                crit_error(f"--secret id={sid}: file '{src}' does not exist.")
+                crit_error(f"--secret id={sid}: file '{quote_path(src)}' does not exist.")
                 sys.exit(1)
         else:
             value = env.get(sid)
             if value is None:
                 crit_error(f"--secret id={sid}: no src= given and environment variable '{sid}' is not set.")
                 sys.exit(1)
-            path = os.path.join(tmp_root, f"cli-secret-{sid}")
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o400)
-            with os.fdopen(fd, "w") as fh:
-                fh.write(value)
+            name = f"cli-secret-{os.urandom(12).hex()}"
+            path = os.path.join(tmp_root, name)
+            parent_fd = dirfd.reopen(tmp_root_fd) if tmp_root_fd is not None else dirfd.opendir(tmp_root)
+            try:
+                fd, _ = dirfd.open_regular_at(parent_fd, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o400)
+                with os.fdopen(fd, "w") as fh:
+                    fh.write(value)
+            finally:
+                os.close(parent_fd)
         out[sid] = path
     return out
 
@@ -830,7 +879,7 @@ def _parse_ssh_opts(raw: list[str], env: Mapping[str, str]) -> dict[str, str]:
         sid = sid or "default"
         sock = sock or env.get("SSH_AUTH_SOCK", "")
         if not sock:
-            crit_error(f"--ssh {sid}: no socket path given and SSH_AUTH_SOCK is not set.")
+            crit_error(f"--ssh {quote_path(sid)}: no socket path given and SSH_AUTH_SOCK is not set.")
             sys.exit(1)
         out[sid] = os.path.abspath(os.path.expanduser(sock))
     return out

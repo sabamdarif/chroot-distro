@@ -45,11 +45,8 @@ PREDEFINED_ARGS = frozenset(
 EXPANDS_VARS = frozenset(
     {
         "ADD",
-        "ARG",
-        "ENV",
         "EXPOSE",
         "FROM",
-        "LABEL",
         "STOPSIGNAL",
         "USER",
         "VOLUME",

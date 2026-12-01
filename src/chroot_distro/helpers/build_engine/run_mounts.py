@@ -34,9 +34,11 @@ docstring says why a cache mount, a secret and an ssh socket are left out.
 """
 
 import contextlib
+import errno
 import hashlib
 import os
 import shutil
+import stat
 import typing
 from dataclasses import dataclass
 
@@ -44,7 +46,7 @@ from chroot_distro import dirfd
 from chroot_distro.constants import BASE_CACHE_DIR
 from chroot_distro.helpers.build_cache import source_digest
 from chroot_distro.helpers.build_engine.errors import BuildError
-from chroot_distro.helpers.tar_extract import _safe_resolve
+from chroot_distro.helpers.tar_extract import _safe_resolve, safe_resolve_parts
 
 RUN_CACHE_DIR = os.path.join(BASE_CACHE_DIR, "build-run-cache")
 
@@ -53,6 +55,16 @@ _MOUNT_TYPES = frozenset({"bind", "cache", "tmpfs", "secret", "ssh"})
 _SHARING_VALUES = frozenset({"shared", "private", "locked"})
 
 # Per-type readonly default (BuildKit semantics).
+_TARGET_OPTIONS = {"target", "dst", "destination"}
+_ACCESS_OPTIONS = {"readonly", "ro", "readwrite", "rw"}
+_MOUNT_OPTIONS = {
+    "bind": {"source", "src", "from"} | _ACCESS_OPTIONS,
+    "cache": {"id", "sharing", "uid", "gid", "mode"} | _ACCESS_OPTIONS,
+    "tmpfs": {"mode"},
+    "secret": {"id", "uid", "gid", "mode", "required"} | _ACCESS_OPTIONS,
+    "ssh": {"id", "required"},
+}
+
 _RO_DEFAULT = {"bind": True, "cache": False, "tmpfs": False, "secret": True, "ssh": False}
 
 
@@ -132,7 +144,9 @@ def _parse_one_mount(spec: str, lineno: int) -> RunMount:
 
     m = RunMount(type=mtype)
     for k, v in kv.items():
-        if k in ("target", "dst", "destination"):
+        if k not in _TARGET_OPTIONS and k not in _MOUNT_OPTIONS[mtype]:
+            raise BuildError(f"RUN --mount: unknown option '{k}' for type {mtype} (line {lineno}).")
+        if k in _TARGET_OPTIONS:
             m.target = v
         elif k in ("source", "src"):
             m.source = v
@@ -147,11 +161,16 @@ def _parse_one_mount(spec: str, lineno: int) -> RunMount:
         elif k == "mode":
             try:
                 m.mode = int(v, 8)
+                if not 0 <= m.mode <= 0o7777:
+                    raise ValueError
             except ValueError as exc:
                 raise BuildError(f"RUN --mount: invalid mode '{v}' (line {lineno}).") from exc
         elif k in ("uid", "gid"):
             try:
-                setattr(m, k, int(v))
+                number = int(v)
+                if not 0 <= number < 2**32 - 1:
+                    raise ValueError
+                setattr(m, k, number)
             except ValueError as exc:
                 raise BuildError(f"RUN --mount: invalid {k} '{v}' (line {lineno}).") from exc
         elif k == "sharing":
@@ -167,11 +186,15 @@ def _parse_one_mount(spec: str, lineno: int) -> RunMount:
         m.readonly = _RO_DEFAULT[mtype]
 
     if mtype == "secret":
+        if not m.readonly:
+            raise BuildError(f"RUN --mount: secrets must be read-only (line {lineno}).")
         if not m.id:
             m.id = os.path.basename(m.target) if m.target else ""
         if not m.id:
             raise BuildError(f"RUN --mount=type=secret requires an id or target (line {lineno}).")
         if not m.target:
+            if m.id in (".", "..") or "/" in m.id:
+                raise BuildError(f"RUN --mount: secret ID is not a filename (line {lineno}).")
             m.target = f"/run/secrets/{m.id}"
     elif mtype == "ssh":
         if not m.id:
@@ -182,39 +205,57 @@ def _parse_one_mount(spec: str, lineno: int) -> RunMount:
     return m
 
 
-def _host_target(rootfs: str, target_abs: str) -> str:
-    """Resolve a guest target path to a host path clamped inside rootfs.
-
-    The last component is resolved along with the rest of them. A mount point
-    is a name, and safe_mount() re-walks it with O_NOFOLLOW off the rootfs and
-    addresses the mount to a descriptor, so a symlink standing there can no
-    longer redirect the bind. The resolution here still matters: it decides
-    *which* guest path the mount lands on, the way the guest's own view sees
-    it, so ``/var/run/...`` still lands on ``/run/...``.
-    """
+def _host_target(rootfs: str, target_abs: str, root_fd: int) -> str:
+    """Resolve an absolute mount target through the pinned stage."""
     parts = [p for p in target_abs.split("/") if p not in ("", ".")]
-    if not parts or ".." in parts:
+    if not parts or ".." in parts or "\0" in target_abs:
         raise BuildError(f"invalid RUN --mount target '{target_abs}'.")
-    host = _safe_resolve(rootfs, parts)
-    if host is None:
+    resolved = safe_resolve_parts(rootfs, parts, root_fd=root_fd)
+    if not resolved:
         raise BuildError(f"RUN --mount target '{target_abs}' cannot be resolved inside the rootfs.")
-    return host
+    return os.path.join(rootfs, *resolved)
 
 
-def _record_missing(rootfs: str, host_tgt: str, created: list[str]) -> None:
-    """Record rootfs paths the mount will create (mountpoint + parents).
+def _prepare_target(
+    root_fd: int, parts: list[str], *, directory: bool,
+    created: list[tuple[tuple[str, ...], os.stat_result]],
+) -> None:
+    fd = dirfd.reopen(root_fd)
+    try:
+        for i, part in enumerate(parts):
+            leaf_is_file = i == len(parts) - 1 and not directory
+            try:
+                info = dirfd.lstat_at(fd, part)
+            except FileNotFoundError:
+                if leaf_is_file:
+                    new_fd, info = dirfd.open_regular_at(fd, part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+                    os.close(new_fd)
+                else:
+                    os.mkdir(part, 0o755, dir_fd=fd)
+                    info = dirfd.lstat_at(fd, part)
+                created.append((tuple(parts[: i + 1]), info))
+            if not leaf_is_file:
+                child = dirfd.opendir_at(fd, part)
+                os.close(fd)
+                fd = child
+            elif stat.S_ISLNK(info.st_mode) or stat.S_ISDIR(info.st_mode):
+                raise BuildError(f"Invalid file mount target /{'/'.join(parts)}.")
+    finally:
+        os.close(fd)
 
-    safe_mount creates the target file/dir if absent; without cleanup the
-    empty placeholder survives the unmount and leaks into the layer diff
-    (BuildKit excludes mount targets from layers). Parents first, so
-    teardown can remove deepest-first.
-    """
-    path = host_tgt
-    missing = []
-    while len(path) > len(rootfs) and not os.path.lexists(path):
-        missing.append(path)
-        path = os.path.dirname(path)
-    created.extend(reversed(missing))
+
+def _remove_mount_placeholders(root_fd: int, created: list[tuple[tuple[str, ...], os.stat_result]]) -> None:
+    for parts, original in reversed(created):
+        with contextlib.suppress(OSError):
+            fd = dirfd.descend_at(root_fd, parts[:-1])
+            try:
+                if dirfd._same_entry_at(fd, parts[-1], original):
+                    if stat.S_ISDIR(original.st_mode):
+                        os.rmdir(parts[-1], dir_fd=fd)
+                    else:
+                        os.unlink(parts[-1], dir_fd=fd)
+            finally:
+                os.close(fd)
 
 
 def _scratch_copy(src: str, scratch: str) -> str:
@@ -284,7 +325,7 @@ def mount_cache_inputs(engine: typing.Any, mounts: list[RunMount]) -> list[str]:
         if m.type != "bind":
             continue
         if m.from_:
-            ref_stage = engine.stages.get(m.from_)
+            ref_stage = engine.stages.get(m.from_.lower())
             token = f"image={m.from_}" if ref_stage is None else f"stage={ref_stage.parent_layer_digest}"
         else:
             src = _bind_source(engine.build_dir, m.source)
@@ -294,80 +335,167 @@ def mount_cache_inputs(engine: typing.Any, mounts: list[RunMount]) -> list[str]:
 
 
 def _resolve_bind(engine: typing.Any, m: RunMount, n: int, scratch_names: list[tuple[str, ...]]) -> tuple[str, bool]:
-    if m.from_:
-        from chroot_distro.helpers.build_engine.copy_step import _pull_throwaway_image
+    from chroot_distro.helpers.build_engine.copy_step import _pull_throwaway_image
+    from chroot_distro.helpers.holder_state import refuse_shared_authority
 
-        ref_stage = engine.stages.get(m.from_)
-        if ref_stage is None:
-            # The bind source reaches mount(2) as a path whatever happens, so
-            # the pull's descriptor buys nothing here.
-            base, pulled_fd = _pull_throwaway_image(engine, m.from_)
-            with contextlib.suppress(OSError):
-                os.close(pulled_fd)
+    with contextlib.ExitStack() as stack:
+        source_root = None
+        if not m.from_:
+            base = engine.build_dir
+        elif (stage := engine.stages.get(m.from_.lower())) is not None:
+            base = stage.rootfs_dir
+            source_root = getattr(stage, "rootfs_fd", None)
         else:
-            base = ref_stage.rootfs_dir
-    else:
-        base = engine.build_dir
-    src = _bind_source(base, m.source)
-    if src is None:
-        raise BuildError(f"RUN --mount source '{m.source}' escapes the build context.")
-    if not os.path.exists(src):
-        raise BuildError(f"RUN --mount source '{m.source}' not found.")
-    if not m.readonly:
-        # rw bind: writes must not hit the build context / stage rootfs, so
-        # bind a scratch copy instead (writes are discarded after the step).
-        parts = (f"runmount-rw-{n}",)
-        scratch_names.append(parts)
-        src = _scratch_copy(src, os.path.join(engine.tmp_root, *parts))
-    return src, bool(m.readonly)
+            context = (getattr(engine, "build_contexts", None) or {}).get(m.from_.lower(), m.from_)
+            if context != m.from_ and os.path.isdir(context):
+                base = context
+            else:
+                base, source_root = _pull_throwaway_image(engine, context)
+                stack.callback(os.close, source_root)
+
+        if source_root is None:
+            source_root = dirfd.opendir(os.path.realpath(base))
+            stack.callback(os.close, source_root)
+        raw = [part for part in m.source.split("/") if part not in ("", ".")]
+        if ".." in raw or "\0" in m.source:
+            raise BuildError(f"RUN --mount source '{m.source}' escapes the build context.")
+        resolved = safe_resolve_parts(base, raw, root_fd=source_root)
+        if resolved is None:
+            raise BuildError(f"RUN --mount source '{m.source}' cannot be resolved in its context.")
+
+        refuse_shared_authority(os.path.join(base, *resolved))
+        scratch = f"runmount-bind-{n}-{os.urandom(8).hex()}"
+        scratch_names.append((scratch,))
+        leaf = resolved[-1] if resolved else "."
+        try:
+            parent = dirfd.descend_at(source_root, resolved[:-1])
+            stack.callback(os.close, parent)
+            info = dirfd.lstat_at(parent, leaf)
+        except FileNotFoundError as exc:
+            raise BuildError(f"RUN --mount source '{m.source}' not found.") from exc
+        dest_root = getattr(engine, "tmp_root_fd", None)
+        if dest_root is None:
+            dest_root = dirfd.opendir(engine.tmp_root)
+            stack.callback(os.close, dest_root)
+        if stat.S_ISDIR(info.st_mode):
+            src_fd = dirfd.opendir_at(parent, leaf)
+            stack.callback(os.close, src_fd)
+            os.mkdir(scratch, 0o700, dir_fd=dest_root)
+            dst_fd = dirfd.opendir_at(dest_root, scratch)
+            stack.callback(os.close, dst_fd)
+            dirfd.copy_tree_at(src_fd, dst_fd)
+            dirfd.copy_metadata(src_fd, dst_fd, info, strict=True)
+        elif stat.S_ISREG(info.st_mode):
+            src_fd, info = dirfd.open_regular_at(parent, leaf, os.O_RDONLY)
+            stack.callback(os.close, src_fd)
+            dst_fd, _ = dirfd.open_regular_at(dest_root, scratch, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            stack.callback(os.close, dst_fd)
+            dirfd.copy_data(src_fd, dst_fd, info)
+            dirfd.copy_metadata(src_fd, dst_fd, info, strict=True)
+        else:
+            raise BuildError(f"RUN --mount source '{m.source}' must be a file or directory.")
+        if dirfd.source_version(info) != dirfd.source_version(os.fstat(src_fd)):
+            raise OSError(errno.ESTALE, "RUN bind source changed while reading", m.source)
+    return os.path.join(engine.tmp_root, scratch), bool(m.readonly)
 
 
 def _resolve_cache(
     engine: typing.Any, m: RunMount, n: int, scratch_names: list[tuple[str, ...]], locks: list
 ) -> tuple[str, bool]:
+    from chroot_distro.atomic import _open_dest_dir
     from chroot_distro.locking import RunCacheLock
 
     key = hashlib.sha256((m.id or m.target).encode()).hexdigest()[:16]
     cache_dir = os.path.join(RUN_CACHE_DIR, key)
-    os.makedirs(cache_dir, exist_ok=True)
-    with contextlib.suppress(OSError):
-        os.chmod(cache_dir, m.mode if m.mode is not None else 0o755)
-    if m.uid or m.gid:
-        with contextlib.suppress(OSError):
-            os.chown(cache_dir, m.uid, m.gid)
-
     if m.sharing == "locked":
         lock = RunCacheLock(key)
         lock.__enter__()
         locks.append(lock)
-    elif m.sharing == "private":
-        # private = throwaway copy, writes discarded; switch to a
-        # persist-back copy if private caches ever need to accumulate.
+
+    parent_fd = _open_dest_dir(cache_dir)
+    if parent_fd is None:
+        parent_fd = dirfd.opendir(RUN_CACHE_DIR)
+    try:
+        created = False
+        try:
+            os.mkdir(key, 0o700, dir_fd=parent_fd)
+            created = True
+        except FileExistsError:
+            pass
+        cache_fd = dirfd.opendir_at(parent_fd, key)
+        try:
+            if created:
+                try:
+                    _mount_owner(cache_fd, m)
+                    os.fchmod(cache_fd, m.mode if m.mode is not None else 0o755)
+                except BaseException:
+                    os.rmdir(key, dir_fd=parent_fd)
+                    raise
+        finally:
+            os.close(cache_fd)
+    finally:
+        os.close(parent_fd)
+
+    if m.sharing == "private":
         parts = (f"runmount-cache-{n}",)
         scratch_names.append(parts)
-        return _scratch_copy(cache_dir, os.path.join(engine.tmp_root, *parts)), False
-    return cache_dir, False
+        cache_dir = _scratch_copy(cache_dir, os.path.join(engine.tmp_root, *parts))
+    return cache_dir, bool(m.readonly)
+
+
+def _mount_owner(fd: int, mount: RunMount) -> None:
+    info = os.fstat(fd)
+    if (info.st_uid, info.st_gid) != (mount.uid, mount.gid):
+        os.fchown(fd, mount.uid, mount.gid)
+
+
+def check_mount_credentials(engine: typing.Any, mounts: list[RunMount]) -> list[bool]:
+    """Check required credentials and record presence for cache identity."""
+    available = []
+    for mount in mounts:
+        if mount.type not in {"secret", "ssh"}:
+            continue
+        options = "secrets" if mount.type == "secret" else "ssh_sockets"
+        present = mount.id in (getattr(engine, options, None) or {})
+        if mount.required and not present:
+            raise BuildError(f"RUN --mount=type={mount.type},id={mount.id} requires --{mount.type}.")
+        available.append(present)
+    return available
 
 
 def _resolve_secret(engine: typing.Any, m: RunMount, scratch_names: list[tuple[str, ...]]) -> tuple[str, bool]:
-    src_path = (getattr(engine, "secrets", None) or {}).get(m.id)
-    if src_path is None:
-        raise BuildError(
-            f"RUN --mount=type=secret,id={m.id} requires a matching "
-            f"--secret id={m.id}[,src=PATH] on the build command line."
-        )
-    if not os.path.isfile(src_path):
-        raise BuildError(f"--secret id={m.id}: source file '{src_path}' not found.")
-    secrets_dir = os.path.join(engine.tmp_root, "secrets")
-    os.makedirs(secrets_dir, exist_ok=True)
-    tmp_copy = os.path.join(secrets_dir, m.id)
-    shutil.copyfile(src_path, tmp_copy)
-    os.chmod(tmp_copy, m.mode if m.mode is not None else 0o400)
-    if m.uid or m.gid:
-        with contextlib.suppress(OSError):
-            os.chown(tmp_copy, m.uid, m.gid)
-    scratch_names.append(("secrets", m.id))
-    return tmp_copy, True
+    from chroot_distro.helpers.build_engine.copy_step import _open_scratch_dir
+
+    src_path = engine.secrets[m.id]
+    secrets_dir, dst_fd = _open_scratch_dir(engine, "secrets")
+    name = f"secret-{os.urandom(12).hex()}"
+    src_fd = None
+    try:
+        parent, leaf = os.path.split(os.path.realpath(src_path))
+        parent_fd = dirfd.opendir(parent)
+        try:
+            src_fd, _ = dirfd.open_regular_at(parent_fd, leaf, os.O_RDONLY)
+        finally:
+            os.close(parent_fd)
+        fd, _ = dirfd.open_regular_at(dst_fd, name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        scratch_names.append(("secrets", name))
+        try:
+            dirfd.copy_data(src_fd, fd)
+            _mount_owner(fd, m)
+            os.fchmod(fd, m.mode if m.mode is not None else 0o400)
+        finally:
+            os.close(fd)
+    finally:
+        if src_fd is not None:
+            os.close(src_fd)
+        os.close(dst_fd)
+    return os.path.join(secrets_dir, name), True
+
+
+def _check_mount_overlaps(target: str, mounted: list[str]) -> None:
+    for previous in mounted:
+        if os.path.commonpath((target, previous)) in (target, previous):
+            raise BuildError(f"Overlapping RUN mount targets: {target!r} and {previous!r}.")
 
 
 @contextlib.contextmanager
@@ -395,17 +523,26 @@ def run_mount_session(
     mounted: list[str] = []
     scratch_names: list[tuple[str, ...]] = []
     locks: list[typing.Any] = []
-    created: list[str] = []
+    created: list[tuple[tuple[str, ...], os.stat_result]] = []
+    check_mount_credentials(engine, mounts)
+    stage_fd = getattr(stage, "rootfs_fd", None)
+    root_fd = dirfd.reopen(stage_fd) if stage_fd is not None else dirfd.opendir(rootfs)
 
     try:
         for n, m in enumerate(mounts):
+            if m.type == "secret" and m.id not in (getattr(engine, "secrets", None) or {}):
+                continue
+            if m.type == "ssh" and m.id not in (getattr(engine, "ssh_sockets", None) or {}):
+                continue
             target_abs = m.target or ""
             if target_abs and not target_abs.startswith("/"):
                 target_abs = os.path.normpath(os.path.join(stage.workdir or "/", target_abs))
 
             if m.type == "tmpfs":
-                host_tgt = _host_target(rootfs, target_abs)  # validates the path
-                _record_missing(rootfs, host_tgt, created)
+                host_tgt = _host_target(rootfs, target_abs, root_fd)  # validates the path
+                _check_mount_overlaps(host_tgt, mounted)
+                parts = os.path.relpath(host_tgt, rootfs).split(os.sep)
+                _prepare_target(root_fd, parts, directory=True, created=created)
                 sm = SpecialMount(
                     fstype="tmpfs",
                     source="tmpfs",
@@ -432,8 +569,10 @@ def run_mount_session(
                 src, ro = sock, False
                 extra_env["SSH_AUTH_SOCK"] = target_abs
 
-            host_tgt = _host_target(rootfs, target_abs)
-            _record_missing(rootfs, host_tgt, created)
+            host_tgt = _host_target(rootfs, target_abs, root_fd)
+            _check_mount_overlaps(host_tgt, mounted)
+            parts = os.path.relpath(host_tgt, rootfs).split(os.sep)
+            _prepare_target(root_fd, parts, directory=os.path.isdir(src), created=created)
             from chroot_distro.helpers.holder_state import refuse_shared_authority
 
             refuse_shared_authority(src)
@@ -442,19 +581,12 @@ def run_mount_session(
 
         yield extra_env
     finally:
-        for tgt in reversed(mounted):
-            with contextlib.suppress(Exception):
-                mount_manager.safe_unmount(tgt, holder=holder)
-        # Remove mountpoint placeholders we created, deepest-first. rmdir
-        # only deletes empty dirs, so anything the RUN step actually wrote
-        # into them is kept.
-        for path in reversed(created):
-            with contextlib.suppress(OSError):
-                if os.path.isdir(path) and not os.path.islink(path):
-                    os.rmdir(path)
-                else:
-                    os.remove(path)
-        for parts in reversed(scratch_names):
-            _remove_scratch(engine, parts)
-        for lock in locks:
-            lock.release()
+        with contextlib.ExitStack() as cleanup:
+            for lock in locks:
+                cleanup.callback(lock.release)
+            cleanup.callback(os.close, root_fd)
+            for scratch_parts in scratch_names:
+                cleanup.callback(_remove_scratch, engine, scratch_parts)
+            cleanup.callback(_remove_mount_placeholders, root_fd, created)
+            for target in mounted:
+                cleanup.callback(mount_manager.safe_unmount, target, holder=holder)

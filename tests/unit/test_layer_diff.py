@@ -59,7 +59,7 @@ def test_snapshot_basic(tmp_path):
     assert snap["usr/file.txt"][1] == 5  # size
 
     assert "link" in snap
-    assert snap["link"] == ("symlink", "usr/file.txt")
+    assert snap["link"] [:2] == ("symlink", "usr/file.txt")
 
 
 def test_diff_snapshots():

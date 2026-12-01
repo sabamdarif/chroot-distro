@@ -52,12 +52,14 @@ from chroot_distro.helpers.docker import (
     manifest_cache_path,
     parse_image_ref,
 )
+from chroot_distro.helpers.docker.cache import verified_blob
 from chroot_distro.helpers.docker.media import (
     OCI_CONFIG_MEDIA,
     OCI_INDEX_MEDIA,
     OCI_LAYER_MEDIA,
     OCI_MANIFEST_MEDIA,
     canonical_json,
+    manifest_layers,
 )
 
 if typing.TYPE_CHECKING:
@@ -117,7 +119,7 @@ def build_manifest_and_config(
         },
         "layers": [
             {
-                "mediaType": OCI_LAYER_MEDIA,
+                "mediaType": layer.get("media_type", OCI_LAYER_MEDIA),
                 "digest": layer["digest"],
                 "size": layer["size"],
             }
@@ -210,7 +212,7 @@ def write_oci_archive(
 
     mode = _detect_tar_mode(out_path)
     documents: dict[str, bytes] = {}
-    layer_blobs: dict[str, str] = {}
+    layer_blobs: dict[str, int] = {}
     descriptors: list[dict[str, typing.Any]] = []
     docker_manifest: list[dict[str, typing.Any]] = []
 
@@ -221,14 +223,11 @@ def write_oci_archive(
         manifest_digest_hex = hashlib.sha256(manifest_bytes).hexdigest()
         documents[f"blobs/sha256/{manifest_digest_hex}"] = manifest_bytes
         documents[f"blobs/sha256/{config_digest_hex}"] = config_bytes
-        for layer in manifest["layers"]:
-            hex_digest = layer["digest"].split(":", 1)[1]
-            src = layer_cache_path(layer["digest"])
-            if not os.path.isfile(src):
-                raise RuntimeError(
-                    f"Layer blob {layer['digest']} is missing from the cache; cannot package OCI archive."
-                )
-            layer_blobs[f"blobs/sha256/{hex_digest}"] = src
+        _, sizes = manifest_layers(manifest)
+        for digest, size in sizes.items():
+            assert size is not None
+            if layer_blobs.setdefault(digest, size) != size:
+                raise RuntimeError(f"Layer descriptors disagree on the size of {digest}.")
         descriptors.append(
             {
                 "mediaType": OCI_MANIFEST_MEDIA,
@@ -256,7 +255,7 @@ def write_oci_archive(
 
     out_abs = os.path.abspath(out_path)
     with (
-        atomic_write(out_abs, binary_mode=True) as tmp_fh,
+        atomic_write(out_abs, binary_mode=True, replace=False) as tmp_fh,
         tarfile.open(fileobj=tmp_fh, mode=mode) as tf,  # type: ignore[call-overload]
     ):
         # oci-layout first so our own install probe detects the
@@ -266,8 +265,9 @@ def write_oci_archive(
         _add_bytes(tf, "manifest.json", docker_manifest_bytes)
         for arcname, document in sorted(documents.items()):
             _add_bytes(tf, arcname, document)
-        for arcname, src in sorted(layer_blobs.items()):
-            _add_file(tf, src, arcname)
+        for digest, size in sorted(layer_blobs.items()):
+            with verified_blob(layer_cache_path(digest), digest, size) as source:
+                _add_file(tf, source, f"blobs/sha256/{digest.split(':', 1)[1]}", size)
 
 
 def _consistent_manifest(result: "PlatformResult") -> tuple[dict[str, typing.Any], bytes, str]:
@@ -281,7 +281,10 @@ def _consistent_manifest(result: "PlatformResult") -> tuple[dict[str, typing.Any
     config_bytes = canonical_json(result.image_config)
     config_digest_hex = hashlib.sha256(config_bytes).hexdigest()
     manifest = result.manifest
-    if manifest["config"]["digest"] != "sha256:" + config_digest_hex:
+    if (
+        manifest["config"]["digest"] != "sha256:" + config_digest_hex
+        or manifest["config"]["size"] != len(config_bytes)
+    ):
         manifest = dict(manifest)
         manifest["config"] = dict(manifest["config"])
         manifest["config"]["digest"] = "sha256:" + config_digest_hex
@@ -365,15 +368,13 @@ def _add_bytes(tf: tarfile.TarFile, arcname: str, data: bytes) -> None:
     tf.addfile(tinfo, io.BytesIO(data))
 
 
-def _add_file(tf: tarfile.TarFile, src_path: str, arcname: str) -> None:
-    st = os.stat(src_path)
+def _add_file(tf: tarfile.TarFile, source: typing.BinaryIO, arcname: str, size: int) -> None:
     tinfo = tarfile.TarInfo(arcname)
-    tinfo.size = st.st_size
+    tinfo.size = size
     tinfo.mode = 0o644
     tinfo.mtime = 0
     tinfo.uid = 0
     tinfo.gid = 0
     tinfo.uname = ""
     tinfo.gname = ""
-    with open(src_path, "rb") as fh:
-        tf.addfile(tinfo, fh)
+    tf.addfile(tinfo, source)

@@ -17,6 +17,8 @@ def test_split_no_pivot():
     assert _split_parents_pivot("src/a.py") == ("src/a.py", "")
 
 
+pytestmark = pytest.mark.usefixtures("mock_build_ownership")
+
 def test_split_pivot():
     assert _split_parents_pivot("src/./lib/*.py") == ("src/lib/*.py", "src")
 

@@ -42,6 +42,7 @@ parsing.refuse_git_message own the check and the wording, since
 """
 
 import contextlib
+import fnmatch
 import hashlib
 import http.client
 import io
@@ -64,7 +65,7 @@ from chroot_distro import dirfd
 from chroot_distro.atomic import publish_file
 from chroot_distro.helpers.build_engine.dockerignore import (
     is_ignored,
-    simple_glob,
+    load_dockerignore,
 )
 from chroot_distro.helpers.build_engine.errors import BuildError
 from chroot_distro.helpers.build_engine.parsing import (
@@ -86,8 +87,9 @@ from chroot_distro.helpers.docker import (
 from chroot_distro.helpers.dockerfile import expand_vars
 from chroot_distro.helpers.download import http_opener
 from chroot_distro.helpers.layer_diff import MapSources, write_files_layer
-from chroot_distro.helpers.tar_extract import safe_resolve_parts
+from chroot_distro.helpers.tar_extract import extract_tar_stream, safe_resolve_parts
 from chroot_distro.message import log_info
+from chroot_distro.syscalls._libc import chown_fd
 
 _SPOOL_CHUNK = 1 << 17
 
@@ -229,12 +231,13 @@ class _Spool:
     is the create.
     """
 
-    __slots__ = ("_seq", "fd", "path")
+    __slots__ = ("_entries", "_seq", "fd", "path")
 
     def __init__(self, path: str, fd: int) -> None:
         self.path = path
         self.fd = fd
         self._seq = 0
+        self._entries: list[str] = []
 
     def stream(self, fobj: typing.IO[bytes]) -> tuple[str, int]:
         """Copy *fobj* into a fresh file under the spool; return (name, bytes).
@@ -262,14 +265,16 @@ class _Spool:
         except BaseException:
             dirfd.unlink_quietly(self.fd, name)
             raise
+        self._entries.append(name)
         return name, written
 
     def close(self) -> None:
         """Release the spool descriptor. Idempotent."""
         fd, self.fd = self.fd, -1
         if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
+            for name in self._entries:
+                dirfd.unlink_quietly(fd, name)
+            os.close(fd)
 
 
 def _file_entry(
@@ -337,8 +342,8 @@ def _spool_entry(
         os.utime(name, (mtime, mtime), dir_fd=spool.fd, follow_symlinks=False)
     try:
         size = dirfd.lstat_at(spool.fd, name).st_size
-    except OSError:
-        size = 0
+    except OSError as exc:
+        raise BuildError(f"Cannot read staged COPY/ADD data: {exc}") from exc
     _file_entry(file_map, arcname, spool.path, [name], mode, uid, gid, mtime, size, root_fd=spool.fd)
 
 
@@ -388,7 +393,11 @@ def _do_copy_or_add(
             raise BuildError(
                 f"{instr['name']} --{k} is not supported (line {instr['lineno']}); refusing to silently ignore it."
             )
-    parents = "parents" in flags
+    if "from" in flags and not flags["from"]:
+        raise BuildError(f"{instr['name']} --from needs a value (line {instr['lineno']}).")
+    if flags.get("parents", "") not in {"", "true", "false"}:
+        raise BuildError(f"COPY --parents expects true or false (line {instr['lineno']}).")
+    parents = "parents" in flags and flags["parents"] != "false"
 
     chown = flags.get("chown")
     chmod = flags.get("chmod")
@@ -401,60 +410,72 @@ def _do_copy_or_add(
     source_ignore = ignore
     # The throwaway rootfs is ours to close; another stage's descriptor is not.
     owned_fd = None
-    if from_stage:
-        ref_stage = engine.stages.get(from_stage)
-        if ref_stage is not None:
-            from_rootfs = ref_stage.rootfs_dir
-            from_rootfs_fd = ref_stage.rootfs_fd
-        elif from_stage.lower() in engine.build_contexts:
-            context_value = engine.build_contexts[from_stage.lower()]
-            if os.path.isdir(context_value):
-                # A named local context is read the way the main build context
-                # is: its own .dockerignore, and the same clamped walk.
-                source_tree = _SourceTree(context_value)
-                source_ignore = engine.context_ignore_patterns(context_value)
+    with contextlib.ExitStack() as stack:
+        if from_stage:
+            ref_stage = engine.stages.get(from_stage.lower())
+            if ref_stage is not None:
+                from_rootfs = ref_stage.rootfs_dir
+                from_rootfs_fd = ref_stage.rootfs_fd
+            elif from_stage.lower() in engine.build_contexts:
+                context_value = engine.build_contexts[from_stage.lower()]
+                if os.path.isdir(context_value):
+                    # A named local context is read the way the main build context
+                    # is: its own .dockerignore, and the same clamped walk.
+                    source_tree = _SourceTree(context_value)
+                else:
+                    from_rootfs, owned_fd = _pull_throwaway_image(engine, context_value)
+                    from_rootfs_fd = owned_fd
             else:
-                from_rootfs, owned_fd = _pull_throwaway_image(engine, context_value)
+                from_rootfs, owned_fd = _pull_throwaway_image(engine, from_stage)
                 from_rootfs_fd = owned_fd
-        else:
-            from_rootfs, owned_fd = _pull_throwaway_image(engine, from_stage)
-            from_rootfs_fd = owned_fd
 
-    resolved = []
-    for src in sources:
-        tag = _heredoc_tag(src)
-        if tag is not None and tag in heredocs:
-            resolved.append(("heredoc", tag))
-        elif allow_url and looks_like_git(src):
-            # Refused by name rather than left to the URL download (which
-            # would fetch a `.git` URL as a file) or to the context walk
-            # (which would report the ref missing); parsing.py owns the why.
-            raise BuildError(f"ADD: {refuse_git_message(src)} (line {instr['lineno']}).")
-        elif from_rootfs is not None:
-            resolved.append(("rootfs", src))
-        elif allow_url and looks_like_url(src):
-            resolved.append(("url", src))
-        else:
-            resolved.append(("ctx", src))  # the source tree, or the main context
+        if owned_fd is not None:
+            stack.callback(os.close, owned_fd)
+        resolved = []
+        for src in sources:
+            tag = _heredoc_tag(src)
+            if tag is not None and tag in heredocs:
+                resolved.append(("heredoc", tag))
+            elif allow_url and looks_like_git(src):
+                # Refused by name rather than left to the URL download (which
+                # would fetch a `.git` URL as a file) or to the context walk
+                # (which would report the ref missing); parsing.py owns the why.
+                raise BuildError(f"ADD: {refuse_git_message(src)} (line {instr['lineno']}).")
+            elif from_rootfs is not None:
+                resolved.append(("rootfs", src))
+            elif allow_url and looks_like_url(src):
+                resolved.append(("url", src))
+            else:
+                resolved.append(("ctx", src))  # the source tree, or the main context
 
-    is_dir_dest = dest.endswith("/") or len(sources) > 1
-    if not dest.startswith("/"):
-        dest = os.path.normpath(os.path.join(stage.workdir or "/", dest))
+        if any(kind == "ctx" for kind, _ in resolved):
+            if source_tree is None:
+                source_tree = _SourceTree(engine.build_dir)
+            if source_tree.root_fd is None:
+                source_fd = dirfd.opendir(os.path.realpath(source_tree.root))
+                stack.callback(os.close, source_fd)
+                source_tree = _SourceTree(source_tree.root, root_fd=source_fd)
+            if source_ignore is None:
+                source_ignore = load_dockerignore(source_tree.root, root_fd=source_tree.root_fd)
 
-    uid, gid = resolve_chown(stage.rootfs_dir, chown, root_fd=stage.rootfs_fd) if chown else (0, 0)
-    # Validated before anything is read or written, since it is applied to
-    # every entry and reaches os.fchmod() as it is.
-    mode_override = parse_chmod(chmod, instr) if chmod is not None else None
+        is_dir_dest = dest.endswith("/") or len(sources) > 1
+        if not dest.startswith("/"):
+            dest = os.path.normpath(os.path.join(stage.workdir or "/", dest))
+        if is_dir_dest and not dest.endswith("/"):
+            dest += "/"
 
-    file_map: dict[str, typing.Any] = {}
-    spool = _Spool(*_open_scratch_dir(engine, "add-spool")) if allow_url or auto_extract or heredocs else None
-    try:
+        uid, gid = resolve_chown(stage.rootfs_dir, chown, root_fd=stage.rootfs_fd) if chown else (0, 0)
+        # Validated before anything is read or written, since it is applied to
+        # every entry and reaches os.fchmod() as it is.
+        mode_override = parse_chmod(chmod, instr) if chmod is not None else None
+
+        file_map: dict[str, typing.Any] = {}
+        spool = _Spool(*_open_scratch_dir(engine, "add-spool"))
+        stack.callback(spool.close)
         for kind, src in resolved:
             if kind == "url":
-                assert spool is not None
                 _copy_url(src, dest, file_map, uid, gid, mode_override, spool)
             elif kind == "heredoc":
-                assert spool is not None
                 _copy_heredoc(engine, heredocs[src], dest, is_dir_dest, file_map, uid, gid, mode_override, spool)
             elif kind == "ctx":
                 _copy_from_context(
@@ -490,6 +511,17 @@ def _do_copy_or_add(
         if not file_map:
             return
 
+        with MapSources() as file_sources:
+            for arcname, entry in file_map.items():
+                if entry["kind"] != "file" or entry.get("root_fd") == spool.fd:
+                    continue
+                fd, info = file_sources.open(entry)
+                with os.fdopen(fd, "rb") as source:
+                    name, size = spool.stream(source)
+                    if size != info.st_size or dirfd.source_version(info) != dirfd.source_version(os.fstat(fd)):
+                        raise BuildError(f"COPY/ADD source {entry['src']!r} changed while reading (line {instr['lineno']}).")
+                _spool_entry(file_map, arcname, spool, name, entry["mode"], entry["uid"], entry["gid"], entry["mtime"])
+
         _materialise_files(stage.rootfs_dir, file_map, rootfs_fd=stage.rootfs_fd)
 
         tmp_layer_path = os.path.join(
@@ -498,17 +530,11 @@ def _do_copy_or_add(
         )
         # Still inside the try: the pack reads the spooled files and the source
         # tree back through the descriptors closed below.
-        digest, size, diff_id = write_files_layer(file_map, tmp_layer_path)
+        digest, size, diff_id = write_files_layer(file_map, tmp_layer_path, synthesize_parents=False)
         # See run_step: the layer cache is walked down to, not named.
         publish_file(tmp_layer_path, layer_cache_path(digest))
         stage.layers.append({"digest": digest, "size": size, "diff_id": diff_id})
         stage.parent_layer_digest = digest
-    finally:
-        if spool is not None:
-            spool.close()
-        if owned_fd is not None:
-            with contextlib.suppress(OSError):
-                os.close(owned_fd)
 
 
 # The git-repository check itself lives in parsing (looks_like_git), next to
@@ -625,6 +651,30 @@ def _parents_dest(dest: str, rel: str, anchor: str) -> str:
     return dest.rstrip("/") + "/" + preserved
 
 
+def _context_glob(tree: _SourceTree, pattern: list[str]) -> list[str]:
+    matches: list[list[str]] = [[]]
+    for piece in pattern:
+        next_matches: list[list[str]] = []
+        for parent in matches:
+            resolved = safe_resolve_parts(tree.root, parent, root_fd=tree.root_fd)
+            if resolved is None:
+                continue
+            try:
+                fd = tree.opendir(resolved)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            try:
+                names = dirfd.listdir_at(fd)
+            finally:
+                os.close(fd)
+            next_matches.extend(
+                [*parent, name] for name in names
+                if (piece.startswith(".") or not name.startswith(".")) and fnmatch.fnmatchcase(name, piece)
+            )
+        matches = next_matches
+    return [_rel_name(parts) for parts in matches]
+
+
 def _copy_from_context(
     engine: typing.Any,
     src: str,
@@ -669,7 +719,7 @@ def _copy_from_context(
         # context counts for nothing: with no match left the source is not in the
         # context, which is what the user is told rather than the instruction
         # quietly copying nothing.
-        matches = sorted(simple_glob(tree.root, _rel_name(raw)))
+        matches = sorted(_context_glob(tree, raw))
         matches = [m for m in matches if not is_ignored(m, list(ignore_patterns))]
         found = []
         for m in matches:
@@ -697,8 +747,8 @@ def _copy_from_context(
                 spool=spool,
             )
         return
-    if is_ignored(_rel_name(parts), list(ignore_patterns)):
-        return
+    if is_ignored(_rel_name(raw), list(ignore_patterns)) or is_ignored(_rel_name(parts), list(ignore_patterns)):
+        raise BuildError(f"COPY/ADD source '{src}' is excluded by .dockerignore.")
     if parents:
         # Preserved relative to the spelling rather than to where the walk
         # landed: --parents reproduces the path the Dockerfile wrote under dest,
@@ -898,7 +948,7 @@ def _add_to_file_map(
     if stat.S_ISREG(st.st_mode):
         if auto_extract:
             assert spool is not None
-            if _extract_archive(tree, parts, dest, file_map, uid, gid, spool):
+            if _extract_archive(tree, parts, dest, file_map, uid, gid, spool, mode_override):
                 return
         _add_regular(tree, parts, st, dest, is_dir_dest, file_map, uid, gid, mode_override)
 
@@ -930,14 +980,11 @@ def _add_symlink(
     gid: int,
 ) -> None:
     arcname = _dest_arcname(parts[-1], dest, is_dir_dest)
-    try:
-        fd = tree.opendir(parts[:-1])
-    except OSError:
-        return
+    fd = tree.opendir(parts[:-1])
     try:
         target = os.readlink(parts[-1], dir_fd=fd)
-    except OSError:
-        return
+        if not os.path.samestat(st, dirfd.lstat_at(fd, parts[-1])):
+            raise BuildError(f"COPY/ADD symlink {_rel_name(parts)!r} changed while reading.")
     finally:
         os.close(fd)
     file_map[arcname] = {
@@ -979,10 +1026,7 @@ def _add_directory_tree(
     if not dest.endswith("/"):
         dest = dest + "/"
     patterns = list(ignore_patterns)
-    try:
-        top_fd = tree.opendir(parts)
-    except OSError:
-        return
+    top_fd = tree.opendir(parts)
     prefix = list(parts)
     stack: list[dirfd._Frame] = [[top_fd, None, None, (), True]]
     levels = dirfd.Levels(stack)
@@ -991,10 +1035,7 @@ def _add_directory_tree(
             frame = stack[-1]
             fd, _, pending, rel_parts, owned = frame
             if pending is None:
-                try:
-                    pending = frame[2] = dirfd.listdir_at(fd)
-                except OSError:
-                    pending = frame[2] = []
+                pending = frame[2] = dirfd.listdir_at(fd)
             if not pending:
                 levels.pop()
                 if owned:
@@ -1002,10 +1043,7 @@ def _add_directory_tree(
                 continue
 
             name = pending.pop()
-            try:
-                st = dirfd.lstat_at(fd, name)
-            except OSError:
-                continue
+            st = dirfd.lstat_at(fd, name)
             child = (*rel_parts, name)
             arc = _make_subpath(dest, "/".join(rel_parts), name).lstrip("/")
             combined = src_rel + "/" + "/".join(child) if src_rel and src_rel != os.curdir else "/".join(child)
@@ -1023,10 +1061,7 @@ def _add_directory_tree(
                         "gid": gid,
                         "mtime": 0,
                     }
-                try:
-                    sub = dirfd.opendir_at(fd, name)
-                except OSError:
-                    continue
+                sub = dirfd.opendir_at(fd, name)
                 levels.push([sub, None, None, child, True])
                 continue
             if is_ignored(combined, patterns):
@@ -1087,6 +1122,7 @@ def _extract_archive(
     uid: int,
     gid: int,
     spool: _Spool,
+    mode_override: int | None = None,
 ) -> int:
     """ADD auto-extract: unpack *parts* into dest when it is a tar.
 
@@ -1105,102 +1141,62 @@ def _extract_archive(
             if not is_tar_header(fh.read(TAR_HEADER_BYTES)):
                 return 0
             fh.seek(0)
-            return _extract_tar_into_dest(fh, os.path.join(tree.root, *parts), dest, file_map, uid, gid, spool)
+            return _extract_tar_into_dest(
+                fh, os.path.join(tree.root, *parts), dest, file_map, uid, gid, spool, mode_override,
+            )
     finally:
         os.close(fd)
 
 
 def _extract_tar_into_dest(
-    fobj: typing.IO[bytes],
+    fobj: typing.BinaryIO,
     src_name: str,
     dest: str,
     file_map: dict[str, typing.Any],
     uid: int,
     gid: int,
     spool: _Spool,
+    mode_override: int | None = None,
 ) -> int:
-    """ADD auto-extract: stream the tar in *fobj* into dest as a tree.
-
-    Returns how many members were recorded. Zero means the stream was not an
-    archive after all: it failed on its very first header, or it held nothing
-    this records (an empty tar; one of nothing but devices, FIFOs and traversal
-    names). The caller reads that as "copy the source verbatim", which is what
-    Docker does with a file its own archive probe rejects. That matters because
-    the sniff that gets a source here is a signature and a signature is all it
-    can be: gzip, bzip2 and xz magic say "compressed", not "compressed *tar*",
-    so a plain data.gz is indistinguishable from a data.tar.gz until tarfile
-    reads a header. A failure *after* members were recorded is the other thing,
-    a real archive, truncated or corrupt, with half of itself already in the
-    file_map, and that ends the build naming the source.
-
-    Every regular member is spooled to its own file. Reading them into the
-    file_map instead meant the archive's entire uncompressed content sat in
-    memory at once, and the archive is whatever the Dockerfile pointed ADD
-    at, which for a URL source is not even local.
-    """
-    if not dest.endswith("/"):
-        dest = dest + "/"
-    recorded = 0
+    """Extract recognized tar data into a private pinned tree before staging ADD entries."""
     try:
-        with tarfile.open(fileobj=fobj, mode="r|*") as tf:
-            for m in tf:
-                if m.isblk() or m.ischr() or m.isfifo():
-                    continue
-                # Strip a literal leading './' prefix. lstrip("./") would eat
-                # any combination of dots and slashes and silently neutralise
-                # './../foo' style traversal entries.
-                rel = m.name
-                while rel.startswith("./"):
-                    rel = rel[2:]
-                rel = rel.lstrip("/")
-                if any(p in ("..", ".", "") for p in rel.split("/")):
-                    continue
-                arc = (dest + rel).lstrip("/")
-                if m.isdir():
-                    file_map[arc] = {
-                        "kind": "dir",
-                        "mode": stat.S_IMODE(m.mode) or 0o755,
-                        "uid": uid,
-                        "gid": gid,
-                        "mtime": int(m.mtime),
-                    }
-                elif m.issym():
-                    file_map[arc] = {
-                        "kind": "symlink",
-                        "target": m.linkname,
-                        "mode": 0o777,
-                        "uid": uid,
-                        "gid": gid,
-                        "mtime": int(m.mtime),
-                    }
-                elif m.isreg():
-                    member = tf.extractfile(m)
-                    if member is None:
-                        continue
-                    spooled, _written = spool.stream(member)
-                    _spool_entry(
-                        file_map,
-                        arc,
-                        spool,
-                        spooled,
-                        stat.S_IMODE(m.mode) or 0o644,
-                        uid,
-                        gid,
-                        int(m.mtime),
-                    )
-                else:
-                    continue
-                recorded += 1
-    except tarfile.TarError as exc:
-        if recorded:
-            raise BuildError(f"ADD: cannot extract '{src_name}': {exc}.") from exc
-        # Nothing was recorded, so there is nothing to undo and nothing in the
-        # file_map to disagree with the file the caller records instead.
+        with tarfile.open(fileobj=fobj, mode="r|*") as probe:
+            if probe.next() is None:
+                return 0
+    except tarfile.ReadError:
         return 0
-    return recorded
+
+    fobj.seek(0, os.SEEK_END)
+    size = fobj.tell()
+    fobj.seek(0)
+    extracted: dict[str, typing.Any] = {}
+    with dirfd.scratch_dir_at(spool.fd) as (name, root_fd):
+        root = os.path.join(spool.path, name)
+        original = os.fstat(root_fd)
+        try:
+            extract_tar_stream(fobj, size, root_fd)
+            tree = _SourceTree(root, root_fd=root_fd)
+            _add_directory_tree(tree, [], dest, extracted, uid, gid, mode_override, ".", ())
+            with MapSources() as sources:
+                for arcname, entry in extracted.items():
+                    if entry["kind"] == "file":
+                        fd, _ = sources.open(entry)
+                        with os.fdopen(fd, "rb") as source:
+                            spooled, _ = spool.stream(source)
+                        _spool_entry(file_map, arcname, spool, spooled, entry["mode"], uid, gid, entry["mtime"])
+                    else:
+                        file_map[arcname] = entry
+        except (tarfile.TarError, OSError, EOFError) as exc:
+            raise BuildError(f"ADD: cannot extract {src_name!r}: {exc}.") from exc
+        finally:
+            if dirfd._same_entry_at(spool.fd, name, original):
+                dirfd.rmtree_at(spool.fd, name, force=True)
+    return len(extracted)
 
 
-def _open_dest_dir(rootfs_dir: str, rootfs_fd: int | None, resolved: typing.Sequence[str]) -> int | None:
+def _open_dest_dir(
+    rootfs_dir: str, rootfs_fd: int | None, resolved: typing.Sequence[str], *, create: bool = True
+) -> int | None:
     """A descriptor on the *resolved* directory under the rootfs, creating it.
 
     Walked down from the stage's own descriptor when it has one, so the
@@ -1208,9 +1204,9 @@ def _open_dest_dir(rootfs_dir: str, rootfs_fd: int | None, resolved: typing.Sequ
     against; by name only for a rootfs the caller made itself.
     """
     if rootfs_fd is None:
-        return dirfd.opendir_under(rootfs_dir, resolved, create=True)
+        return dirfd.opendir_under(rootfs_dir, resolved, create=create)
     try:
-        return dirfd.descend_at(rootfs_fd, resolved, create=True)
+        return dirfd.descend_at(rootfs_fd, resolved, create=create)
     except OSError:
         return None
 
@@ -1251,6 +1247,7 @@ def _materialise_files(rootfs_dir: str, file_map: dict[str, typing.Any], *, root
     inside the build's scratch tree, so moving the tree aside and leaving a link
     under the name would redirect every write this makes.
     """
+    directories = []
     with MapSources() as sources:
         for arcname in sorted(file_map.keys()):
             entry = file_map[arcname]
@@ -1259,7 +1256,7 @@ def _materialise_files(rootfs_dir: str, file_map: dict[str, typing.Any], *, root
                 continue
             resolved = safe_resolve_parts(rootfs_dir, parts[:-1], root_fd=rootfs_fd)
             if resolved is None:
-                continue
+                raise BuildError(f"Cannot resolve COPY/ADD destination {arcname!r} inside the rootfs.")
 
             dir_fd = _open_dest_dir(rootfs_dir, rootfs_fd, resolved)
             if dir_fd is None:
@@ -1268,10 +1265,24 @@ def _materialise_files(rootfs_dir: str, file_map: dict[str, typing.Any], *, root
                 )
             try:
                 _materialise_entry(dir_fd, parts[-1], entry, sources, arcname)
+                if entry["kind"] == "dir":
+                    directories.append(([*resolved, parts[-1]], dirfd.lstat_at(dir_fd, parts[-1]), entry))
             except OSError as exc:
                 raise BuildError(f"Failed to write '{arcname}' into rootfs: {exc}") from exc
             finally:
                 os.close(dir_fd)
+
+
+    for parts, original, entry in reversed(directories):
+        fd = _open_dest_dir(rootfs_dir, rootfs_fd, parts, create=False)
+        if fd is None:
+            raise BuildError(f"Cannot access COPY/ADD destination {'/'.join(parts)!r} to set metadata.")
+        try:
+            if not os.path.samestat(original, os.fstat(fd)):
+                raise BuildError(f"COPY/ADD destination {'/'.join(parts)!r} changed while writing.")
+            _stamp_output(fd, entry, 0o755)
+        finally:
+            os.close(fd)
 
 
 def _entry_kind(st: os.stat_result | None) -> str:
@@ -1326,14 +1337,20 @@ def _materialise_entry(
                     f"a non-directory ({_entry_kind(existing)}) already "
                     f"exists at that path."
                 ) from None
-        # chmod_at opens O_PATH|O_NOFOLLOW and sets the mode on the descriptor:
-        # fchmodat(2) has no AT_SYMLINK_NOFOLLOW, so naming the entry would hand
-        # the mode to a link planted since the mkdir.
-        dirfd.chmod_at(dir_fd, name, entry.get("mode", 0o755), only_dir=True)
     elif kind == "symlink":
         # symlink(2) has no O_TRUNC; whatever is there has to go first.
         dirfd.unlink_quietly(dir_fd, name)
         os.symlink(entry["target"], name, dir_fd=dir_fd)
+        link_fd = dirfd.open_entry_at(dir_fd, name)
+        try:
+            info = os.fstat(link_fd)
+            if not stat.S_ISLNK(info.st_mode):
+                raise BuildError(f"COPY/ADD symlink {arcname!r} was replaced.")
+            owner = entry.get("uid", 0), entry.get("gid", 0)
+            if owner != (info.st_uid, info.st_gid):
+                chown_fd(link_fd, *owner)
+        finally:
+            os.close(link_fd)
     elif kind == "file":
         # open_new_at is O_EXCL and drops a leftover rather than adopting it, so
         # the bytes always land in a new inode inside this directory, never
@@ -1349,11 +1366,19 @@ def _materialise_entry(
                     os.fdopen(fd, "wb", closefd=False) as dst,
                 ):
                     shutil.copyfileobj(src, dst, _SPOOL_CHUNK)
-                # Explicitly, because the mode open_new_at created the file with
-                # went through the umask.
-                with contextlib.suppress(OSError):
-                    os.fchmod(fd, mode)
+                _stamp_output(fd, entry, 0o644)
             finally:
                 os.close(fd)
         finally:
             os.close(src_fd)
+
+
+def _stamp_output(fd: int, entry: dict[str, typing.Any], default_mode: int) -> None:
+    info = os.fstat(fd)
+    owner = entry.get("uid", 0), entry.get("gid", 0)
+    if owner != (info.st_uid, info.st_gid):
+        os.fchown(fd, *owner)
+    os.fchmod(fd, entry.get("mode", default_mode))
+    if "mtime" in entry:
+        mtime = entry["mtime"]
+        os.utime(fd, (mtime, mtime))

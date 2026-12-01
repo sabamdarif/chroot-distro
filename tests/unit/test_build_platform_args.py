@@ -276,3 +276,20 @@ def test_an_inherited_stage_carries_the_base_identity(tmp_path):
 
     assert child.base_image_ref == "alpine:3"
     assert child.base_manifest_digest == "sha256:m1"
+
+
+def test_a_child_stage_keeps_its_parents_args(tmp_path):
+    engine = BuildEngine(str(tmp_path), str(tmp_path), "x86_64", {}, None, False, True, False, None)
+    _, instructions = parse_dockerfile(
+        'ARG GLOBAL="two words"\nFROM scratch AS Parent\nARG GLOBAL\nARG CHILD=$GLOBAL\n'
+        "FROM PARENT\nARG CHILD\nENV value=$CHILD\n"
+    )
+    try:
+        assert engine.run(instructions).image_config["config"]["Env"] == ["value=two words"]
+    finally:
+        engine.close()
+
+
+def test_duplicate_stage_names_are_rejected_case_insensitively():
+    with pytest.raises(BuildError, match="Duplicate stage name.*line 2"):
+        _plan("FROM scratch AS Child\nFROM scratch AS child\n")

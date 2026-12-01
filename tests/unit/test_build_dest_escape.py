@@ -19,6 +19,8 @@ from chroot_distro.helpers.build_engine import copy_step, handlers, run_step
 from chroot_distro.helpers.build_engine.stage import Stage
 
 
+pytestmark = pytest.mark.usefixtures("mock_build_ownership")
+
 @pytest.fixture
 def engine(tmp_path, monkeypatch):
     rootfs = tmp_path / "rootfs"
@@ -113,7 +115,7 @@ def test_workdir_plain_path_is_created_and_chmodded(engine):
 
     made = rootfs / "app" / "sub"
     assert os.path.isdir(str(made))
-    assert stat.S_IMODE(made.stat().st_mode) == 0o700
+    assert stat.S_IMODE(made.stat().st_mode) == 0o755
 
 
 # ── COPY/ADD materialisation ──────────────────────────────────────────────────

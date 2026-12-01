@@ -510,7 +510,7 @@ def pull_image(image_ref: str, rootfs_fd: int, platform: Platform, insecure: boo
         short_id = _layer_short_id(digest)
         layer_path = layer_cache_path(digest)
         log_info(f"{short_id}: Applying layer {i + 1}/{n_layers}...")
-        apply_layer(layer_path, rootfs_fd)
+        apply_layer(layer_path, rootfs_fd, digest=digest, size=sizes[digest])
 
     return {
         "manifest": manifest,

@@ -55,6 +55,7 @@ rule, and `constants.is_host_exec_var` states it.
 import contextlib
 import ctypes
 import functools
+import json
 import os
 import re
 import signal
@@ -81,22 +82,25 @@ from chroot_distro.helpers.build_engine.constants import PREDEFINED_ARGS, is_hos
 from chroot_distro.helpers.build_engine.errors import BuildError
 from chroot_distro.helpers.build_engine.run_mounts import (
     RunMount,
-    mount_cache_inputs,
+    check_mount_credentials,
     run_mount_session,
     validate_and_parse_run_flags,
 )
-from chroot_distro.helpers.build_engine.users import resolve_user_for_chroot
-from chroot_distro.helpers.docker import apply_layer, layer_cache_path
+from chroot_distro.helpers.build_engine.users import resolve_run_identity
+from chroot_distro.helpers.docker import layer_cache_path
+from chroot_distro.helpers.docker.cache import verified_blob
+from chroot_distro.helpers.docker.layers import apply_layer_stream
 from chroot_distro.helpers.layer_diff import (
     diff_snapshots,
     snapshot,
     write_layer_tar,
 )
-from chroot_distro.message import log_info, warn
+from chroot_distro.message import log_info, quote_path, warn
 from chroot_distro.syscalls import CLONE_NEWPID, CLONE_NEWUSER
+from chroot_distro.syscalls.capabilities import should_drop_caps
 from chroot_distro.syscalls.chroot import (
+    _RELAY_SIGNALS,
     _close_fds_above,
-    _decode_status,
     _report_guest_launch_failure,
     _signal_child,
     _try_exec,
@@ -134,26 +138,30 @@ def do_run(engine: typing.Any, instr: dict[str, typing.Any]) -> None:
 
     command, script = _step_command(stage, instr)
 
-    extra = _run_extra_inputs(engine, stage, mounts)
-    recipe = compute_recipe_hash(stage.parent_layer_digest, instr, extra_inputs=extra)
-    engine.step_recipes.add(recipe)
-    if not engine.no_cache:
-        hit = cache_lookup(recipe)
-        if hit is not None:
-            cached_path = layer_cache_path(hit["layer_digest"])
-            if os.path.isfile(cached_path):
-                engine.report_cache_hit(instr)
+    identity = resolve_run_identity(stage.rootfs_dir, stage.user, root_fd=stage.rootfs_fd)
+    child_env = _build_child_env(engine, stage)
+    credentials = check_mount_credentials(engine, mounts)
+    recipe = None
+    if engine.isolation_mode == "none" and not any(mount.type == "bind" for mount in mounts):
+        extra = _run_extra_inputs(engine, stage, command if script is None else [], identity, child_env, credentials)
+        recipe = compute_recipe_hash([layer["digest"] for layer in stage.layers], instr, extra_inputs=extra)
+        engine.step_recipes.add(recipe)
+    if recipe and not engine.no_cache and (hit := cache_lookup(recipe)) is not None:
+        with contextlib.ExitStack() as stack:
+            try:
+                cached_path = layer_cache_path(hit["layer_digest"])
+                layer = stack.enter_context(
+                    verified_blob(cached_path, hit["layer_digest"], hit["size"], diff_id=hit["diff_id"])
+                )
+            except (OSError, RuntimeError):
+                layer = None
+            if layer is not None:
                 rootfs_fd = _rootfs_fd(stage)
-                try:
-                    apply_layer(cached_path, rootfs_fd)
-                finally:
-                    os.close(rootfs_fd)
+                stack.callback(os.close, rootfs_fd)
+                apply_layer_stream(layer, rootfs_fd)
+                engine.report_cache_hit(instr)
                 stage.layers.append(
-                    {
-                        "digest": hit["layer_digest"],
-                        "size": hit["size"],
-                        "diff_id": hit["diff_id"],
-                    }
+                    {"digest": hit["layer_digest"], "size": hit["size"], "diff_id": hit["diff_id"]}
                 )
                 stage.parent_layer_digest = hit["layer_digest"]
                 return
@@ -161,19 +169,20 @@ def do_run(engine: typing.Any, instr: dict[str, typing.Any]) -> None:
     if script is not None:
         _write_step_script(stage, *script)
 
-    engine.log("Indexing rootfs state...")
-    before = snapshot(stage.rootfs_dir, rootfs_fd=stage.rootfs_fd)
-    exit_code = _exec_chroot(engine, stage, command, None, mounts)
+    try:
+        engine.log("Indexing rootfs state...")
+        before = snapshot(stage.rootfs_dir, rootfs_fd=stage.rootfs_fd, strict=True)
+        exit_code = _exec_chroot(engine, stage, command, None, mounts, identity=identity, child_env=child_env)
+    finally:
+        if script is not None:
+            _remove_step_script(stage, script[0])
     if script is not None:
-        # Out of the tree, and out of the snapshot that recorded it, so the
-        # script the step ran is in neither this layer nor a later step's.
-        _remove_step_script(stage, script[0])
         before.pop(script[0], None)
     if exit_code != 0:
         raise BuildError(f"RUN command failed at line {instr['lineno']} with exit code {exit_code}.")
 
     engine.log("Capturing filesystem changes...")
-    after = snapshot(stage.rootfs_dir, rootfs_fd=stage.rootfs_fd)
+    after = snapshot(stage.rootfs_dir, rootfs_fd=stage.rootfs_fd, strict=True)
     added, modified, deleted = diff_snapshots(before, after)
     paths_to_pack = added + modified
 
@@ -198,7 +207,8 @@ def do_run(engine: typing.Any, instr: dict[str, typing.Any]) -> None:
 
     stage.layers.append({"digest": digest, "size": size, "diff_id": diff_id})
     stage.parent_layer_digest = digest
-    cache_record(recipe, digest, diff_id, size, {})
+    if recipe:
+        cache_record(recipe, digest, diff_id, size, {})
 
 
 # The whole of a command line that is nothing but a here-doc opener, which is
@@ -248,7 +258,8 @@ def _write_step_script(stage: typing.Any, name: str, body: str) -> None:
         try:
             fd, _st = dirfd.open_new_at(rootfs_fd, name, 0o755)
             try:
-                os.write(fd, body.encode())
+                with os.fdopen(fd, "wb", closefd=False) as stream:
+                    stream.write(body.encode())
                 os.fchmod(fd, 0o755)
             finally:
                 os.close(fd)
@@ -267,33 +278,33 @@ def _remove_step_script(stage: typing.Any, name: str) -> None:
         os.close(rootfs_fd)
 
 
-def _run_extra_inputs(engine: typing.Any, stage: typing.Any, mounts: list[RunMount]) -> str:
-    """Everything this step reads that its own instruction text does not carry.
-
-    The platforms come first, and the base manifest with them: a stage built for
-    another platform runs other binaries, and the chained parent digest does not
-    always tell the two apart, since a `FROM scratch` stage has no parent layer
-    at all and a single-platform base image hands the same layers to every
-    platform asked for. Then how the step is executed, because a command
-    emulated through binfmt_misc and the same command run native are not the
-    same command, and the isolation mode decides which mounts it sees. Then every
-    tree a `--mount` exposes, and last the env and ARG state the command reads.
-
-    A secret is deliberately not here, in any form: its id travels in the
-    instruction's own flags, which is what BuildKit keys on, and its value must
-    never reach a cache key.
-    """
-    lines = [
-        f"stage-platform={stage.platform.format()}",
-        f"target-platform={engine.target_platform.format()}",
-        f"build-platform={engine.build_platform.format()}",
-        f"base-manifest={stage.base_manifest_digest}",
-        f"exec={_exec_mode(engine, stage)}",
-        f"isolation={engine.isolation_mode}",
-        *mount_cache_inputs(engine, mounts),
-    ]
-    lines.extend(f"env {k}={v}" for k, v in sorted(engine.expansion_scope().items()))
-    return "\n".join(lines)
+def _run_extra_inputs(
+    engine: typing.Any,
+    stage: typing.Any,
+    command: list[str],
+    identity: tuple[int, int, list[str]],
+    child_env: dict[str, str],
+    credentials: list[bool],
+) -> str:
+    """Encode the execution context. Credential values never enter the key."""
+    return json.dumps(
+        [
+            stage.platform.format(),
+            engine.target_platform.format(),
+            engine.build_platform.format(),
+            stage.base_manifest_digest,
+            _exec_mode(engine, stage),
+            engine.isolation_mode,
+            should_drop_caps(),
+            stage.workdir,
+            command,
+            identity,
+            child_env,
+            credentials,
+        ],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
 
 
 def _exec_mode(engine: typing.Any, stage: typing.Any) -> str:
@@ -327,33 +338,32 @@ def _exec_chroot(
     command: list[str],
     stdin_input: str | None,
     mounts: list[RunMount] | None = None,
+    *,
+    identity: tuple[int, int, list[str]] | None = None,
+    child_env: dict[str, str] | None = None,
 ) -> int:
     """Run *command* chrooted into *stage*'s rootfs; return its exit code."""
     _require_emulator(engine, stage)
     rootfs = stage.rootfs_dir
 
     from chroot_distro.commands.login.chroot_cmd import build_chroot_config
-    from chroot_distro.commands.login.passwd import find_user_groups
-
-    uid, gid = resolve_user_for_chroot(rootfs, stage.user, root_fd=stage.rootfs_fd)
-
-    user_name = stage.user or "root"
-    user_spec = user_name if not user_name.isdigit() else str(uid)
-    groups = find_user_groups(rootfs, user_spec, str(gid))
+    uid, gid, groups = identity if identity is not None else resolve_run_identity(rootfs, stage.user, root_fd=stage.rootfs_fd)
 
     config = build_chroot_config(
         rootfs=rootfs,
-        login_uid=str(uid) if uid else None,
-        login_gid=str(gid) if gid else None,
+        login_uid=str(uid),
+        login_gid=str(gid),
         groups=groups,
         workdir=stage.workdir or "/",
         inner_cmd=command,
+        is_run=True,
     )
 
-    child_env = _build_child_env(engine, stage)
+    if child_env is None:
+        child_env = _build_child_env(engine, stage)
 
     if not engine.quiet and not engine.verbose:
-        log_info(f"Running step (user={stage.user or 'root'}, cwd={stage.workdir or '/'})...")
+        log_info(f"Running step (user={quote_path(stage.user or 'root')}, cwd={quote_path(stage.workdir or '/')})...")
 
     # Isolated builds (CD_USE_ISOLATION → max, CD_USE_NS → ns): run the step
     # inside a namespace holder. "max" also chroots the holder into the
@@ -366,9 +376,10 @@ def _exec_chroot(
         with session(container_key, rootfs, minimal=True) as holder:
             if holder is not None:
                 with run_mount_session(engine, stage, mounts or [], holder=holder) as extra_env:
-                    if stdin_input is None:
-                        return _run_in_holder(holder, config, {**child_env, **extra_env})
-                    return _run_in_holder(holder, config, {**child_env, **extra_env}, stdin_input=stdin_input)
+                    return _run_in_holder(
+                        holder, config, {**child_env, **extra_env},
+                        stdin_input=stdin_input, output=_step_output(engine),
+                    )
             if engine.isolation_mode == "max":
                 return _run_plain(rootfs, config, child_env, stdin_input, engine, stage, mounts or [], max_isolation=True)
             return _run_plain(rootfs, config, child_env, stdin_input, engine, stage, mounts or [])
@@ -376,8 +387,15 @@ def _exec_chroot(
     return _run_plain(rootfs, config, child_env, stdin_input, engine, stage, mounts or [])
 
 
+def _step_output(engine: typing.Any) -> str:
+    if engine is not None and engine.quiet:
+        return "quiet"
+    return "stderr" if getattr(engine, "progress", "") == "rawjson" else ""
+
+
 def _run_in_holder(
-    holder: typing.Any, config: typing.Any, child_env: dict[str, str], *, stdin_input: str | None = None
+    holder: typing.Any, config: typing.Any, child_env: dict[str, str], *,
+    stdin_input: str | None = None, output: str = "",
 ) -> int:
     """Run the step inside the holder's namespaces; return its exit code.
 
@@ -386,13 +404,24 @@ def _run_in_holder(
     sees it, while the step has to see the one this holder's namespace holds,
     which is where its binds were applied.
     """
+    return _execute_step(config, child_env, holder=holder, stdin_input=stdin_input, output=output, quiet=True)
+
+
+def _execute_step(config: typing.Any, env: dict[str, str], *, quiet: bool, **kwargs: typing.Any) -> int:
     _become_subreaper()
     baseline = set(_adopted())
-    pid = _fork_step(config, child_env, holder=holder, stdin_input=stdin_input)
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _RELAY_SIGNALS)
     try:
-        return _wait_for_child_with_signals(pid)
+        try:
+            pid = _fork_step(config, env, restore_sigmask=previous_mask, **kwargs)
+        except OSError as exc:
+            raise BuildError(f"could not start the RUN step: {exc}") from exc
+        try:
+            return _wait_for_child_with_signals(pid, restore_sigmask=previous_mask, fail_on_signal=True)
+        finally:
+            _stop_step(pid, baseline, quiet=quiet)
     finally:
-        _stop_step(pid, baseline, quiet=True)
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
 
 
 def _step_stdin(stdin_input: str | None) -> int:
@@ -410,10 +439,9 @@ def _step_stdin(stdin_input: str | None) -> int:
     return fd
 
 
-def _fork_into_pid_namespace() -> None:
+def _fork_into_pid_namespace(restore_sigmask: typing.Iterable[int] | None) -> None:
     """Run the command in its own session and relay signals from the outer session."""
-    signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, signals)
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, _RELAY_SIGNALS)
     pid = os.fork()
     if pid == 0:
         os.setsid()
@@ -423,11 +451,10 @@ def _fork_into_pid_namespace() -> None:
     def relay(signum: int, _frame: object) -> None:
         _signal_child(pid, signum)
 
-    for sig in signals:
+    for sig in _RELAY_SIGNALS:
         signal.signal(sig, relay)
-    signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
-    _, status = os.waitpid(pid, 0)
-    os._exit(_decode_status(status))
+    signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask if restore_sigmask is None else restore_sigmask)
+    os._exit(_wait_for_child(pid))
 
 
 def _fork_step(
@@ -437,6 +464,8 @@ def _fork_step(
     stdin_input: str | None = None,
     holder: typing.Any = None,
     rootfs_fd: int | None = None,
+    output: str = "",
+    restore_sigmask: typing.Iterable[int] | None = None,
 ) -> int:
     """Start the step and return the session leader the caller waits for.
 
@@ -460,13 +489,25 @@ def _fork_step(
         try:
             os.setsid()
             os.dup2(stdin_fd, 0)
+            if output == "quiet":
+                sink = os.open(os.devnull, os.O_WRONLY)
+                if sink != 1:
+                    os.dup2(sink, 1)
+                    os.close(sink)
+            elif output == "stderr":
+                os.dup2(2, 1)
+            if restore_sigmask is not None:
+                for sig in _RELAY_SIGNALS:
+                    signal.signal(sig, signal.SIG_DFL)
             flags = 0
             if holder is not None:
                 _close_fds_above((rootfs_fd,) if rootfs_fd is not None else ())
                 flags = holder._live_ns_flags()
                 holder.enter(flags, regain_ids=False)
                 if flags & CLONE_NEWPID:
-                    _fork_into_pid_namespace()
+                    _fork_into_pid_namespace(restore_sigmask)
+            if restore_sigmask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, restore_sigmask)
             newroot = config.rootfs
             if rootfs_fd is not None:
                 os.fchdir(rootfs_fd)
@@ -505,38 +546,21 @@ def _run_plain(
     import chroot_distro.helpers.mount_manager as mount_manager
     from chroot_distro.helpers import isolation
 
-    with contextlib.suppress(Exception):
-        mount_manager.unmount_all(rootfs)
-
+    mount_manager.unmount_all(rootfs)
     try:
         isolation.apply_special_mounts(rootfs, None, max_isolation=max_isolation, minimal=True)
 
         # RUN --mount targets go on top of the base binds (and are torn down
         # before them when the `with` block exits).
         with run_mount_session(engine, stage, mounts or []) as extra_env:
-            # Before anything is spawned, so a descendant that outlives its own
-            # parent is reparented here rather than onto init.
-            _become_subreaper()
-            baseline = set(_adopted())
-            try:
-                pid = _fork_step(
-                    config,
-                    {**child_env, **extra_env},
-                    stdin_input=stdin_input,
-                    rootfs_fd=stage.rootfs_fd if stage is not None else None,
-                )
-            except OSError as exc:
-                raise BuildError(f"could not start the RUN step: {exc}") from exc
-            try:
-                returncode = _wait_for_child(pid)
-            except KeyboardInterrupt:
-                with contextlib.suppress(OSError):
-                    os.killpg(pid, signal.SIGTERM)
-                _wait_for_child(pid)
-                _stop_step(pid, baseline, quiet=True)
-                raise
-            _stop_step(pid, baseline, quiet=engine is not None and engine.quiet)
-            return returncode
+            return _execute_step(
+                config,
+                {**child_env, **extra_env},
+                stdin_input=stdin_input,
+                rootfs_fd=stage.rootfs_fd if stage is not None else None,
+                output=_step_output(engine),
+                quiet=engine is not None and engine.quiet,
+            )
     finally:
         mount_manager.unmount_all(rootfs)
 

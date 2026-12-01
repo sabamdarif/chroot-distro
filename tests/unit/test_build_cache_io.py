@@ -27,7 +27,6 @@ def caches(tmp_path, monkeypatch):
     layers.mkdir()
     index = tmp_path / "build_cache_index.json"
     monkeypatch.setattr(docker_cache, "LAYER_CACHE_DIR", str(layers))
-    monkeypatch.setattr(build_cache_io, "LAYER_CACHE_DIR", str(layers))
     monkeypatch.setattr(build_cache, "_INDEX_PATH", str(index))
     monkeypatch.setattr(build_cache, "_INDEX_LOCK_PATH", str(index) + ".lock")
     return SimpleNamespace(layers=layers, index=index, shared=tmp_path / "shared")
@@ -332,7 +331,7 @@ def test_a_step_served_from_cache_is_still_a_step_the_build_exports(caches):
         rootfs_fd=None,
         layers=[],
         parent_layer_digest=None,
-        shell=["/bin/sh", "-c"],
+        shell=["/bin/sh", "-c"], user="", env={}, workdir="/", args={}, declared_args=set(),
         platform=Platform("linux", "arm64"),
         base_manifest_digest="sha256:m",
     )
@@ -350,9 +349,37 @@ def test_a_step_served_from_cache_is_still_a_step_the_build_exports(caches):
     instr = {"name": "RUN", "flags": {}, "value": "echo", "exec_form": False, "heredocs": [], "lineno": 1}
     hit = {"layer_digest": entry["layer_digest"], "size": entry["size"], "diff_id": entry["diff_id"]}
 
-    with patch.object(run_step, "cache_lookup", return_value=hit), patch.object(run_step, "apply_layer"):
+    with patch.object(run_step, "cache_lookup", return_value=hit), patch.object(run_step, "apply_layer_stream"):
         run_step.do_run(engine, instr)
 
     recipe = next(iter(engine.step_recipes))
     build_cache.record(recipe, entry["layer_digest"], entry["diff_id"], entry["size"])
     assert build_cache_io.export_cache(str(caches.shared), engine.step_recipes) == (1, len(blob))
+
+
+def test_import_rejects_a_false_diff_id_when_the_local_blob_exists(caches):
+    blob, entry = _layer()
+    (caches.layers / _blob_name(entry)).write_bytes(blob)
+    entry["diff_id"] = "sha256:" + "a" * 64
+    _plant(caches, {R1: entry}, {_blob_name(entry): blob})
+
+    assert build_cache_io.import_cache(str(caches.shared)) == (0, 1)
+    assert build_cache.lookup(R1) is None
+
+
+def test_import_repairs_a_corrupt_blob_from_verified_bytes(caches):
+    blob, entry = _layer()
+    (caches.layers / _blob_name(entry)).write_bytes(b"z" * len(blob))
+    _plant(caches, {R1: entry}, {_blob_name(entry): blob})
+
+    assert build_cache_io.import_cache(str(caches.shared)) == (1, 0)
+    assert (caches.layers / _blob_name(entry)).read_bytes() == blob
+
+
+def test_import_refuses_a_gzip_stream_missing_its_trailer(caches):
+    blob, entry = _layer()
+    blob = blob[:-8]
+    entry.update(size=len(blob), layer_digest="sha256:" + hashlib.sha256(blob).hexdigest())
+    _plant(caches, {R1: entry}, {_blob_name(entry): blob})
+
+    assert build_cache_io.import_cache(str(caches.shared)) == (0, 1)

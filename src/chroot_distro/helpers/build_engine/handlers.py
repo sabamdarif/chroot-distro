@@ -18,8 +18,7 @@ reaches that without the Dockerfile carrying the line at all. `do_env` drops an
 drops it from the built config too, so a container run from the image does not
 inherit it either.
 
-`do_entrypoint` clearing Cmd is Docker's rule and not an oversight: a Dockerfile
-wanting both puts CMD after ENTRYPOINT.
+`do_entrypoint` clears a CMD inherited from the base image.
 """
 
 import contextlib
@@ -42,6 +41,7 @@ from chroot_distro.helpers.build_engine.parsing import (
 from chroot_distro.helpers.build_engine.run_step import do_run
 from chroot_distro.helpers.build_engine.users import resolve_user_for_chroot
 from chroot_distro.helpers.docker import layer_cache_path
+from chroot_distro.helpers.dockerfile import expand_vars
 from chroot_distro.helpers.layer_diff import write_files_layer
 from chroot_distro.helpers.tar_extract import safe_resolve_parts
 from chroot_distro.message import warn
@@ -56,7 +56,7 @@ def do_arg(engine: typing.Any, instr: dict[str, typing.Any]) -> None:
     host env var when NAME is one of the predefined ARGs. Falls back to
     the empty string.
     """
-    names = [(key, default) for key, default in split_args(instr["value"]) if key]
+    names = [(key, default) for key, default in split_args(instr["value"], instr["lineno"]) if key]
     if not names:
         raise BuildError(f"Invalid ARG at line {instr['lineno']}: {instr['value']!r}")
     stage = engine.current
@@ -66,7 +66,9 @@ def do_arg(engine: typing.Any, instr: dict[str, typing.Any]) -> None:
         if key in engine.user_build_args:
             stage.args[key] = engine.user_build_args[key]
         elif default is not None:
-            stage.args[key] = default
+            stage.args[key] = expand_vars(default, engine.expansion_scope())
+        elif key in stage.args:
+            continue
         elif key in engine.global_args and key in engine.declared_global:
             # Bare `ARG NAME` re-exposes the global value inside the stage.
             stage.args[key] = engine.global_args[key]
@@ -91,6 +93,8 @@ def do_env(engine: typing.Any, instr: dict[str, typing.Any]) -> None:
         # ENV has no exec form in the spec, so a parsed list is joined back up.
         value = " ".join(value)
     pairs = parse_kv_list(value)
+    scope = engine.expansion_scope()
+    pairs = [(expand_vars(key, scope), expand_vars(val, scope)) for key, val in pairs]
     cfg = engine.current.image_config.setdefault("config", {})
     env_list = cfg.get("Env") or []
     env_map = {e.split("=", 1)[0]: e.split("=", 1)[1] for e in env_list if isinstance(e, str) and "=" in e}
@@ -119,6 +123,8 @@ def do_label(engine: typing.Any, instr: dict[str, typing.Any]) -> None:
     if instr["exec_form"]:
         value = " ".join(value)
     pairs = parse_kv_list(value)
+    scope = engine.expansion_scope()
+    pairs = [(expand_vars(key, scope), expand_vars(val, scope)) for key, val in pairs]
     cfg = engine.current.image_config.setdefault("config", {})
     labels = dict(cfg.get("Labels") or {})
     for k, v in pairs:
@@ -141,157 +147,58 @@ def do_user(engine: typing.Any, instr: dict[str, typing.Any]) -> None:
     cfg["User"] = engine.current.user
 
 
-def _build_dir_fd(
-    rootfs: str,
-    parts: typing.Sequence[str],
-    rootfs_fd: int | None,
-    *,
-    create: bool = False,
-) -> int | None:
-    """A descriptor on the directory *parts* names under the rootfs, or None.
-
-    Descends from the rootfs descriptor when the caller has pinned one, so the
-    levels above the directory are not resolved by name a second time; only a
-    caller without a pin (a test working on a tree it made itself) opens the
-    rootfs by name.
-    """
-    if rootfs_fd is None:
-        return dirfd.opendir_under(rootfs, parts, create=create)
-    try:
-        return dirfd.descend_at(rootfs_fd, parts, create=create)
-    except OSError:
-        return None
-
-
-def _stamp_build_dir(
-    rootfs: str,
-    parts: typing.Sequence[str],
-    uid: int,
-    gid: int,
-    rootfs_fd: int | None = None,
-    *,
-    create: bool = False,
-) -> bool:
-    """Own and lock down one directory WORKDIR created, through a descriptor.
-
-    A named chown or chmod acts on whatever the name leads to, and these are
-    host-side writes with nothing confining them: a symlink standing where the
-    directory should be would hand its target away instead. Linux has no
-    AT_SYMLINK_NOFOLLOW for fchmodat(2) either, so the descriptor is the only
-    way to name the inode the walk validated.
-
-    With create=True the missing levels are made on the way down, so the
-    directory is created and stamped in one walk rather than made by name and
-    then reopened. False means it is not reachable inside the rootfs.
-    """
-    fd = _build_dir_fd(rootfs, parts, rootfs_fd, create=create)
-    if fd is None:
-        return False
-    try:
-        with contextlib.suppress(OSError):
-            os.fchown(fd, uid, gid)
-        with contextlib.suppress(OSError):
-            os.fchmod(fd, 0o700)
-    finally:
-        os.close(fd)
-    return True
-
-
-def _missing_levels(rootfs: str, parts: typing.Sequence[str], rootfs_fd: int | None = None) -> list[list[str]]:
-    """The prefixes of *parts* that do not exist yet, shallowest first.
-
-    One descent answers for every level, each looked up off the descriptor of
-    the level above; asking os.path.lexists() per prefix resolved every
-    component above it again, once per level, and each of those resolves was a
-    fresh chance for a component to have changed underneath.
-
-    Everything below the first gap is missing too, so the walk stops
-    descending there.
-    """
-    try:
-        fd = dirfd.reopen(rootfs_fd) if rootfs_fd is not None else dirfd.opendir(rootfs)
-    except OSError:
-        return [list(parts[:depth]) for depth in range(1, len(parts) + 1)]
-
-    missing: list[list[str]] = []
-    try:
-        for depth, comp in enumerate(parts, start=1):
-            if missing or not dirfd.exists_at(fd, comp):
-                missing.append(list(parts[:depth]))
-                continue
-            try:
-                nxt = dirfd.opendir_at(fd, comp)
-            except OSError:
-                break
-            os.close(fd)
-            fd = nxt
-    finally:
-        os.close(fd)
-    return missing
-
-
 def do_workdir(engine: typing.Any, instr: dict[str, typing.Any]) -> None:
-    """WORKDIR PATH: set the cwd and create the directory on disk.
-
-    Emits a thin layer covering any newly-created ancestor directories
-    so the path still exists when the image is later applied to a
-    fresh rootfs by `install`.
-    """
+    """Set the working directory and record only directories created here."""
     path = str(instr["value"]).strip()
-    if not path:
-        raise BuildError(f"WORKDIR with empty path at line {instr['lineno']}.")
-    # Normalised whether the path is absolute or not: an unnormalised
-    # `WORKDIR /../../../x` would carry its ".." into the host path below and
-    # create, and chmod, a directory that many levels above the rootfs. ".." is
-    # resolved against the guest's "/", clamping at the image root the way a
-    # chroot does and the way Docker reads it.
-    path = os.path.normpath(os.path.join("/", engine.current.workdir or "/", path))
-    engine.current.workdir = path
-    cfg = engine.current.image_config.setdefault("config", {})
-    cfg["WorkingDir"] = path
-
-    # The path is resolved before anything is created, then created off a
-    # descriptor per level. Naming every level instead, the way os.makedirs()
-    # and os.chown() do, lets an image shipping `/x -> /tmp/victim` have
-    # `WORKDIR /x/sub` create and hand over a directory on the *host*, and a
-    # base image's `ONBUILD WORKDIR` reaches that without the Dockerfile
-    # carrying the line at all. Refusing symlinked components is not an option,
-    # since `/var/run -> /run` ships in nearly every distro image: safe_resolve
-    # follows each link but re-anchors an absolute target at the rootfs the way
-    # the guest's own view does, and makedirs_under refuses a component planted
-    # after the resolve rather than following it. The arcnames name the resolved
-    # location, which is where the directories really landed.
-    rootfs = engine.current.rootfs_dir
-    rootfs_fd = engine.current.rootfs_fd
-    parts = safe_resolve_parts(rootfs, path.strip("/").split("/"), root_fd=rootfs_fd)
+    lineno = instr["lineno"]
+    if not path or "\0" in path:
+        raise BuildError(f"Invalid WORKDIR at line {lineno}: {path!r}.")
+    stage = engine.current
+    path = "/" + os.path.normpath(os.path.join("/", stage.workdir, path)).lstrip("/")
+    rootfs, rootfs_fd = stage.rootfs_dir, stage.rootfs_fd
+    parts = safe_resolve_parts(rootfs, path.split("/"), root_fd=rootfs_fd)
     if parts is None:
-        return
-
-    new_dirs = _missing_levels(rootfs, parts, rootfs_fd)
-
-    uid, gid = resolve_user_for_chroot(rootfs, engine.current.user, root_fd=rootfs_fd)
-    if not _stamp_build_dir(rootfs, parts, uid, gid, rootfs_fd, create=True):
-        return
-
-    if not new_dirs:
-        return
+        raise BuildError(f"Cannot resolve WORKDIR {path!r} inside the rootfs at line {lineno}.")
 
     file_map = {}
-    for prefix in new_dirs:
-        _stamp_build_dir(rootfs, prefix, uid, gid, rootfs_fd)
-        file_map["/".join(prefix)] = {
-            "kind": "dir",
-            "mode": 0o700,
-            "uid": uid,
-            "gid": gid,
-            "mtime": 0,
-        }
+    identity = None
+    try:
+        fd = dirfd.reopen(rootfs_fd) if rootfs_fd is not None else dirfd.opendir(rootfs)
+        try:
+            for index, part in enumerate(parts):
+                try:
+                    child = dirfd.opendir_at(fd, part)
+                except FileNotFoundError:
+                    if identity is None:
+                        identity = resolve_user_for_chroot(rootfs, stage.user, root_fd=rootfs_fd)
+                    os.mkdir(part, 0o700, dir_fd=fd)
+                    child = dirfd.opendir_at(fd, part)
+                    try:
+                        os.fchown(child, *identity)
+                        os.fchmod(child, 0o755)
+                    except BaseException:
+                        os.close(child)
+                        raise
+                    file_map["/".join(parts[: index + 1])] = {
+                        "kind": "dir", "mode": 0o755, "uid": identity[0], "gid": identity[1], "mtime": 0,
+                    }
+                os.close(fd)
+                fd = child
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        raise BuildError(f"Cannot create WORKDIR {path!r} at line {lineno}: {exc}") from exc
+
+    stage.workdir = path
+    stage.image_config.setdefault("config", {})["WorkingDir"] = path
+    if not file_map:
+        return
 
     tmp_layer_path = os.path.join(
         engine.tmp_root,
         f"layer-{engine.current.index}-{len(engine.current.layers)}.tar.gz",
     )
-    digest, size, diff_id = write_files_layer(file_map, tmp_layer_path)
+    digest, size, diff_id = write_files_layer(file_map, tmp_layer_path, synthesize_parents=False)
     # See run_step: the layer cache is walked down to, not named.
     publish_file(tmp_layer_path, layer_cache_path(digest))
     engine.current.layers.append({"digest": digest, "size": size, "diff_id": diff_id})
@@ -302,15 +209,15 @@ def do_cmd(engine: typing.Any, instr: dict[str, typing.Any]) -> None:
     """CMD [argv]/CMD command: default argv for `chroot-distro run`."""
     cfg = engine.current.image_config.setdefault("config", {})
     cfg["Cmd"] = to_argv(instr, engine.current.shell)
+    engine.current.declared_cmd = True
 
 
 def do_entrypoint(engine: typing.Any, instr: dict[str, typing.Any]) -> None:
     """ENTRYPOINT [argv]: fixed argv that CMD/run-args are appended to."""
     cfg = engine.current.image_config.setdefault("config", {})
     cfg["Entrypoint"] = to_argv(instr, engine.current.shell)
-    # Docker semantics: setting ENTRYPOINT resets the CMD inherited from the
-    # base image, so a Dockerfile wanting both puts CMD after ENTRYPOINT.
-    cfg["Cmd"] = None
+    if not engine.current.declared_cmd:
+        cfg["Cmd"] = None
 
 
 def do_expose(engine: typing.Any, instr: dict[str, typing.Any]) -> None:

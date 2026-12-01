@@ -47,9 +47,10 @@ import logging
 import os
 import re
 import stat
+from collections.abc import Iterator
 
 from chroot_distro import dirfd
-from chroot_distro.constants import RUNTIME_DIR
+from chroot_distro.constants import BASE_CACHE_DIR, RUNTIME_DIR
 from chroot_distro.exceptions import LockConflictError
 
 log = logging.getLogger(__name__)
@@ -358,6 +359,28 @@ def busy_locks() -> list[tuple[str, str]]:
     for parts in (_CONTAINER_PARTS, _BUILD_PARTS):
         _probe_locks_dir(parts, held)
     return held
+
+
+@contextlib.contextmanager
+def cache_activity(*, exclusive: bool) -> Iterator[None]:
+    """Keep cache deletion mutually exclusive with commands that use cached layers."""
+    from chroot_distro.helpers.holder_state import open_lock
+
+    try:
+        fd = open_lock(BASE_CACHE_DIR, "cache", "layers")
+    except OSError as exc:
+        raise LockConflictError(f"Cannot open the cache activity lock: {exc}") from exc
+    try:
+        try:
+            operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise LockConflictError("Another chroot-distro command is using the cache. Try again when it finishes.") from exc
+        except OSError as exc:
+            raise LockConflictError(f"Cannot acquire the cache activity lock: {exc}") from exc
+        yield
+    finally:
+        os.close(fd)
 
 
 class _FlockBase:

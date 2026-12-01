@@ -220,3 +220,50 @@ def test_download_cache_failure_to_remove_exits_1(tmp_path, monkeypatch, capsys)
 
     assert exc.value.code == 1
     assert "Permission denied" in capsys.readouterr().err
+
+
+def test_sweep_keeps_recipes_below_the_byte_cap(cache_dirs):
+    saved = _blob(cache_dirs, DIGEST)
+    orphan = _blob(cache_dirs, OTHER)
+    build_cache.record("saved", DIGEST, OTHER, 5)
+    args = _args()
+    args.keep = "5"
+
+    command_clear_cache(args)
+
+    assert saved.exists()
+    assert not orphan.exists()
+    assert build_cache.lookup("saved") is not None
+
+
+def test_sweep_keeps_an_installed_image_without_a_registry_manifest(cache_dirs, tmp_path, monkeypatch):
+    from chroot_distro import paths
+
+    root = tmp_path / "containers"
+    (root / "local" / "rootfs").mkdir(parents=True)
+    monkeypatch.setattr(paths, "CONTAINERS_DIR", str(root))
+    (root / "local" / "manifest.json").write_text(json.dumps({"manifest": {"layers": [{"digest": DIGEST}]}}))
+    saved = _blob(cache_dirs, DIGEST)
+
+    command_clear_cache(_args())
+
+    assert saved.exists()
+
+
+def test_cache_sweep_lock_excludes_real_shared_users(tmp_path, monkeypatch):
+    from chroot_distro.exceptions import LockConflictError
+    from chroot_distro.helpers import holder_state
+
+    lock_path = tmp_path / "cache.lock"
+    monkeypatch.setattr(
+        holder_state, "open_lock", lambda *_: os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600),
+    )
+    with locking.cache_activity(exclusive=False):
+        with locking.cache_activity(exclusive=False):
+            with pytest.raises(LockConflictError):
+                with locking.cache_activity(exclusive=True):
+                    pytest.fail("acquired an exclusive cache lock with shared holders")
+    with locking.cache_activity(exclusive=True):
+        with pytest.raises(LockConflictError):
+            with locking.cache_activity(exclusive=False):
+                pytest.fail("acquired a shared cache lock with an exclusive holder")

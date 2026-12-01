@@ -102,7 +102,7 @@ def test_the_refusal_is_reported_once_per_build(capsys):
 # ── ENV, and where it came from ───────────────────────────────────────────────
 def _engine_for_env(*, firing_onbuild):
     stage = SimpleNamespace(image_config={"config": {}}, env={})
-    return SimpleNamespace(current=stage, firing_onbuild=firing_onbuild), stage
+    return SimpleNamespace(current=stage, firing_onbuild=firing_onbuild, expansion_scope=dict), stage
 
 
 def _env_instr(value):

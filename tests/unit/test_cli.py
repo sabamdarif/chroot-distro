@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import subprocess
@@ -391,6 +392,7 @@ def test_main_json_error_writes_a_document(capsys):
     with (
         patch("sys.argv", ["chroot-distro", "diff", "ghost", "--json"]),
         patch("os.geteuid", return_value=0),
+        patch("chroot_distro.locking.cache_activity", return_value=contextlib.nullcontext()),
         patch.dict("chroot_distro.cli._COMMAND_HANDLERS", {"diff": _finish}),
         pytest.raises(SystemExit) as exc_info,
     ):

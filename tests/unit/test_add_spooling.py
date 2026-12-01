@@ -303,3 +303,24 @@ def test_a_git_source_is_refused_by_name(src):
 @pytest.mark.parametrize("src", ["https://example.com/file.tar.gz", "sub/dir", "user@host"])
 def test_an_ordinary_source_is_not_taken_for_git(src):
     assert looks_like_git(src) is False
+
+
+def test_add_materializes_a_forward_hardlink(tmp_path, spool, mock_build_ownership):
+    archive = tmp_path / "linked.tar"
+    with tarfile.open(archive, "w") as tf:
+        link = tarfile.TarInfo("alias")
+        link.type = tarfile.LNKTYPE
+        link.linkname = "original"
+        tf.addfile(link)
+        original = tarfile.TarInfo("original")
+        original.size = 4
+        tf.addfile(original, io.BytesIO(b"data"))
+
+    file_map = {}
+    assert _extract(str(archive), "result", file_map, spool) == 2
+    alias = file_map["result/alias"]
+    original = file_map["result/original"]
+    assert alias["kind"] == original["kind"] == "file"
+    assert alias["src"] != original["src"]
+    with open(alias["src"], "rb") as stream:
+        assert stream.read() == b"data"

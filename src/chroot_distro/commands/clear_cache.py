@@ -19,11 +19,15 @@ import shutil
 import stat
 import sys
 
+from chroot_distro import dirfd
 from chroot_distro.constants import BASE_CACHE_DIR, LAYER_CACHE_DIR, PROGRAM_NAME
-from chroot_distro.helpers.build_cache import discard_index, index_path, prune
+from chroot_distro.helpers.build_cache import discard_index, index_path, prune, referenced_layer_digests
 from chroot_distro.helpers.docker import layer_cache_path, referenced_blob_digests
+from chroot_distro.helpers.docker.cache import open_blob_parent, read_blob_references
 from chroot_distro.locking import busy_locks
 from chroot_distro.message import crit_error, log_error, log_info, quote_path, warn
+from chroot_distro.names import is_valid_name
+from chroot_distro.paths import container_manifest, container_rootfs, open_containers_dir
 from chroot_distro.progress import fmt_size
 
 
@@ -134,33 +138,49 @@ def _sweep_build_cache(args) -> None:
         sys.exit(1)
 
     keep = _referenced_blob_names()
-    if keep_arg is not None:
-        dropped, pruned_bytes = prune(_parse_size(keep_arg))
+    keep_bytes = _parse_size(keep_arg) if keep_arg is not None else 0
+    if keep_bytes:
+        dropped, pruned_bytes = prune(keep_bytes)
         if dropped:
             log_info(f"Pruned {dropped} cached step(s) ({fmt_size(pruned_bytes)}).")
-        index_removed = False
-        reclaimed = 0
+        keep.update(os.path.basename(layer_cache_path(digest)) for digest in referenced_layer_digests())
+        index_removed, reclaimed = False, 0
     else:
         index_removed, reclaimed = _drop_build_index(verbose)
-    orphans, total = _collect_orphans(keep)
-
-    if orphans:
-        log_info(f"Removing {len(orphans)} unreferenced layer(s) ({fmt_size(total)})...")
-    elif not index_removed and not keep_arg:
-        log_info("The build cache is already empty.")
-        return
 
     failed = False
-    for path, size in orphans:
-        try:
-            os.remove(path)
-        except OSError as exc:
-            log_error(f"Cannot remove '{quote_path(path)}': {quote_path(exc.strerror or str(exc))}")
-            failed = True
-            continue
-        reclaimed += size
-        if verbose:
-            log_info(f"Removed: '{quote_path(path)}'")
+    try:
+        layer_fd = open_blob_parent(os.path.join(LAYER_CACHE_DIR, "entry"))
+    except FileNotFoundError:
+        if not index_removed:
+            log_info("The build cache is already empty.")
+        return
+    except OSError as exc:
+        crit_error(f"cannot read the layer cache: {quote_path(exc.strerror or str(exc))}")
+        sys.exit(1)
+    try:
+        orphans, total = _collect_orphans(layer_fd, keep)
+        if orphans:
+            log_info(f"Removing {len(orphans)} unreferenced layer(s) ({fmt_size(total)})...")
+        elif not index_removed and keep_arg is None:
+            log_info("The build cache is already empty.")
+            return
+
+        for name, info in orphans:
+            path = os.path.join(LAYER_CACHE_DIR, name)
+            try:
+                if not dirfd._same_entry_at(layer_fd, name, info):
+                    continue
+                os.unlink(name, dir_fd=layer_fd)
+            except OSError as exc:
+                log_error(f"Cannot remove '{quote_path(path)}': {quote_path(exc.strerror or str(exc))}")
+                failed = True
+                continue
+            reclaimed += info.st_size
+            if verbose:
+                log_info(f"Removed: '{quote_path(path)}'")
+    finally:
+        os.close(layer_fd)
 
     log_info(f"Reclaimed {fmt_size(reclaimed)} of disk space.")
 
@@ -182,6 +202,11 @@ def _referenced_blob_names() -> set[str]:
     one deletes the layers of an image the user still has.
     """
     digests, unreadable = referenced_blob_digests()
+    try:
+        digests.update(_installed_blob_digests())
+    except (OSError, ValueError, RecursionError) as exc:
+        crit_error(f"Cannot read installed image references. Nothing was removed. {quote_path(str(exc))}")
+        sys.exit(1)
     if unreadable:
         crit_error(
             f"cached image entry '{quote_path(unreadable[0])}' cannot be read, so the layers "
@@ -222,33 +247,47 @@ def _drop_build_index(verbose: bool) -> tuple[bool, int]:
     return True, size
 
 
-def _collect_orphans(keep: set[str]) -> tuple[list[tuple[str, int]], int]:
-    """Return ([(path, size)], total_bytes) for every collectable blob.
-
-    Only regular files are candidates: nothing writes a directory or a symlink
-    into the layer cache, so leaving one alone costs nothing and keeps the sweep
-    to a single file type.
-    """
+def _installed_blob_digests() -> set[str]:
+    """Keep blobs named by installed images, including local OCI installs."""
+    digests: set[str] = set()
     try:
-        names = sorted(os.listdir(LAYER_CACHE_DIR))
+        root_fd = open_containers_dir()
     except FileNotFoundError:
-        return [], 0
-    except OSError as exc:
-        crit_error(f"cannot read the layer cache: {quote_path(exc.strerror or str(exc))}")
-        sys.exit(1)
+        return digests
+    try:
+        for name in dirfd.listdir_at(root_fd):
+            if not is_valid_name(name) or not stat.S_ISDIR(dirfd.lstat_at(root_fd, name).st_mode):
+                continue
+            fd = dirfd.opendir_at(root_fd, name)
+            try:
+                try:
+                    rootfs = dirfd.opendir_at(fd, os.path.basename(container_rootfs(name)))
+                except FileNotFoundError:
+                    continue
+                os.close(rootfs)
+                try:
+                    digests.update(read_blob_references(fd, os.path.basename(container_manifest(name)), allow_empty=True))
+                except FileNotFoundError:
+                    continue
+            finally:
+                os.close(fd)
+    finally:
+        os.close(root_fd)
+    return digests
 
-    orphans: list[tuple[str, int]] = []
+
+def _collect_orphans(layer_fd: int, keep: set[str]) -> tuple[list[tuple[str, os.stat_result]], int]:
+    """Return unreferenced files and their identity under the pinned cache."""
+    orphans = []
     total = 0
-    for name in names:
+    for name in sorted(dirfd.listdir_at(layer_fd)):
         if name in keep:
             continue
-        path = os.path.join(LAYER_CACHE_DIR, name)
         try:
-            st = os.lstat(path)
-        except OSError:
+            info = dirfd.lstat_at(layer_fd, name)
+        except FileNotFoundError:
             continue
-        if not stat.S_ISREG(st.st_mode):
-            continue
-        orphans.append((path, st.st_size))
-        total += st.st_size
+        if stat.S_ISREG(info.st_mode):
+            orphans.append((name, info))
+            total += info.st_size
     return orphans, total

@@ -269,6 +269,17 @@ def atomic_write(
         with _write_at(path, dir_fd, binary_mode, suffix, mode, replace) as fh:
             yield fh
         return
+    if not replace:
+        parent, name = os.path.split(path)
+        parent_fd = _open_dest_dir(path)
+        if parent_fd is None:
+            parent_fd = os.open(parent or ".", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with _write_at(name, parent_fd, binary_mode, suffix, mode, replace) as fh:
+                yield fh
+        finally:
+            os.close(parent_fd)
+        return
     with _staged(path, suffix, mode, replace) as (fd, _tmp):
         try:
             with open(fd, "wb" if binary_mode else "w", closefd=True) as fh:
