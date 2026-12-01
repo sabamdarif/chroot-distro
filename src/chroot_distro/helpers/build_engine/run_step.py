@@ -203,7 +203,7 @@ def do_run(engine: typing.Any, instr: dict[str, typing.Any]) -> None:
     # os.makedirs(dirname) plus os.replace(tmp, final) resolved the layer cache
     # by name, so a planted `oci_layers -> <host dir>` collected what a build
     # produced.
-    publish_file(tmp_layer_path, layer_cache_path(digest))
+    publish_file(tmp_layer_path, layer_cache_path(digest), src_dir_fd=getattr(engine, "tmp_root_fd", None))
 
     stage.layers.append({"digest": digest, "size": size, "diff_id": diff_id})
     stage.parent_layer_digest = digest
