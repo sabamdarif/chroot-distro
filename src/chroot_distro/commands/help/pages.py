@@ -691,7 +691,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
     "unmount": {
         "usage": "unmount CONTAINER",
         "aliases": ("umount", "um"),
-        "summary": ("Safely unmount a container, stopping all active sessions and resetting the session counter to 0."),
+        "summary": "Stop the active sessions of a container and remove its mounts after they exit.",
         "options": [
             ("-h, --help", "Show this help."),
         ],
@@ -853,18 +853,16 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
         ],
     },
     "kill": {
-        "usage": "kill (CONTAINER | PID)",
+        "usage": "kill [--name] (CONTAINER | PID)",
         "aliases": ("k", "stop"),
         "summary": (
             "Forcibly stop a running container. The argument may be a container "
-            "name or a session PID shown by 'ps'. When a PID is given, the "
-            "owning container is resolved from the session registry; arbitrary "
-            "host PIDs are rejected. All processes inside the container's chroot "
-            "are sent SIGTERM and then SIGKILL after a short grace period, the "
-            "filesystem bindings are unmounted, and the namespace holder (if any) "
-            "is released. This is the abrupt counterpart to 'unmount'."
+            "name or a PID shown by 'ps'. A verified PID takes precedence over "
+            "a numeric container name. Processes receive the image stop signal "
+            "or SIGTERM, then SIGKILL if needed. Mount cleanup follows."
         ),
         "options": [
+            ("--name", "Treat the argument as a container name, even when it is numeric."),
             ("-h, --help", "Show this help."),
         ],
         "examples": [
@@ -877,7 +875,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
         "summary": (
             "List every active container session (one row per live "
             "login or run). Shows PID, container name, session type "
-            "(login or run), user, uptime, and command."
+            "(login or run), user, uptime, and command. Requires root."
         ),
         "options": [
             ("-h, --help", "Show this help."),

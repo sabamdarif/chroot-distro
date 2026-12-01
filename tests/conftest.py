@@ -1,5 +1,9 @@
+import contextlib
+import os
 import sys
 from unittest.mock import MagicMock
+
+import pytest
 
 # Stub Linux-only modules if not on Linux to allow tests to run on Windows/macOS
 if sys.platform != "linux":
@@ -42,3 +46,24 @@ if sys.platform != "linux":
     for sig in ["SIGHUP", "SIGQUIT", "SIGKILL", "SIGUSR1", "SIGUSR2", "SIGALRM", "SIGCHLD"]:
         if not hasattr(signal, sig):
             setattr(signal, sig, 999)
+
+
+@pytest.fixture(autouse=True)
+def protected_runtime(tmp_path, monkeypatch):
+    from chroot_distro import dirfd
+    from chroot_distro.helpers import holder_state
+
+    directory = tmp_path / "protected-runtime"
+
+    @contextlib.contextmanager
+    def authority(*, create=False):
+        if create:
+            directory.mkdir(mode=0o700, exist_ok=True)
+        fd = dirfd.opendir(str(directory))
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+
+    monkeypatch.setattr(holder_state, "authority", authority)
+    return directory

@@ -1,51 +1,58 @@
-"""Tests for the process-ancestry filter that keeps children of a tracked
-session from being mislabelled 'untracked' by ``chroot-distro ps``."""
+"""Kernel process identity is read from the descriptor used to act."""
 
-from __future__ import annotations
+import errno
+import os
+import signal
 
-from unittest.mock import mock_open, patch
+import pytest
 
+from chroot_distro.exceptions import ChrootDistroError
 from chroot_distro.helpers import session
+from chroot_distro.syscalls import process
 
 
-def test_read_ppid_parses_stat():
-    # Field 2 (comm) may contain spaces/parens; PPID is the field after the
-    # final ')'. Emulate a process whose name is "(weird )name)".
-    stat = "4242 ((weird )name)) S 100 4242 100 0 -1 4194560 0 0"
-    with patch("builtins.open", mock_open(read_data=stat)):
-        assert session.read_ppid(4242) == 100
+def test_stat_handles_parentheses_and_spaces_in_the_process_name(tmp_path):
+    task = tmp_path / "task"
+    task.mkdir()
+    fields = ["S", "17", *("0" for _ in range(17)), "502"]
+    (task / "stat").write_text("42 (the ) command) " + " ".join(fields))
+    fd = os.open(task, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert process.start_ticks(fd) == 502
+    finally:
+        os.close(fd)
 
 
-def test_read_ppid_missing_returns_none():
-    with patch("builtins.open", side_effect=OSError("no such pid")):
-        assert session.read_ppid(999999) is None
+@pytest.mark.parametrize("reused, same_root", [(True, True), (False, False), (False, True)])
+def test_verify_identity_and_root_on_the_same_signal_descriptor(tmp_path, monkeypatch, reused, same_root):
+    task = tmp_path / "task"
+    task.mkdir()
+    root = tmp_path / "root"
+    root.mkdir()
+    (task / "root").symlink_to(root if same_root else tmp_path)
+    signals = []
+    monkeypatch.setattr(session, "open_process", lambda pid: os.open(task, os.O_RDONLY | os.O_DIRECTORY))
+    monkeypatch.setattr(session, "start_ticks", lambda fd: 9 if reused else 7)
+    monkeypatch.setattr(session, "send_signal", lambda fd, signum: signals.append((os.fstat(fd), signum)))
+    session._signal_chroot_process(root.stat(), 123, 7, signal.SIGTERM, tracked=False)
+    assert len(signals) == int(not reused and same_root)
+    if signals:
+        assert os.path.samestat(signals[0][0], task.stat())
 
 
-def test_child_of_tracked_session_is_recognised():
-    # 200 -> 150 -> 100 (tracked). Walking the chain finds the tracked login.
-    parents = {200: 150, 150: 100, 100: 1}
-    with patch.object(session, "read_ppid", parents.get):
-        assert session.has_tracked_ancestor(200, {100}) is True
+def test_missing_proc_is_a_failure_when_container_exists(tmp_path, monkeypatch):
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    real_open = os.open
 
+    def open_path(path, *args, **kwargs):
+        if path == "/proc":
+            raise FileNotFoundError(errno.ENOENT, "missing", path)
+        return real_open(path, *args, **kwargs)
 
-def test_tracked_pid_itself_is_recognised():
-    with patch.object(session, "read_ppid", lambda _pid: 1):
-        assert session.has_tracked_ancestor(100, {100}) is True
-
-
-def test_genuine_orphan_has_no_tracked_ancestor():
-    parents = {200: 150, 150: 1}
-    with patch.object(session, "read_ppid", parents.get):
-        assert session.has_tracked_ancestor(200, {999}) is False
-
-
-def test_ancestor_walk_stops_on_cycle():
-    # A pathological parent cycle must not loop forever.
-    parents = {200: 201, 201: 200}
-    with patch.object(session, "read_ppid", parents.get):
-        assert session.has_tracked_ancestor(200, {999}) is False
-
-
-def test_ancestor_walk_stops_at_init():
-    with patch.object(session, "read_ppid", lambda _pid: None):
-        assert session.has_tracked_ancestor(1, {100}) is False
+    monkeypatch.setattr(session.paths, "open_container_rootfs", lambda name: os.dup(fd))
+    monkeypatch.setattr(session.os, "open", open_path)
+    try:
+        with pytest.raises(ChrootDistroError, match="procfs"):
+            session.get_active_chroot_pids("box")
+    finally:
+        os.close(fd)

@@ -305,6 +305,7 @@ _chroot_distro() {
 		# -----------------------------------------------------------
 		kill)
 			_arguments \
+				'--name[treat the argument as a container name]' \
 				'(-h --help)'{-h,--help}'[show help]' \
 				'1:container:_chroot_distro_containers'
 			;;

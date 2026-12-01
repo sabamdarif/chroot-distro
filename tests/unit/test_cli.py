@@ -273,7 +273,7 @@ def interrupt(_args):
 cli._ensure_root_user = lambda args: None
 cli._COMMAND_HANDLERS["info"] = interrupt
 list_cmd._iter_container_names = lambda: (["demo"], [])
-ps.active_sessions = lambda: [{"pid": 42}]
+ps.active_sessions = lambda: [{"pid": 42, "pid_start": 0, "container": "demo"}]
 ps.containers_with_active_pids = dict
 cli.main()
 """

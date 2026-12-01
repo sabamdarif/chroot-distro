@@ -6,8 +6,8 @@ Reset requires a registry tag in `manifest.json`. Validate the reference and
 architecture before removing the rootfs, then call the registry install path
 under the existing container name and lock.
 
-Sessions and mounts are checked under an exclusive `ContainerLock` and a live one
-aborts, rather than the rootfs going away under a running shell. Removal is
+Sessions and mounts are checked under an exclusive `ContainerLock`. Reset
+retires idle session state before it replaces the rootfs. Removal is
 `remove.py`'s `_remove_path`; a tree it cannot finish is reported, swept once more
 best-effort, and then installed over, because the install writes the same paths
 again anyway.
@@ -24,6 +24,7 @@ import chroot_distro.helpers.session as session
 from chroot_distro.arch import get_device_cpu_arch, normalize_arch
 from chroot_distro.commands.install import _run_install
 from chroot_distro.commands.remove import _remove_path
+from chroot_distro.helpers import session_stop
 from chroot_distro.helpers.docker import InvalidReferenceError, parse_tag_reference
 from chroot_distro.locking import ContainerLock
 from chroot_distro.message import crit_error, log_info, warn
@@ -72,11 +73,12 @@ def command_reset(args) -> None:
                 sys.exit(1)
 
         active_pids = session.get_active_chroot_pids(container_name)
-        if active_pids:
+        if active_pids or session.has_active_session(container_name):
             crit_error(f"Cannot reset container '{container_name}': It has active sessions (PIDs: {active_pids}).")
             sys.exit(1)
 
         try:
+            session_stop.cleanup_idle(container_name, rootfs_dir)
             mount_manager.ensure_no_mounts(rootfs_dir)
             rootfs_fd = open_container_rootfs(container_name)
             try:

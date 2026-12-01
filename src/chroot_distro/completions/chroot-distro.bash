@@ -348,7 +348,7 @@ _chroot_distro() {
 	# -----------------------------------------------------------------------
 	kill)
 		if [[ "${cur}" == -* ]]; then
-			_chroot_distro_compgen_words "-h --help" "${cur}"
+			_chroot_distro_compgen_words "--name -h --help" "${cur}"
 		else
 			_chroot_distro_complete_containers "${cur}"
 		fi

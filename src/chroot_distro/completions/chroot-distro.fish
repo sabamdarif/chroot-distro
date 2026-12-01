@@ -482,6 +482,8 @@ complete -c chroot-distro -f -n __chroot_distro_seen_unmount \
 # kill (+ aliases k, stop)
 # ---------------------------------------------------------------------------
 complete -c chroot-distro -f -n __chroot_distro_seen_kill \
+    -l name -d 'Treat the argument as a container name'
+complete -c chroot-distro -f -n __chroot_distro_seen_kill \
     -a '(__chroot_distro_containers)' -d 'Container'
 complete -c chroot-distro -f -n __chroot_distro_seen_kill \
     -s h -l help       -d 'Show help'

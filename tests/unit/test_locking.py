@@ -83,9 +83,14 @@ def test_overlong_lock_filename_fails_acquisition(lock_tree, caplog):
     lock_tree.mkdir()
     lock = ContainerLock("box", exclusive=True, command="install")
     too_long = OSError(errno.ENAMETOOLONG, "File name too long")
-    with patch.object(dirfd, "open_regular_at", side_effect=too_long) as open_lock:
+    original = dirfd.open_regular_at
+    def open_legacy(fd, name, *args, **kwargs):
+        if name == "box.lock":
+            raise too_long
+        return original(fd, name, *args, **kwargs)
+
+    with patch.object(dirfd, "open_regular_at", side_effect=open_legacy):
         assert not lock.acquire()
-        open_lock.assert_called_once()
     assert "filename is too long for the filesystem" in caplog.text
     assert "Proceeding unlocked" not in caplog.text
 
@@ -268,6 +273,7 @@ def test_locking_oserror_warnings(lock_tree):
     with patch("os.makedirs", side_effect=OSError("Permission denied")), patch("logging.Logger.warning") as warn:
         assert lock.acquire() is True
         assert "Could not create lock directory" in warn.call_args[0][0]
+        lock.release()
 
     with (
         patch("chroot_distro.locking._open_lock_file", return_value=None),
@@ -275,6 +281,7 @@ def test_locking_oserror_warnings(lock_tree):
     ):
         assert lock.acquire() is True
         assert "Could not open/create lock file" in warn.call_args[0][0]
+        lock.release()
 
 
 @pytest.mark.parametrize("unlink_after_open", [False, True])
@@ -354,24 +361,37 @@ def test_a_planted_symlink_is_refused(lock_tree, tmp_path):
     assert (lock_tree / "box.lock").is_symlink()
 
 
-def test_a_planted_fifo_does_not_stall_the_command(lock_tree):
+def test_a_planted_fifo_does_not_stall_the_command(lock_tree, protected_runtime):
     # O_NOFOLLOW says nothing about a FIFO, and opening one for writing waits
     # for a reader a hostile guest never supplies.
     lock_tree.mkdir(parents=True, exist_ok=True)
     os.mkfifo(str(lock_tree / "box.lock"))
 
     lock = ContainerLock("box", exclusive=True, command="install")
+    program = """
+import os
+import sys
+from contextlib import contextmanager
+from chroot_distro import locking
+from chroot_distro.helpers import holder_state
+
+protected, locking.RUNTIME_DIR = sys.argv[1:]
+
+@contextmanager
+def authority(*, create=False):
+    os.makedirs(protected, exist_ok=True)
+    fd = os.open(protected, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+holder_state.authority = authority
+lock = locking.ContainerLock("box", exclusive=True, command="install")
+print(lock.acquire())
+"""
     completed = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import os, sys;"
-            "sys.path.insert(0, 'src');"
-            "from chroot_distro import locking;"
-            f"locking.RUNTIME_DIR = {str(lock_tree.parent)!r};"
-            "lock = locking.ContainerLock('box', exclusive=True, command='install');"
-            "print(lock.acquire())",
-        ],
+        [sys.executable, "-c", program, str(protected_runtime), str(lock_tree.parent)],
         capture_output=True,
         text=True,
         timeout=30,
@@ -477,5 +497,34 @@ def test_refusal_preserves_a_peers_empty_lock_directory(lock_tree, monkeypatch):
 def test_ambiguous_open_error_on_nonregular_entry_fails_closed(lock_tree):
     lock_tree.mkdir()
     os.mkfifo(lock_tree / "box.lock")
-    with patch.object(dirfd, "open_regular_at", side_effect=PermissionError(errno.EACCES, "denied")):
+    original = dirfd.open_regular_at
+
+    def open_legacy(fd, name, *args, **kwargs):
+        if name == "box.lock":
+            raise PermissionError(errno.EACCES, "denied")
+        return original(fd, name, *args, **kwargs)
+
+    with patch.object(dirfd, "open_regular_at", side_effect=open_legacy):
         assert not ContainerLock("box", exclusive=True).acquire()
+
+
+def test_replacing_legacy_lock_cannot_bypass_new_container_lock(lock_tree):
+    with ContainerLock("box", exclusive=False, command="login"):
+        path = lock_tree / "box.lock"
+        path.rename(lock_tree / "old.lock")
+        path.touch()
+        assert not ContainerLock("box", exclusive=True, command="restore").acquire()
+        with ContainerLock("box", exclusive=False, command="kill"):
+            pass
+
+
+def test_private_container_lock_errors_fail_closed(lock_tree, monkeypatch):
+    from chroot_distro.helpers import holder_state
+
+    def deny(*args, **kwargs):
+        raise PermissionError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(holder_state, "open_lock", deny)
+    with pytest.raises(LockConflictError, match="protected lock"):
+        ContainerLock("box", exclusive=False, command="login").acquire()
+    assert not lock_tree.exists()

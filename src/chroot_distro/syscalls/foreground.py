@@ -15,6 +15,7 @@ import signal
 import time
 from collections import deque
 from collections.abc import Callable, Iterable
+from functools import partial
 
 from chroot_distro.syscalls._constants import PR_SET_CHILD_SUBREAPER, PR_SET_DUMPABLE
 from chroot_distro.syscalls._libc import check_syscall, libc_prctl
@@ -30,6 +31,7 @@ from chroot_distro.syscalls.chroot import (
     _signal_child,
     _wait_for_child_with_signals,
 )
+from chroot_distro.syscalls.launch_gate import LaunchGate, reap_cancelled_launch
 
 # Linux __WALL includes clone children.
 _WAIT = os.WNOHANG | 0x40000000
@@ -153,7 +155,12 @@ def _close_pty(master: int, slave: int) -> None:
 
 
 def _supervise(
-    launch: Callable[[], None], master: int, slave: int, mask: Iterable[int], timeout: int | None
+    launch: Callable[[Callable[[], None] | None], None],
+    master: int,
+    slave: int,
+    mask: Iterable[int],
+    timeout: int | None,
+    gate: LaunchGate | None,
 ) -> None:
     check_syscall(libc_prctl(PR_SET_CHILD_SUBREAPER, 1), "prctl")
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
@@ -172,11 +179,14 @@ def _supervise(
             _setup_child_pty(master, slave)
         else:
             os.setsid()
-        _close_fds_above(())
+        _close_fds_above(gate.child_end() if gate is not None else ())
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)
-        launch()
+        ready = partial(gate.ready, int(os.readlink("/proc/self"))) if gate is not None else None
+        launch(ready)
         os._exit(127)
 
+    if gate is not None:
+        gate.close_child_end()
     _close_pty(master, slave)
     signal.pthread_sigmask(signal.SIG_SETMASK, mask)
     try:
@@ -187,14 +197,21 @@ def _supervise(
 
 
 def run_foreground(
-    launch: Callable[[], None],
+    launch: Callable[[Callable[[], None] | None], None],
     *,
     enter_pid_namespace: Callable[[], None] | None = None,
     timeout: int | None = None,
     escalate: Callable[[], None] | None = None,
+    on_ready: Callable[[int], None] | None = None,
 ) -> int:
     """Fork a session supervisor and relay the terminal and exit status."""
-    master, slave = os.openpty() if os.isatty(0) else (-1, -1)
+    gate = LaunchGate() if on_ready is not None else None
+    try:
+        master, slave = os.openpty() if os.isatty(0) else (-1, -1)
+    except BaseException:
+        if gate is not None:
+            gate.close()
+        raise
     if master >= 0:
         _copy_terminal_size(0, master)
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, _RELAY_SIGNALS)
@@ -207,23 +224,37 @@ def run_foreground(
         if pid == 0:
             try:
                 os.setsid()
-                _close_fds_above((master, slave))
+                gate_fds = gate.child_end() if gate is not None else ()
+                _close_fds_above((master, slave, *gate_fds))
                 check_syscall(libc_prctl(PR_SET_DUMPABLE, 0), "prctl")
                 if enter_pid_namespace is not None:
                     enter_pid_namespace()
                     inner_pid = os.fork()
                     if inner_pid:
+                        if gate is not None:
+                            gate.close_child_end()
                         _close_pty(master, slave)
                         os._exit(_wait_for_child_with_signals(inner_pid, supervised=True, restore_sigmask=mask))
                     os.setsid()
-                _supervise(launch, master, slave, mask, timeout)
+                _supervise(launch, master, slave, mask, timeout, gate)
             except BaseException as exc:
                 _report_guest_launch_failure(exc)
             os._exit(127)
 
         if master >= 0:
             os.close(slave)
+        if gate is not None and on_ready is not None:
+            try:
+                gate.commit(on_ready)
+            except BaseException:
+                if master >= 0:
+                    os.close(master)
+                reap_cancelled_launch(pid)
+                raise
+        if master >= 0:
             return _pty_relay(master, pid, escalate=escalate, supervised=True, restore_sigmask=mask)
         return _wait_for_child_with_signals(pid, escalate=escalate, supervised=True, restore_sigmask=mask)
     finally:
+        if gate is not None:
+            gate.close()
         signal.pthread_sigmask(signal.SIG_SETMASK, mask)

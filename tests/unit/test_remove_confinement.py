@@ -32,10 +32,7 @@ def store(request, tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "CONTAINERS_DIR", str(runtime / "containers"))
     monkeypatch.setattr(paths, "RUNTIME_DIR", str(runtime))
     monkeypatch.setattr(remove, "ContainerLock", lambda *args, **kwargs: contextlib.nullcontext())
-    monkeypatch.setattr(remove.session, "get_active_chroot_pids", lambda name: [])
-    monkeypatch.setattr(remove.namespace, "get_live_holder", lambda name: None)
-    monkeypatch.setattr(remove.mount_manager, "unmount_all", Mock())
-    monkeypatch.setattr(remove.mount_manager, "get_active_mounts", lambda root, **kw: [])
+    monkeypatch.setattr(remove.session_stop, "stop", Mock())
     monkeypatch.setattr(progress, "progress_active", lambda: False)
     return SimpleNamespace(anchor=anchor, runtime=runtime, rootfs=rootfs, data=data, platform=request.param)
 
@@ -67,7 +64,7 @@ def test_remove_refuses_storage_links_before_deletion(store, tmp_path, monkeypat
     assert sentinel.read_text() == "KEEP"
     assert stat.S_IMODE(sentinel.stat().st_mode) == 0o400
     assert store.rootfs.is_dir()
-    remove.mount_manager.unmount_all.assert_not_called()
+    remove.session_stop.stop.assert_not_called()
 
 
 def test_remove_clears_both_trees_and_keeps_other_names(store):
@@ -194,21 +191,20 @@ def test_runtime_failure_keeps_container_and_allows_retry(store, monkeypatch, ca
 
 
 def test_missing_runtime_data_after_teardown_is_ordinary_absence(store, monkeypatch):
-    dirfd_fd = dirfd.opendir(str(store.runtime))
-    try:
-        dirfd.rmtree_at(dirfd_fd, "data")
-    finally:
-        os.close(dirfd_fd)
-    monkeypatch.setattr(remove.session, "reset", Mock())
-    monkeypatch.setattr(remove.session, "clear_mount_options", Mock())
+    def remove_data(*args, **kwargs):
+        dirfd_fd = dirfd.opendir(str(store.runtime))
+        try:
+            dirfd.rmtree_at(dirfd_fd, "data")
+        finally:
+            os.close(dirfd_fd)
+
+    monkeypatch.setattr(remove.session_stop, "stop", remove_data)
     run_remove()
     assert not store.rootfs.parent.exists()
 
 
 @pytest.mark.parametrize("point", ["runtime-open", "count", "callback"])
 def test_interruption_closes_pins_and_clears_active_progress(store, monkeypatch, point):
-    monkeypatch.setattr(remove.session, "reset", Mock())
-    monkeypatch.setattr(remove.session, "clear_mount_options", Mock())
     monkeypatch.setattr(progress, "progress_active", lambda: True)
     clear = Mock()
     monkeypatch.setattr(progress, "clear_bar", clear)
@@ -300,12 +296,11 @@ def test_runtime_parent_link_planted_after_teardown_is_refused(store, tmp_path, 
     (outside / "box/keep").write_text("KEEP")
     original = store.data.parent.with_name("old-data")
 
-    def mounts(rootfs, **kwargs):
+    def stop(*args, **kwargs):
         store.data.parent.rename(original)
         store.data.parent.symlink_to(outside, target_is_directory=True)
-        return []
 
-    monkeypatch.setattr(remove.mount_manager, "get_active_mounts", mounts)
+    monkeypatch.setattr(remove.session_stop, "stop", stop)
     with pytest.raises(ChrootDistroError, match="Cannot open runtime data"):
         run_remove()
     assert (store.rootfs / "kept").read_text() == "guest"

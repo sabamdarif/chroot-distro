@@ -1,5 +1,6 @@
 import errno
 import io
+import itertools
 import json
 import os
 import signal
@@ -40,7 +41,6 @@ def session_setup(tmp_path, monkeypatch):
     (rootfs / "bin" / "sh").touch(mode=0o755)
     monkeypatch.setattr(paths, "CONTAINERS_DIR", str(rootfs.parent.parent))
     monkeypatch.setattr(paths, "RUNTIME_DIR", str(tmp_path))
-    monkeypatch.setattr(paths, "SESSIONS_DIR", str(tmp_path / "sessions"))
     monkeypatch.setattr(paths, "IS_TERMUX", False)
     monkeypatch.setattr(login, "IS_TERMUX", False)
     monkeypatch.setattr(login, "detect_nvidia_gpu", Mock(return_value=False))
@@ -57,10 +57,23 @@ def session_setup(tmp_path, monkeypatch):
     monkeypatch.setattr(login.mount_manager, "unmount_all", Mock())
     monkeypatch.setattr(login.session, "get_active_chroot_pids", Mock(return_value=[]))
     monkeypatch.setattr(login, "_ensure_guest_arch_runnable", Mock())
-    monkeypatch.setattr(login, "_reap_session_processes", Mock(return_value=[]))
-    monkeypatch.setattr(login, "register_session", Mock(return_value=Mock()))
-    monkeypatch.setattr(login, "chroot_and_run", Mock(return_value=SimpleNamespace(returncode=0)))
-    monkeypatch.setattr(login, "enter_and_run_with_pty", Mock(return_value=0))
+    monkeypatch.setattr(login.session, "reap_chroot_processes", Mock(return_value=[]))
+    monkeypatch.setattr(login, "register_session", Mock(wraps=login.register_session))
+    foreground = Mock(return_value=SimpleNamespace(returncode=0))
+    namespaced = Mock(return_value=0)
+
+    def run_foreground(*args, on_ready, **kwargs):
+        on_ready(os.getpid())
+        return foreground.return_value
+
+    def run_namespaced(*args, on_ready, **kwargs):
+        on_ready(os.getpid())
+        return namespaced.return_value
+
+    foreground.side_effect = run_foreground
+    namespaced.side_effect = run_namespaced
+    monkeypatch.setattr(login, "chroot_and_run", foreground)
+    monkeypatch.setattr(login, "enter_and_run_with_pty", namespaced)
     args, unknown = build_parser().parse_known_args(["login", "demo", "--", "/bin/sh"])
     assert not unknown
     return login, args, tmp_path / "data" / "demo"
@@ -69,25 +82,20 @@ def session_setup(tmp_path, monkeypatch):
 def test_login_setup_and_teardown_pin_session_directory(session_setup, monkeypatch):
     login, args, data = session_setup
     calls = []
-
-    def guard(operation):
+    for operation in ("load_mount_state", "save_mount_state"):
         original = getattr(login.session, operation)
 
-        def checked(*args, **kwargs):
-            fd = kwargs.get("state_fd")
-            assert fd is not None
+        def checked(name, fd, *args, original=original, operation=operation):
             assert os.path.samestat(os.fstat(fd), data.stat())
-            calls.append((operation, fd))
-            return original(*args, **kwargs)
+            calls.append(operation)
+            return original(name, fd, *args)
 
         monkeypatch.setattr(login.session, operation, checked)
-
-    for operation in ("increment", "decrement", "save_mount_options", "clear_mount_options"):
-        guard(operation)
     login._command_login_inner_once("demo", args)
-    assert [operation for operation, _ in calls] == ["increment", "save_mount_options", "decrement", "clear_mount_options"]
-    assert calls[0][1] == calls[1][1]
-    assert calls[2][1] == calls[3][1]
+    assert calls == [
+        "load_mount_state", "save_mount_state", "save_mount_state",
+        "load_mount_state", "save_mount_state",
+    ]
 
 
 @pytest.mark.parametrize("namespaced", [False, True])
@@ -113,22 +121,15 @@ def test_first_session_prepares_image_volume_before_mounts(session_setup, monkey
     if is_run:
         args._run_inner = ["/bin/sh"]
 
-    cleanup_state = []
-
-    def unmount(rootfs, *, holder):
-        cleanup_state.append((volume.exists(), (data / "sessions").read_text(), holder))
-
     def mounted(*args, **kwargs):
         assert volume.is_dir()
         return []
 
-    login.mount_manager.unmount_all.side_effect = unmount
     login.mount_manager.ensure_rootfs_exec.side_effect = mounted
     login.isolation.apply_bind_mounts.side_effect = mounted
     login.isolation.apply_special_mounts.side_effect = mounted
     login._command_login_inner_once("demo", args)
 
-    assert cleanup_state[0] == (False, "1", holder)
     assert volume.is_dir()
     login.isolation.apply_bind_mounts.assert_called_once()
     login.isolation.apply_special_mounts.assert_called_once()
@@ -265,6 +266,8 @@ def test_first_session_refreshes_dns_after_stale_mount_cleanup(session_setup, mo
     fd_seen = []
     monkeypatch.setattr(dirfd, "_mount_id", lambda fd: 1)
 
+    login.mount_manager.get_active_mounts.side_effect = itertools.chain([[str(root / "proc")]], itertools.repeat([]))
+
     def refresh(rootfs, *, root_fd, same_mount):
         login.mount_manager.unmount_all.assert_called_once_with(str(root), holder=None)
         login.mount_manager.ensure_rootfs_exec.assert_not_called()
@@ -282,61 +285,112 @@ def test_first_session_refreshes_dns_after_stale_mount_cleanup(session_setup, mo
         login.isolation.apply_bind_mounts.assert_not_called()
     else:
         login._command_login_inner_once("demo", args)
-    assert (data / "sessions").read_text() == "0"
+    with login.session.lock("demo") as fd:
+        assert login.session.load_mount_state("demo", fd) is None
     assert not (data / "isolation.mode").exists()
     assert len(fd_seen) == 1
     with pytest.raises(OSError, match="Bad file descriptor"):
         os.fstat(fd_seen[0])
 
 
+def make_live_peer(login, *, holder=None, options=None):
+    config = {
+        "shared_display": False, "shared_home": False, "shared_tmp": False,
+        "use_namespaces": holder is not None, "isolated": False, "minimal": False, "host_dev": False,
+        "custom_binds": [], "custom_env": {}, **(options or {}),
+    }
+    generation = "a" * 32
+    with login.session.lock("demo") as fd:
+        login.session.save_mount_state("demo", fd, login.session.MountState(
+            generation, holder.record.generation if holder and holder.record else None, config,
+        ))
+        return login.register_session(
+            container="demo", state_fd=fd, generation=generation, pid=os.getpid(),
+            kind="login", command_argv=["/bin/sh"], user="root",
+        )
+
+
 def test_joining_session_preserves_live_session(session_setup, monkeypatch):
-    login, args, data = session_setup
-    data.mkdir(parents=True)
-    (data / "sessions").write_text("1")
-    login.session.get_active_chroot_pids.return_value = [1234]
+    login, args, _ = session_setup
     login.namespace.should_use_namespaces.return_value = True
-    holder = SimpleNamespace(pid=1234, record=None, ns_flags=0, _live_ns_flags=lambda: 0)
+    holder = SimpleNamespace(
+        pid=1234, record=SimpleNamespace(generation="1" * 32, maximum=False),
+        ns_flags=0, _live_ns_flags=lambda: 0,
+    )
     monkeypatch.setattr(login.namespace, "get_live_holder", Mock(return_value=holder))
     monkeypatch.setattr(login.namespace, "release_holder", Mock())
     monkeypatch.setattr(login, "_prepare_guest_directories", Mock())
-    login._command_login_inner_once("demo", args)
-    assert (data / "sessions").read_text() == "1"
-    assert (data / "mount_opts.json").exists()
-    login.enter_and_run_with_pty.assert_called_once()
-    login.mount_manager.unmount_all.assert_not_called()
-    login.namespace.release_holder.assert_not_called()
-    login._prepare_guest_directories.assert_not_called()
+    peer = make_live_peer(login, holder=holder)
+    try:
+        login._command_login_inner_once("demo", args)
+        with login.session.lock("demo") as fd:
+            assert len(login.session.live_sessions("demo", fd, login.session.load_mount_state("demo", fd))) == 1
+        login.enter_and_run_with_pty.assert_called_once()
+        login.mount_manager.unmount_all.assert_not_called()
+        login.namespace.release_holder.assert_not_called()
+        login._prepare_guest_directories.assert_not_called()
+    finally:
+        peer.close()
 
 
-def test_starting_peer_reserves_mounts_before_guest_entry(session_setup, monkeypatch):
-    from chroot_distro.helpers.session_registry import register_session
+def test_starting_peer_publishes_reservation_before_guest_entry(session_setup):
+    login, args, _ = session_setup
+    peer = make_live_peer(login)
 
-    login, args, data = session_setup
-    data.mkdir(parents=True)
-    (data / "sessions").write_text("1")
-    peer = register_session(container="demo", kind="login", command_argv=["/bin/sh"], user="root")
-    assert peer is not None
-
-    def run_guest(*args, **kwargs):
-        assert (data / "sessions").read_text() == "2"
+    def run_guest(*args, on_ready, **kwargs):
+        on_ready(os.getpid())
+        with login.session.lock("demo") as fd:
+            assert len(login.session.live_sessions("demo", fd, login.session.load_mount_state("demo", fd))) == 2
         return SimpleNamespace(returncode=0)
 
     login.chroot_and_run.side_effect = run_guest
     try:
         login._command_login_inner_once("demo", args)
-        assert (data / "sessions").read_text() == "1"
+        with login.session.lock("demo") as fd:
+            assert len(login.session.live_sessions("demo", fd, login.session.load_mount_state("demo", fd))) == 1
         login.mount_manager.unmount_all.assert_not_called()
-        login._reap_session_processes.assert_not_called()
+        login.session.reap_chroot_processes.assert_not_called()
     finally:
         peer.close()
 
 
+@pytest.mark.parametrize("retained", [False, True])
+def test_foreground_exit_respects_detached_retention(session_setup, retained):
+    from dataclasses import replace
+
+    login, _, _ = session_setup
+    handle = make_live_peer(login)
+    with login.session.lock("demo") as fd:
+        previous = login.session.load_mount_state("demo", fd)
+        login.session.save_mount_state("demo", fd, replace(previous, retain_detached=retained))
+    login._exit_teardown("demo", login.container_rootfs("demo"), handle)
+    assert login.session.reap_chroot_processes.called is not retained
+    assert login.mount_manager.unmount_all.called is not retained
+    with login.session.lock("demo") as fd:
+        assert bool(login.session.load_mount_state("demo", fd)) is retained
+
+
+def test_delayed_foreground_exit_cannot_touch_new_host_generation(session_setup):
+    from dataclasses import replace
+
+    login, _, _ = session_setup
+    handle = make_live_peer(login)
+    with login.session.lock("demo") as fd:
+        before = login.session.load_mount_state("demo", fd)
+        login.session.reset("demo", state_fd=fd)
+        current = replace(before, generation="b" * 32)
+        login.session.save_mount_state("demo", fd, current)
+    login._exit_teardown("demo", login.container_rootfs("demo"), handle)
+    login.session.reap_chroot_processes.assert_not_called()
+    login.mount_manager.unmount_all.assert_not_called()
+    with login.session.lock("demo") as fd:
+        assert login.session.load_mount_state("demo", fd) == current
+
+
 def test_join_persists_only_successful_binds_without_covering_live_children(session_setup, tmp_path):
-    login, args, data = session_setup
+    login, args, _ = session_setup
     root = Path(login.container_rootfs("demo"))
-    data.mkdir(parents=True)
-    (data / "sessions").write_text("1")
-    login.session.get_active_chroot_pids.return_value = [123]
+    peer = make_live_peer(login, options={"custom_env": {"FROM_PEER": "verified"}})
     login.mount_manager.get_active_mounts.return_value = [str(root / "parent" / "child")]
     args.bind = [f"{tmp_path}:/parent", f"{tmp_path}:/new:ro", f"{tmp_path}:/skipped:ro"]
 
@@ -347,42 +401,45 @@ def test_join_persists_only_successful_binds_without_covering_live_children(sess
         return [dst] if dst == str(root / "new") else []
 
     login.isolation.apply_bind_mounts.side_effect = mount
-    login._command_login_inner_once("demo", args)
+    try:
+        login._command_login_inner_once("demo", args)
+        with login.session.lock("demo") as fd:
+            state = login.session.load_mount_state("demo", fd)
+        assert state.options["custom_binds"] == [f"{tmp_path}:/new:ro"]
+        assert login.chroot_and_run.call_args.kwargs["env"]["FROM_PEER"] == "verified"
+        login.mount_manager.unmount_all.assert_not_called()
+    finally:
+        peer.close()
 
-    state = json.loads((data / "mount_opts.json").read_text())
-    assert state["custom_binds"] == [f"{tmp_path}:/new:ro"]
-    login.mount_manager.unmount_all.assert_not_called()
 
-
-def test_registration_failure_unwinds_first_session_before_launch(session_setup):
+def test_registration_failure_unwinds_first_session_before_exec(session_setup):
     from chroot_distro.exceptions import ChrootDistroError
 
-    login, args, data = session_setup
-    login.register_session.return_value = None
+    login, args, _ = session_setup
+    login.register_session.side_effect = ChrootDistroError("cannot reserve the mounts")
     with pytest.raises(ChrootDistroError, match="reserve the mounts"):
         login._command_login_inner_once("demo", args)
-    assert (data / "sessions").read_text() == "0"
-    assert not (data / "mount_opts.json").exists()
-    assert login.mount_manager.unmount_all.call_count == 2
-    login.chroot_and_run.assert_not_called()
+    with login.session.lock("demo") as fd:
+        assert login.session.load_mount_state("demo", fd) is None
+    login.mount_manager.unmount_all.assert_called_once()
+    login.chroot_and_run.assert_called_once()
 
 
 @pytest.mark.parametrize("namespaced", [False, True])
 @pytest.mark.parametrize("interrupted", [False, True])
-def test_state_publication_failure_cleans_session_without_fallback(
-    session_setup, monkeypatch, namespaced, interrupted
+def test_state_publication_failure_retains_pending_state_if_cleanup_fails(
+    session_setup, monkeypatch, namespaced, interrupted,
 ):
     from chroot_distro.exceptions import ChrootDistroError
 
-    login, args, data = session_setup
+    login, args, _ = session_setup
     error = KeyboardInterrupt() if interrupted else ChrootDistroError("unsafe state")
     login.namespace.should_use_namespaces.return_value = namespaced
     holder = SimpleNamespace(pid=1234)
-    acquire = Mock(return_value=holder)
     release = Mock(side_effect=ChrootDistroError("cleanup refused"))
-    clear = Mock(side_effect=ChrootDistroError("clear refused"))
+    clear = Mock(side_effect=ChrootDistroError("cleanup refused"))
     fallback = Mock(return_value=True)
-    monkeypatch.setattr(login.namespace, "acquire_holder", acquire)
+    monkeypatch.setattr(login.namespace, "acquire_holder", Mock(return_value=holder))
     monkeypatch.setattr(login.namespace, "release_holder", release)
     monkeypatch.setattr(login.namespace, "clear_isolation_mode", clear)
     monkeypatch.setattr(login, "_can_fall_back_to_old_isolated", fallback)
@@ -390,12 +447,13 @@ def test_state_publication_failure_cleans_session_without_fallback(
         monkeypatch.setattr(login.isolation, "finalize_holder", Mock(side_effect=error))
     else:
         monkeypatch.setattr(login.namespace, "write_isolation_mode", Mock(side_effect=error))
-    with pytest.raises(type(error)) as exc:
+    with pytest.raises(ChrootDistroError, match="cleanup refused") as exc:
         login._command_login_inner_once("demo", args)
-    assert exc.value is error
-    assert (data / "sessions").read_text() == "0"
+    assert exc.value.__context__ is error
+    with login.session.lock("demo") as fd:
+        assert login.session.load_mount_state("demo", fd).pending
     if namespaced:
-        release.assert_called_once_with("demo", ANY, state_fd=ANY)
+        release.assert_called_once_with("demo", holder, state_fd=ANY)
         clear.assert_not_called()
     else:
         release.assert_not_called()
@@ -403,21 +461,22 @@ def test_state_publication_failure_cleans_session_without_fallback(
     fallback.assert_not_called()
 
 
-def test_unsafe_holder_join_undoes_only_new_session(session_setup, monkeypatch):
+def test_unsafe_holder_join_preserves_live_peer(session_setup, monkeypatch):
     from chroot_distro.exceptions import ChrootDistroError
 
-    login, args, data = session_setup
-    data.mkdir(parents=True)
-    (data / "sessions").write_text("1")
-    login.session.get_active_chroot_pids.return_value = [1234]
-    login.namespace.should_use_namespaces.return_value = True
+    login, args, _ = session_setup
+    peer = make_live_peer(login)
     error = ChrootDistroError("unsafe holder flags")
     monkeypatch.setattr(login.namespace, "get_live_holder", Mock(side_effect=error))
-    with pytest.raises(ChrootDistroError) as exc:
-        login._command_login_inner_once("demo", args)
-    assert exc.value is error
-    assert (data / "sessions").read_text() == "1"
-    login.mount_manager.unmount_all.assert_not_called()
+    try:
+        with pytest.raises(ChrootDistroError) as exc:
+            login._command_login_inner_once("demo", args)
+        assert exc.value is error
+        with login.session.lock("demo") as fd:
+            assert len(login.session.live_sessions("demo", fd, login.session.load_mount_state("demo", fd))) == 1
+        login.mount_manager.unmount_all.assert_not_called()
+    finally:
+        peer.close()
 
 
 @pytest.mark.parametrize(("command", "joining"), [("login", False), ("login", True), ("run", True)])
@@ -429,28 +488,24 @@ def test_parked_holder_forwards_no_new_privs(session_setup, monkeypatch, command
     login, _, data = session_setup
     holder = SimpleNamespace(pid=1234, record=None, ns_flags=0, _live_ns_flags=Mock(return_value=0))
     acquire = Mock(return_value=holder)
-    reuse = Mock(return_value=holder)
+    reuse = Mock(return_value=holder if joining else None)
     login.namespace.should_use_namespaces.return_value = True
     monkeypatch.setattr(login.namespace, "acquire_holder", acquire)
     monkeypatch.setattr(login.namespace, "get_live_holder", reuse)
     monkeypatch.setattr(login.namespace, "release_holder", Mock())
     monkeypatch.setattr(login.isolation, "finalize_holder", Mock())
     monkeypatch.setattr(login, "detect_nvidia_gpu", Mock(return_value=False))
-    login._reap_session_processes.return_value = []
-    if joining:
-        data.mkdir(parents=True)
-        (data / "sessions").write_text("1")
-        login.session.get_active_chroot_pids.return_value = [holder.pid]
+    peer = make_live_peer(login, holder=holder) if joining else None
 
-    def enter_guest(pid, flags, argv, *, setup, **kwargs):
+    def enter_guest(pid, flags, argv, *, setup, on_ready, **kwargs):
         assert pid == holder.pid
         setup()
+        on_ready(os.getpid())
         return 0
 
     enter_chroot = Mock()
     monkeypatch.setattr(login, "enter_chroot", enter_chroot)
     monkeypatch.setattr(login, "enter_and_run_with_pty", enter_guest)
-    monkeypatch.setattr(login, "register_session", Mock())
     monkeypatch.setattr(cli, "_ensure_root_user", Mock())
     monkeypatch.setattr(login, "ContainerLock", Mock(side_effect=lambda *args, **kwargs: nullcontext()))
     monkeypatch.setattr(run, "ContainerLock", login.ContainerLock)
@@ -467,10 +522,13 @@ def test_parked_holder_forwards_no_new_privs(session_setup, monkeypatch, command
     cli.main()
 
     assert acquire.call_count == (0 if joining else 1)
-    assert reuse.call_count == (1 if joining else 0)
+    assert reuse.call_count >= 1
     enter_chroot.assert_called_once()
     assert enter_chroot.call_args.kwargs.get("no_new_privs", False) is requested
-    assert (data / "sessions").read_text() == ("1" if joining else "0")
+    with login.session.lock("demo") as fd:
+        assert bool(login.session.load_mount_state("demo", fd)) is joining
+    if peer is not None:
+        peer.close()
 
 
 @pytest.mark.parametrize("command", ["login", "run"])
@@ -482,7 +540,7 @@ def test_cli_reports_pty_stdout_failure_after_session_teardown(session_setup, mo
     manifest = paths.container_manifest("demo")
     with open(manifest, "w") as fh:
         json.dump({"image_config": {"config": {"Cmd": ["/bin/sh"]}}}, fh)
-    handle = Mock()
+    handle = SimpleNamespace(close=Mock())
     release_lock = Mock()
 
     @contextmanager
@@ -490,8 +548,8 @@ def test_cli_reports_pty_stdout_failure_after_session_teardown(session_setup, mo
         try:
             yield
         finally:
-            assert (data / "sessions").read_text() == "0"
-            assert not (data / "mount_opts.json").exists()
+            with login.session.lock("demo") as fd:
+                assert login.session.load_mount_state("demo", fd) is None
             handle.close.assert_called_once_with()
             release_lock()
 
@@ -504,9 +562,20 @@ def test_cli_reports_pty_stdout_failure_after_session_teardown(session_setup, mo
     monkeypatch.setattr("sys.__stdout__", None if error == errno.EBADF else Mock(fileno=Mock(return_value=1)))
     monkeypatch.setattr(cli, "_ensure_root_user", Mock())
     monkeypatch.setattr(login, "ContainerLock", container_lock)
-    login._reap_session_processes.return_value = []
-    monkeypatch.setattr(login, "register_session", Mock(return_value=handle))
-    monkeypatch.setattr(login, "chroot_and_run", Mock(side_effect=PtyOutputError(error, os.strerror(error))))
+    real_register = login.register_session
+
+    def register(**kwargs):
+        actual = real_register(**kwargs)
+        handle.generation = actual.generation
+        handle.close.side_effect = actual.close
+        return handle
+
+    def run_guest(*args, on_ready, **kwargs):
+        on_ready(os.getpid())
+        raise PtyOutputError(error, os.strerror(error))
+
+    monkeypatch.setattr(login, "register_session", register)
+    monkeypatch.setattr(login, "chroot_and_run", Mock(side_effect=run_guest))
     arguments = ["chroot-distro", command, "demo"]
     if command == "login":
         arguments.extend(["--", "/bin/sh"])
@@ -517,7 +586,7 @@ def test_cli_reports_pty_stdout_failure_after_session_teardown(session_setup, mo
     assert exc.value.code == 1
     release_lock.assert_called_once_with()
     login.chroot_and_run.assert_called_once()
-    assert login.mount_manager.unmount_all.call_count == 2
+    login.mount_manager.unmount_all.assert_called_once()
     stderr = capsys.readouterr().err
     if error == errno.ENOSPC:
         assert "could not forward guest output to stdout" in stderr
@@ -1953,15 +2022,17 @@ def test_inherited_env_entries_skips_bad_keys_and_types():
     assert inherited_env_entries(["FOO=bar"]) == []
 
 
-def test_live_mount_options_requires_a_live_session(monkeypatch):
-    from chroot_distro.helpers import session as session_mod
+def test_legacy_running_session_cannot_supply_unauthenticated_mount_options(session_setup):
+    from chroot_distro.exceptions import ChrootDistroError
 
-    monkeypatch.setattr(session_mod, "load_mount_options", lambda name: {"shared_home": True})
-    monkeypatch.setattr(session_mod, "get_active_chroot_pids", lambda name: [])
-    assert session_mod.live_mount_options("box") is None
-
-    monkeypatch.setattr(session_mod, "get_active_chroot_pids", lambda name: [123])
-    assert session_mod.live_mount_options("box") == {"shared_home": True}
+    login, args, data = session_setup
+    data.mkdir(parents=True)
+    (data / "mount_opts.json").write_text(json.dumps({"custom_env": {"BAD": "forged"}, "shared_home": True}))
+    login.session.get_active_chroot_pids.return_value = [123]
+    with pytest.raises(ChrootDistroError, match="untracked guest processes"):
+        login._command_login_inner_once("demo", args)
+    login.chroot_and_run.assert_not_called()
+    login.mount_manager.unmount_all.assert_not_called()
 
 
 def test_special_mounts_skips_binfmt_under_a_user_namespace():
@@ -2109,78 +2180,6 @@ def test_read_manifest_arch_ignores_a_field_of_another_type(tmp_path):
     assert read_manifest_arch(str(tmp_path)) == ""
 
 
-# ── session process sweep (kill-on-exit) ────────────────────────────────
-class _FakeTime:
-    """Stand-in for login's ``time as _time``: sleeps advance the clock."""
-
-    def __init__(self):
-        self.now = 0.0
-
-    def monotonic(self):
-        return self.now
-
-    def sleep(self, seconds):
-        self.now += seconds
-
-
-def test_reap_session_processes_sigterms_and_spares_exiting_pids(monkeypatch, tmp_path):
-    import chroot_distro.commands.login as login_mod
-
-    killed = []
-    seq = {"n": 0}
-
-    def fake_pids(name):
-        seq["n"] += 1
-        return [111, 222] if seq["n"] == 1 else []
-
-    monkeypatch.setattr(login_mod.session, "get_active_chroot_pids", fake_pids)
-    monkeypatch.setattr(login_mod, "open_container_rootfs", lambda name: os.open(tmp_path, os.O_DIRECTORY))
-    monkeypatch.setattr(login_mod, "_signal_rootfs_process", lambda pid, sig, root: killed.append((pid, sig)))
-    monkeypatch.setattr(login_mod, "_time", _FakeTime())
-
-    login_mod._reap_session_processes("debian")
-
-    assert killed == [(111, signal.SIGTERM), (222, signal.SIGTERM)]
-
-
-def test_reap_session_processes_sigkills_survivors(monkeypatch, tmp_path):
-    import chroot_distro.commands.login as login_mod
-
-    killed = []
-    monkeypatch.setattr(login_mod.session, "get_active_chroot_pids", lambda name: [333])
-    monkeypatch.setattr(login_mod, "open_container_rootfs", lambda name: os.open(tmp_path, os.O_DIRECTORY))
-    monkeypatch.setattr(login_mod, "_signal_rootfs_process", lambda pid, sig, root: killed.append((pid, sig)))
-    monkeypatch.setattr(login_mod, "_time", _FakeTime())
-
-    login_mod._reap_session_processes("debian")
-
-    assert killed == [(333, signal.SIGTERM), (333, signal.SIGKILL)]
-
-
-def test_reap_session_processes_excludes_pid_and_skips_when_empty(monkeypatch, tmp_path):
-    import chroot_distro.commands.login as login_mod
-
-    killed = []
-    seq = {"n": 0}
-
-    def fake_pids(name):
-        seq["n"] += 1
-        return [111, 222] if seq["n"] == 1 else []
-
-    monkeypatch.setattr(login_mod.session, "get_active_chroot_pids", fake_pids)
-    monkeypatch.setattr(login_mod, "open_container_rootfs", lambda name: os.open(tmp_path, os.O_DIRECTORY))
-    monkeypatch.setattr(login_mod, "_signal_rootfs_process", lambda pid, sig, root: killed.append((pid, sig)))
-    monkeypatch.setattr(login_mod, "_time", _FakeTime())
-
-    # The holder pid stays out of the sweep: it must survive the unmount.
-    login_mod._reap_session_processes("debian", exclude_pid=111)
-    assert killed == [(222, signal.SIGTERM)]
-
-    killed.clear()
-    login_mod._reap_session_processes("debian")
-    assert killed == []
-
-
 @pytest.mark.parametrize("bad_env", [5, "A=B", ["=value"], [5], ["A=broken\x00"]])
 def test_login_rejects_malformed_environment_before_setup(session_setup, bad_env):
     from chroot_distro.exceptions import ChrootDistroError
@@ -2283,23 +2282,6 @@ def test_first_namespaced_run_joins_the_parked_holder(session_setup, monkeypatch
     assert acquire.call_args.kwargs == {"rootfs": None, "state_fd": ANY, "target_rootfs": login.container_rootfs("demo")}
     assert login.enter_and_run_with_pty.call_args.args == (1234, login.namespace.CLONE_NEWPID, args._run_inner)
     login.chroot_and_run.assert_not_called()
-
-
-@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="requires procfs")
-@pytest.mark.parametrize("matching", [True, False])
-def test_signal_rootfs_process_checks_identity_through_proc_descriptor(monkeypatch, tmp_path, matching):
-    from chroot_distro.commands import login
-
-    seen = []
-
-    def send(fd, signum):
-        seen.append(signum)
-        assert os.path.samestat(os.stat("root", dir_fd=fd), os.stat("/"))
-
-    monkeypatch.setattr(signal, "pidfd_send_signal", send, raising=False)
-    monkeypatch.setattr(os, "kill", lambda *args: pytest.fail("signal used a numeric PID"))
-    login._signal_rootfs_process(os.getpid(), signal.SIGTERM, os.stat("/" if matching else tmp_path))
-    assert seen == ([signal.SIGTERM] if matching else [])
 
 
 def test_minimal_refuses_environment_maximum_isolation_before_setup(session_setup, monkeypatch):

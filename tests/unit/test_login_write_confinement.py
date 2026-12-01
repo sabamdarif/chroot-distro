@@ -159,14 +159,19 @@ def test_passwd_alignment_requires_a_named_record(account_files, user_spec):
 def test_root_account_repair_and_identity_refresh_hold_session_lock(container_store, account_files, monkeypatch):
     account_files.write_text("root:x:10328:10328::/root:/bin/sh\n")
     user = login._resolve_login_user("box", "root")
+    from chroot_distro.helpers import holder_state
+
     update = login.set_passwd_uid_gid
     resolve = login._resolve_login_user
 
     def check_lock(operation):
         def checked(*args, **kwargs):
-            with open(os.path.join(paths.container_data_dir("box"), "sessions.lock"), "rb") as contender:
+            contender = holder_state.open_lock(paths.RUNTIME_DIR, "lifecycle", "box")
+            try:
                 with pytest.raises(BlockingIOError):
-                    fcntl.flock(contender.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(contender)
             return operation(*args, **kwargs)
 
         return checked

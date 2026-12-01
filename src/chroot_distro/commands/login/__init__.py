@@ -14,28 +14,16 @@ depends on those answers; only then is the namespace and mount state built.
 `bindings.get_bindings` names the mounts and `helpers/isolation.py` applies them,
 so nothing here decides what a mount is.
 
-The session counter is the coordination mechanism. The first session acquires
-the holder and clears stale mounts, then refreshes resolv.conf and creates image
-volume directories before applying new mounts. Hostname, DNS and profile edits
-require a pinned directory on the installed rootfs mount. A later session joins
-what is already there. The setup lock covers reading mount options, applying mounts
-and registering a live reservation before the guest starts. Teardown uses the same
-lock and closes the reservation before decrementing. Storage failures stop setup
-after cleanup. Reaching
-zero sweeps the container's leftover processes (a GUI session outlives its
-shell), unmounts, releases the holder and clears the isolation mode; processes
-the sweep cannot stop leave everything mounted for `kill` rather than unmounting
-over them. `--detach` is the other exception and leaves the count standing: the
-container stays mounted until `kill` or `unmount`.
+The lifecycle lock protects mount setup, session publication and teardown.
+The guest waits after chroot until the host publishes its reservation and mounts.
+A later session may adopt the protected options of that same mount generation.
+The last foreground exit sweeps remaining guests and unmounts. A detached
+command leaves its mounts available after it exits, until stop or the next
+launch with no guests left. Failed teardown leaves a record for retry.
 
-Joining is a union, not a fresh setup. `session.live_mount_options` says what the
-container is running with, and this file adopts it (the `--shared-*` flags, the
-`--bind` specs and the recorded `--env`) before deriving anything from the flags,
-because `--shared-display` picks the display environment and the X11 cookie and
-`--shared-home` aligns the guest passwd. What this session adds on top is then
-mounted into the live container, but only the targets it lacks: an existing mount
-cannot be re-made, and the special mounts (`/proc`, devpts, the cgroup set) are
-already up. The new session must use the live session's isolation mode.
+A join adds missing mounts to the live session's existing set. The recorded
+sharing flags, binds and environment are adopted before resolving guest
+settings. The join must use the same isolation mode.
 
 Account alignment pins the installed rootfs and serializes passwd edits and
 identity refreshes under the session lock. Numeric selectors keep their IDs.
@@ -58,7 +46,7 @@ no-new-privileges flag also applies when a command joins a holder.
 
 Detached output uses a validated append descriptor under pinned runtime storage.
 Startup failures close resources before the shared teardown; after a successful
-fork, parent cleanup and diagnostics must leave the child's session standing.
+start, diagnostics leave the child's reservation in place.
 
 Foreground PTY output failures reach dispatch after session teardown and lock release.
 """
@@ -68,11 +56,12 @@ import errno
 import logging
 import os
 import shlex
-import signal as _signal
+import signal
 import stat
 import sys
-import time as _time
-from collections.abc import Iterator
+import uuid
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, replace
 
 import chroot_distro.helpers.mount_manager as mount_manager
 import chroot_distro.helpers.namespace as namespace
@@ -121,14 +110,14 @@ from chroot_distro.constants import (
     TERMUX_PREFIX,
 )
 from chroot_distro.exceptions import ChrootDistroError, MountError, MountRollbackError
-from chroot_distro.helpers import isolation
+from chroot_distro.helpers import isolation, session_stop
 from chroot_distro.helpers.android import termux_home_owner_ids
 from chroot_distro.helpers.display import (
     resolve_display_env,
     resolve_display_socket_binds,
 )
 from chroot_distro.helpers.isolation import resolve_isolated, safe_hostname
-from chroot_distro.helpers.namespace import NamespaceError
+from chroot_distro.helpers.namespace import NamespaceError, NamespaceHolder
 from chroot_distro.helpers.nvidia import (
     WSL_LIB_ROOT,
     detect_nvidia_gpu,
@@ -137,7 +126,7 @@ from chroot_distro.helpers.nvidia import (
     setup_ldconfig_for_wsl,
 )
 from chroot_distro.helpers.rootfs import ensure_hosts_entry, write_resolv_conf
-from chroot_distro.helpers.session_registry import register_session
+from chroot_distro.helpers.session_registry import SessionHandle, register_session, storage_identity
 from chroot_distro.helpers.tar_extract import safe_resolve_parts_at
 from chroot_distro.helpers.x11 import (
     guest_can_read_auth,
@@ -158,7 +147,13 @@ from chroot_distro.paths import (
 )
 from chroot_distro.syscalls._constants import CLONE_NEWUSER
 from chroot_distro.syscalls.capabilities import mkdir_as
-from chroot_distro.syscalls.chroot import PtyOutputError, chroot_and_run, enter_chroot, spawn_detached
+from chroot_distro.syscalls.chroot import (
+    DetachedLaunchError,
+    PtyOutputError,
+    chroot_and_run,
+    enter_chroot,
+    spawn_detached,
+)
 from chroot_distro.syscalls.nsenter import enter_and_run_with_pty
 
 log = logging.getLogger(__name__)
@@ -168,109 +163,42 @@ log = logging.getLogger(__name__)
 _safe_hostname = safe_hostname
 
 
-# Grace periods of the exit sweep, matching kill.py's escalation.
-_REAP_TERM_GRACE_SECS = 1.0
-_REAP_KILL_WAIT_SECS = 2.0
+@dataclass
+class _PreparedLogin:
+    config: ChrootConfig
+    env: dict[str, str]
+    holder: NamespaceHolder | None
+    has_userns: bool
+    mounts: session.MountState
+    previous_mounts: session.MountState | None
+    added: list[str]
+    user: str
+    isolated: bool
+    minimal: bool
 
 
-def _signal_rootfs_process(pid: int, signum: int, root_stat: os.stat_result) -> None:
-    send_signal = getattr(_signal, "pidfd_send_signal", None)
-    if send_signal is None:
-        return
-    proc_fd = os.open(f"/proc/{pid}", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        if os.path.samestat(root_stat, os.stat("root", dir_fd=proc_fd)):
-            send_signal(proc_fd, signum)
-    finally:
-        os.close(proc_fd)
-
-
-def _reap_session_processes(container_name: str, *, exclude_pid: int | None = None) -> list[int]:
-    """Stop any container processes still alive after the session ended.
-
-    proot-distro's --kill-on-exit behaviour: a GUI session (dbus-launch
-    startxfce4) leaves xfce4-session and the panel running after the login
-    shell, and a shell blocked on such a child never reads ``exit``, so the
-    foreground wait would hang forever. Once the foreground command is over
-    and this was the last session, SIGTERM what is left in the rootfs, give
-    it a grace period to exit cleanly, then SIGKILL the survivors and wait
-    for them to die, so the unmount that follows meets no busy mount.
-
-    Returns the PIDs that are still alive after all of that; the caller must
-    not unmount over them (a lazy MNT_DETACH under live processes is what
-    breaks host services the binds point at).
-
-    *exclude_pid* keeps one process out of the sweep: the maximum-isolation
-    holder chroots into the rootfs and must stay alive for the
-    holder-mediated unmount that follows.
-    """
-
-    def _sweep_pids() -> list[int]:
-        return [pid for pid in session.get_active_chroot_pids(container_name) if pid != exclude_pid]
-
-    pids = _sweep_pids()
-    if not pids:
-        return []
-    try:
-        root_fd = open_container_rootfs(container_name)
-    except OSError:
-        return pids
-
-    try:
-        root_stat = os.fstat(root_fd)
-        for signum, delay in (
-            (_signal.SIGTERM, _REAP_TERM_GRACE_SECS),
-            (_signal.SIGKILL, _REAP_KILL_WAIT_SECS),
-        ):
-            for pid in pids:
-                with contextlib.suppress(OSError):
-                    _signal_rootfs_process(pid, signum, root_stat)
-            deadline = _time.monotonic() + delay
-            while _time.monotonic() < deadline:
-                if not _sweep_pids():
-                    return []
-                _time.sleep(0.05)
-            pids = _sweep_pids()
-        return pids
-    finally:
-        os.close(root_fd)
-
-
-def _exit_teardown(container_name: str, rootfs: str, holder, sess_handle) -> None:
-    """An exit path's whole teardown: decrement, sweep, unmount, release.
-
-    Processes that survive even the sweep gate everything after them:
-    unmounting over live processes falls back to a lazy MNT_DETACH, which
-    leaves each bind attached under the running guest and breaks the host
-    services it points at. The container is instead left mounted, as
-    `--detach` leaves it, for `kill`, which owns the force ladder.
-    """
+def _exit_teardown(container_name: str, rootfs: str, handle: SessionHandle) -> None:
     with session.lock(container_name) as state_fd:
-        if sess_handle is not None:
-            sess_handle.close()
-        if not namespace.generation_matches(container_name, holder, state_fd=state_fd):
+        handle.close()
+        mounts = session.load_mount_state(container_name, state_fd)
+        if mounts is None or mounts.generation != handle.generation or mounts.pending:
             return
-        sess_count = session.decrement(container_name, state_fd=state_fd)
-        if sess_count != 0:
+        if session.live_sessions(container_name, state_fd, mounts):
             return
-        survivors = _reap_session_processes(
-            container_name,
-            exclude_pid=holder.pid if holder is not None else None,
+        if mounts.retain_detached:
+            return
+        holder = namespace.get_live_holder(container_name, state_fd=state_fd, target_rootfs=rootfs)
+        session_stop.mark_pending(container_name, state_fd, mounts)
+        survivors = session.reap_chroot_processes(
+            container_name, holder, signal.SIGTERM, 1.0, 2.0, state_fd=state_fd,
         )
         if survivors:
             warn(
-                f"Processes {survivors} are still running in container "
-                f"'{container_name}' and could not be stopped; leaving it "
-                f"mounted. Run '{PROGRAM_NAME} kill {container_name}' to "
-                "tear it down."
+                f"Processes {survivors} in container '{container_name}' survived SIGKILL. "
+                f"Run '{PROGRAM_NAME} kill {container_name}' to retry cleanup."
             )
             return
-        mount_manager.unmount_all(rootfs, holder=holder)
-        session.clear_mount_options(container_name, state_fd=state_fd)
-        if holder is not None:
-            namespace.release_holder(container_name, holder, state_fd=state_fd)
-        else:
-            namespace.clear_isolation_mode(container_name, state_fd=state_fd)
+        session_stop.finish_mount_cleanup(container_name, rootfs, state_fd, holder)
 
 
 def command_login(args) -> None:
@@ -760,7 +688,34 @@ def _open_setup_rootfs(container_name: str) -> Iterator[int | None]:
         os.close(root_fd)
 
 
-def _prepare_login(container_name: str, args, state_fd: int, manifest, image_config, image_env):
+def _rollback_start(
+    name: str,
+    rootfs: str,
+    state_fd: int,
+    holder: NamespaceHolder | None,
+    previous: session.MountState | None,
+    added: list[str],
+) -> None:
+    if previous is None:
+        session_stop.mark_pending(name, state_fd, session.load_mount_state(name, state_fd))
+        survivors = session.reap_chroot_processes(name, holder, signal.SIGTERM, 1.0, 2.0, state_fd=state_fd)
+        if survivors:
+            raise ChrootDistroError(f"Startup failed and processes {survivors} still need cleanup in '{name}'.")
+        session_stop.finish_mount_cleanup(name, rootfs, state_fd, holder)
+        return
+    try:
+        for target in reversed(added):
+            mount_manager.safe_unmount(target, holder=holder)
+        remaining = mount_manager.get_active_mounts(rootfs, holder=holder) if added else []
+        if {os.path.realpath(path) for path in added}.intersection(os.path.realpath(path) for path in remaining):
+            raise MountError(f"Some startup mounts in container '{name}' could not be rolled back.")
+        session.save_mount_state(name, state_fd, previous)
+    except BaseException:
+        session_stop.mark_pending(name, state_fd, previous)
+        raise
+
+
+def _prepare_login(container_name: str, args, state_fd: int, manifest, image_config, image_env) -> _PreparedLogin:
     isolated = resolve_isolated(args)
     minimal = getattr(args, "minimal", False)
     if minimal and isolated:
@@ -770,6 +725,27 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
     max_isolation = isolated and not getattr(args, "_disable_max_isolation", False)
 
     rootfs = container_rootfs(container_name)
+    mount_state = session.load_mount_state(container_name, state_fd)
+    if mount_state is not None and mount_state.pending:
+        raise ChrootDistroError(f"Container '{container_name}' needs cleanup. Run '{PROGRAM_NAME} unmount {container_name}'.")
+    live = session.live_sessions(container_name, state_fd, mount_state)
+    holder = namespace.get_live_holder(container_name, state_fd=state_fd, target_rootfs=rootfs)
+    holder_generation = holder.record.generation if holder is not None and holder.record is not None else None
+    if live:
+        if mount_state is None or mount_state.holder != holder_generation:
+            raise NamespaceError(f"The namespace holder changed for '{container_name}'. Unmount it before joining.")
+    else:
+        if session.get_active_chroot_pids(container_name, holder=holder):
+            raise ChrootDistroError(
+                f"Container '{container_name}' has untracked guest processes. "
+                f"Run '{PROGRAM_NAME} unmount {container_name}' before joining."
+            )
+        if mount_state is not None or holder is not None or mount_manager.get_active_mounts(rootfs, include_root=True):
+            session_stop.mark_pending(container_name, state_fd, mount_state)
+            session_stop.finish_mount_cleanup(container_name, rootfs, state_fd, holder)
+        mount_state, holder = None, None
+    generation = mount_state.generation if mount_state is not None else uuid.uuid4().hex
+    live_opts = mount_state.options if mount_state is not None else None
 
     dist_type = _detect_dist_type(rootfs)
     container_path = container_dir(container_name)
@@ -829,7 +805,6 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
     # the flags: --shared-display picks the display env and the X11 cookie and
     # --shared-home aligns the guest passwd, so a late adoption would leave the
     # session's own view out of step with the container's real mounts.
-    live_opts = session.live_mount_options(container_name, state_fd=state_fd)
     live_custom_binds = {}
     if live_opts is not None and not isolated and not minimal:
         shared_display = shared_display or bool(live_opts.get("shared_display"))
@@ -1093,8 +1068,6 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
         fallback_workdir=fallback_workdir,
     )
 
-    holder = None
-
     resolved_bind_options = {target: bindings._split_bind_spec(spec)[2] for target, spec in custom_binds.items()}
 
     if isolated:
@@ -1132,12 +1105,14 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
         crit_error(str(exc))
         sys.exit(1)
 
-    sess_count = session.increment(container_name, state_fd=state_fd)
     added: list[str] = []
     retained: set[str] = set()
-    handle = None
+    if mount_state is None:
+        session.save_mount_state(container_name, state_fd, session.MountState(generation, None, None, pending=True))
+    else:
+        session_stop.mark_pending(container_name, state_fd, mount_state)
     try:
-        if sess_count == 1:
+        if mount_state is None:
             if use_namespaces:
                 holder = namespace.acquire_holder(
                     container_name, rootfs=rootfs if max_isolation else None, state_fd=state_fd, target_rootfs=rootfs
@@ -1146,8 +1121,6 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
                 has_userns = bool(holder.ns_flags & CLONE_NEWUSER)
             else:
                 namespace.write_isolation_mode(container_name, namespace.ISOLATION_MODE_HOST, state_fd=state_fd)
-            with contextlib.suppress(MountError):
-                mount_manager.unmount_all(rootfs, holder=holder)
             with _open_setup_rootfs(container_name) as root_fd:
                 if root_fd is not None:
                     write_resolv_conf(rootfs, root_fd=root_fd, same_mount=True)
@@ -1187,18 +1160,17 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
                     bind_options=resolved_bind_options, best_effort_sources=optional_sources, host_dev=host_dev,
                 ))
         else:
-            stored = live_opts or session.load_mount_options(container_name, state_fd=state_fd) or {}
-            if (minimal and not stored) or (stored and (
+            stored = live_opts or {}
+            if (
                 max_isolation != bool(stored.get("isolated"))
                 or use_namespaces != bool(stored.get("use_namespaces"))
                 or minimal != bool(stored.get("minimal"))
-            )):
+            ):
                 raise NamespaceError(
                     f"Container '{container_name}' is running with a different isolation mode. "
                     f"Run '{PROGRAM_NAME} unmount {container_name}' first."
                 )
             if use_namespaces:
-                holder = namespace.get_live_holder(container_name, state_fd=state_fd, target_rootfs=rootfs)
                 if holder is None or (holder.record is not None and holder.record.maximum != max_isolation):
                     raise NamespaceError(
                         f"Container '{container_name}' has no compatible namespace holder. "
@@ -1232,48 +1204,27 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
                     added.append(dst)
                     raise
 
-        handle = register_session(
-            container=container_name,
-            kind="run" if run_inner is not None else "login",
-            command_argv=inner,
-            user=login_user,
-            isolated=isolated,
-            minimal=minimal,
-            detached=bool(getattr(args, "detach", False) and run_inner is not None),
-        )
-        if handle is None:
-            raise ChrootDistroError(f"Cannot reserve the mounts for container '{container_name}'.")
-        if sess_count == 1 and image_ports:
+        if mount_state is None and image_ports:
             log_info(f"Image declares exposed ports: {quote_path(', '.join(image_ports))}")
         current_opts["host_dev"] = host_dev
         saved = retained.union(added)
         current_opts["custom_binds"] = [spec for dst, spec in custom_binds.items() if dst in saved]
-        session.save_mount_options(container_name, current_opts, state_fd=state_fd)
     except BaseException as exc:
-        if handle is not None:
-            handle.close()
-        if sess_count == 1:
-            with contextlib.suppress(Exception):
-                mount_manager.unmount_all(rootfs, holder=holder)
-            if holder is not None:
-                with contextlib.suppress(Exception):
-                    namespace.release_holder(container_name, holder, state_fd=state_fd)
-            else:
-                with contextlib.suppress(Exception):
-                    namespace.clear_isolation_mode(container_name, state_fd=state_fd)
-        else:
-            for target in reversed(added):
-                with contextlib.suppress(Exception):
-                    mount_manager.safe_unmount(target, holder=holder)
-        with contextlib.suppress(Exception):
-            session.decrement(container_name, state_fd=state_fd)
-        if sess_count == 1 and isinstance(exc, NamespaceError):
+        _rollback_start(container_name, rootfs, state_fd, holder, mount_state, added)
+        if mount_state is None and isinstance(exc, NamespaceError):
             if _can_fall_back_to_old_isolated(max_isolation, args):
                 raise _MaxIsolationFallback(str(exc)) from exc
             crit_error(str(exc))
             sys.exit(1)
         raise
-    return chroot_config, child_env, holder, handle, has_userns
+    holder_generation = holder.record.generation if holder is not None and holder.record is not None else None
+    committed = session.MountState(
+        generation, holder_generation, current_opts,
+        retain_detached=mount_state.retain_detached if mount_state is not None else False,
+    )
+    return _PreparedLogin(
+        chroot_config, child_env, holder, has_userns, committed, mount_state, added, login_user, isolated, minimal,
+    )
 
 
 def _command_login_inner_once(container_name: str, args) -> None:
@@ -1283,144 +1234,171 @@ def _command_login_inner_once(container_name: str, args) -> None:
     loaded = getattr(args, "_run_manifest", None)
     manifest, image_config = loaded if loaded is not None else read_runtime_manifest(container_name)
     image_env = runtime_env(image_config)
-    with session.lock(container_name) as state_fd:
-        chroot_config, child_env, holder, _sess_handle, has_userns = _prepare_login(
-            container_name, args, state_fd, manifest, image_config, image_env
-        )
-
-    rootfs = chroot_config.rootfs
     run_inner = getattr(args, "_run_inner", None)
+    detached = bool(getattr(args, "detach", False) and run_inner is not None)
     no_new_privs = getattr(args, "no_new_privs", False)
-    if getattr(args, "detach", False) and run_inner is not None:
-        _run_detached(
-            container_name,
-            chroot_config=chroot_config,
-            child_env=child_env,
-            holder=holder,
-            session_handle=_sess_handle,
-            no_new_privs=no_new_privs,
-        )
-        return
+    detached_result: tuple[int, str] | None = None
+    exit_code = 0
+    with contextlib.ExitStack() as startup:
+        state_fd = startup.enter_context(session.lock(container_name))
+        root_fd = open_container_rootfs(container_name)
+        startup.callback(os.close, root_fd)
+        root_info = os.fstat(root_fd)
+        expected_root = (root_info.st_dev, root_info.st_ino)
+        prepared = _prepare_login(container_name, args, state_fd, manifest, image_config, image_env)
+        config, holder = prepared.config, prepared.holder
+        handle: SessionHandle | None = None
+        waiting = False
+        published = False
+        started = False
 
-    try:
-        if holder is None:
-            exit_code = chroot_and_run(
-                chroot_config.rootfs,
-                chroot_config.command,
-                uid=chroot_config.uid,
-                gid=chroot_config.gid,
-                groups=chroot_config.groups,
-                workdir=chroot_config.workdir,
-                fallback_workdir=chroot_config.fallback_workdir,
-                env=child_env,
-                drop_caps=not has_userns,
-                no_new_privs=no_new_privs,
-            ).returncode
-        else:
-            # The chroot is the child's own last step, after setns(2) and
-            # the capability drop.
-            def _enter() -> None:
-                enter_chroot(
-                    chroot_config.rootfs,
-                    uid=chroot_config.uid,
-                    gid=chroot_config.gid,
-                    groups=chroot_config.groups,
-                    workdir=chroot_config.workdir,
-                    fallback_workdir=chroot_config.fallback_workdir,
-                    drop_caps=not has_userns,
+        def publish(pid: int) -> None:
+            nonlocal handle, published, waiting
+            if storage_identity(container_name, state_fd)[2:] != list(expected_root):
+                raise ChrootDistroError(f"The root filesystem changed for container '{container_name}'.")
+            handle = register_session(
+                container=container_name,
+                state_fd=state_fd,
+                generation=prepared.mounts.generation,
+                kind="run" if run_inner is not None else "login",
+                command_argv=config.command,
+                user=prepared.user,
+                isolated=prepared.isolated,
+                minimal=prepared.minimal,
+                detached=detached,
+                pid=pid,
+            )
+            mount_state = replace(prepared.mounts, retain_detached=True) if detached else prepared.mounts
+            session.save_mount_state(container_name, state_fd, mount_state)
+            published = True
+            if not detached:
+                waiting = True
+                startup.close()
+
+        try:
+            if detached:
+                detached_result = _run_detached(
+                    container_name, state_fd, prepared, on_ready=publish, no_new_privs=no_new_privs,
+                    expected_root=expected_root,
+                )
+                started = True
+            elif holder is None:
+                exit_code = chroot_and_run(
+                    config.rootfs,
+                    config.command,
+                    uid=config.uid,
+                    gid=config.gid,
+                    groups=config.groups,
+                    workdir=config.workdir,
+                    fallback_workdir=config.fallback_workdir,
+                    env=prepared.env,
+                    drop_caps=not prepared.has_userns,
                     no_new_privs=no_new_privs,
-                    regain_ids=has_userns,
+                    on_ready=publish,
+                    expected_root=expected_root,
+                ).returncode
+            else:
+                def enter() -> None:
+                    enter_chroot(
+                        config.rootfs,
+                        uid=config.uid,
+                        gid=config.gid,
+                        groups=config.groups,
+                        workdir=config.workdir,
+                        fallback_workdir=config.fallback_workdir,
+                        drop_caps=not prepared.has_userns,
+                        no_new_privs=no_new_privs,
+                        regain_ids=prepared.has_userns,
+                        expected_root=expected_root,
+                    )
+
+                exit_code = enter_and_run_with_pty(
+                    holder.pid,
+                    holder._live_ns_flags(),
+                    config.command,
+                    env=prepared.env,
+                    setup=enter,
+                    join=lambda flags: holder.enter(flags, regain_ids=False),
+                    on_ready=publish,
+                )
+        except BaseException as exc:
+            if detached and published and not isinstance(exc.__cause__, DetachedLaunchError):
+                started = True
+            raise
+        finally:
+            if waiting and handle is not None:
+                _exit_teardown(container_name, config.rootfs, handle)
+            elif not started:
+                if handle is not None:
+                    handle.close()
+                _rollback_start(
+                    container_name, config.rootfs, state_fd, holder, prepared.previous_mounts, prepared.added,
                 )
 
-            exit_code = enter_and_run_with_pty(
-                holder.pid,
-                holder._live_ns_flags(),
-                chroot_config.command,
-                env=child_env,
-                setup=_enter,
-                join=lambda flags: holder.enter(flags, regain_ids=False),
-            )
-    finally:
-        _exit_teardown(container_name, rootfs, holder, _sess_handle)
-
-    if exit_code:
-        # Map signal death (negative code) to the shell's 128+signal.
+    if detached_result is not None:
+        child_pid, log_path = detached_result
+        log_info(f"Container '{container_name}' started in background (PID {child_pid}).")
+        log_info(f"Output is being written to: {quote_path(log_path)}")
+        log_info(f"Stop it with: {PROGRAM_NAME} kill {container_name}")
+    elif exit_code:
         sys.exit(128 - exit_code if exit_code < 0 else exit_code)
 
 
 def _run_detached(
     container_name: str,
+    state_fd: int,
+    prepared: _PreparedLogin,
     *,
-    chroot_config: ChrootConfig,
-    child_env: dict,
-    holder,
-    session_handle=None,
-    no_new_privs: bool = False,
-) -> None:
-    """Launch the resolved command in the background and return immediately.
+    on_ready: Callable[[int], None],
+    no_new_privs: bool,
+    expected_root: tuple[int, int],
+) -> tuple[int, str]:
+    """Open the append log before starting the background guest."""
+    from chroot_distro.syscalls._constants import CLONE_NEWPID
 
-    Runs in a new session with output appended to the container's run log.
-    Successful starts retain the session counter and mounts until kill/unmount.
-    Before a child exists, failures use the foreground teardown gates.
-    """
-    started = False
+    config, holder = prepared.config, prepared.holder
+
+    def join_holder() -> None:
+        assert holder is not None
+        holder.enter(ns_flags, regain_ids=False)
+
+    def become_guest() -> None:
+        enter_chroot(
+            config.rootfs,
+            uid=config.uid,
+            gid=config.gid,
+            groups=config.groups,
+            workdir=config.workdir,
+            fallback_workdir=config.fallback_workdir,
+            drop_caps=not prepared.has_userns,
+            no_new_privs=no_new_privs,
+            regain_ids=prepared.has_userns,
+            expected_root=expected_root,
+        )
+
     try:
         with contextlib.ExitStack() as stack:
-            if session_handle is not None:
-                stack.callback(session_handle.close)
+            ns_flags = holder._live_ns_flags() if holder is not None else 0
             log_path = container_log_path(container_name)
-            log_fd = open_container_log(container_name)
+            log_fd = open_container_log(container_name, state_fd=state_fd)
             stack.callback(os.close, log_fd)
             devnull = stack.enter_context(open(os.devnull, "rb"))
-
-            extra_fds = (session_handle.fileno(),) if session_handle is not None else ()
-            ns_flags = holder._live_ns_flags() if holder is not None else 0
-            holder_pid = holder.pid if holder is not None else -1
-            from chroot_distro.syscalls._constants import CLONE_NEWPID
-
-            drop_caps = not bool(ns_flags & CLONE_NEWUSER)
-
-            def _join_holder() -> None:
-                assert holder is not None
-                holder.enter(ns_flags, regain_ids=False)
-
-            def _become_guest() -> None:
-                enter_chroot(
-                    chroot_config.rootfs,
-                    uid=chroot_config.uid,
-                    gid=chroot_config.gid,
-                    groups=chroot_config.groups,
-                    workdir=chroot_config.workdir,
-                    fallback_workdir=chroot_config.fallback_workdir,
-                    drop_caps=drop_caps,
-                    no_new_privs=no_new_privs,
-                    regain_ids=bool(ns_flags & CLONE_NEWUSER),
-                )
-
             child_pid = spawn_detached(
-                chroot_config.command,
-                env=child_env,
+                config.command,
+                env=prepared.env,
                 stdin_fd=devnull.fileno(),
                 stdout_fd=log_fd,
                 stderr_fd=log_fd,
-                keep_fds=extra_fds,
-                enter_namespaces=_join_holder if holder_pid > 0 else None,
+                enter_namespaces=join_holder if holder is not None else None,
                 fork_for_pid=bool(ns_flags & CLONE_NEWPID),
-                setup=_become_guest,
+                setup=become_guest,
+                on_ready=on_ready,
             )
-            started = True
-    except BaseException as exc:
-        if not started:
-            _exit_teardown(container_name, container_rootfs(container_name), holder, None)
-        if isinstance(exc, OSError):
-            raise ChrootDistroError(f"detached command for '{container_name}': {quote_path(str(exc))}") from exc
-        raise
-
-    from chroot_distro.message import log_info
-
-    log_info(f"Container '{container_name}' started in background (PID {child_pid}).")
-    log_info(f"Output is being written to: {quote_path(log_path)}")
-    log_info(f"Stop it with: {PROGRAM_NAME} kill {container_name}")
+            with contextlib.suppress(OSError):
+                stack.close()
+    except OSError as exc:
+        raise ChrootDistroError(f"detached command for '{container_name}': {quote_path(str(exc))}") from exc
+    return child_pid, log_path
 
 
 __all__ = ("command_login",)

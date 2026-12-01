@@ -1,281 +1,254 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2025-2026 Md Arif
-"""Per-container session refcount, so the last session out tears the mounts down.
+"""Serialize per-container mount setup and stop with host-owned state.
 
-`data/<name>/sessions` holds one integer, guarded by `sessions.lock`. `login` and
-`run` increment on the way in and decrement on the way out; the mounts and the
-namespace holder are only released when the count reaches zero, which is what lets
-several sessions share one set of mounts.
-
-A counter cannot survive a crash alone. The flock-held registry covers sessions
-that have reserved mounts but have yet to enter the guest. `/proc/*/root` covers
-guest processes that outlive their session. Increment and count discard a positive
-count only when neither remains. The last tracked exit may sweep leftover guests.
-
-`has_tracked_ancestor` exists because a process inside the container is not always
-chrooted itself. A browser helper a login spawned is a descendant of a tracked pid, so
-the /proc parent chain is walked up to init before anything is called an orphan.
-
-`mount_opts.json` records the options the container is running with: the `--bind`
-specs, the `--shared-*` flags and the `--env` values a later session adopts through
-`live_mount_options`, so joining a live container gives the same view of it instead
-of a warning that a flag was ignored. Every session rewrites it with the union it
-applied, and it is removed on the last teardown or by the self-heal above. Only a
-record with a live process behind it may be adopted, which is what
-`live_mount_options` checks: a crashed session's record describes mounts that are
-about to be torn down and rebuilt.
-
-`lock` pins the state directory through the guarded platform-anchor walk and
-yields that directory fd, not the flock fd. Callers pass it as `state_fd` to keep
-reads, atomic replacements and deletion under the same pin. The lock inode is
-never written or replaced. Standalone options operations pin their own directory
-and remain best-effort. Counter and lock I/O failures stop the operation.
-
-These guards confine I/O; they do not authenticate regular state files or prevent
-a guest from replacing a valid lock name. `helpers/session_registry.py` owns the
-per-session JSON files used by `ps` and `kill`.
+The protected lock is keyed by store and container name. The yielded data
+directory pin is still used to find an older authenticated namespace holder.
+Saved mount options belong to one boot, storage identity and mount generation.
+Only a live reservation in that generation permits another session to adopt
+them. A pending cleanup record survives interrupted mount or stop operations.
 """
 
+from __future__ import annotations
+
 import contextlib
+import errno
 import fcntl
 import json
-import logging
 import os
-import typing
+import re
+import signal
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass
 
-from chroot_distro import dirfd
+from chroot_distro import dirfd, paths
 from chroot_distro.atomic import atomic_write
 from chroot_distro.exceptions import ChrootDistroError
-from chroot_distro.helpers.session_registry import has_active_session
-from chroot_distro.paths import container_rootfs, open_container_data_dir
+from chroot_distro.helpers import holder_state
+from chroot_distro.helpers.session_registry import (
+    active_sessions,
+    matches_process,
+    mount_state_name,
+    retire_sessions,
+    storage_identity,
+)
+from chroot_distro.names import require_valid_name
+from chroot_distro.syscalls.process import open_process, parse_pid, send_signal, start_ticks
 
-log = logging.getLogger(__name__)
-
-
-_COUNTER_LIMIT = 64
 _MOUNT_OPTIONS_LIMIT = 1024 * 1024
+_BOOL_KEYS = ("shared_display", "shared_tmp", "shared_home", "use_namespaces", "isolated", "minimal", "host_dev")
+_TOKEN = re.compile(r"[0-9a-f]{32}")
+_GONE = (FileNotFoundError, ProcessLookupError)
 
 
-def get_active_chroot_pids(name: str) -> list[int]:
-    """Return a list of host PIDs of processes currently running inside the container's chroot.
-
-    Inspects /proc/*/root to identify chrooted processes.
-    """
-    rootfs = container_rootfs(name)
-    rootfs_abs = os.path.realpath(rootfs)
-    pids = []
-
-    if not os.path.exists("/proc"):
-        return []
-
-    my_pid = os.getpid()
-    try:
-        for pid_str in os.listdir("/proc"):
-            if not pid_str.isdigit():
-                continue
-            pid = int(pid_str)
-            if pid == my_pid:
-                continue
-            try:
-                # Resolve the root symlink of the process
-                root_link = os.path.realpath(f"/proc/{pid}/root")
-                if root_link == rootfs_abs:
-                    pids.append(pid)
-            except (OSError, PermissionError) as exc:
-                log.debug("Failed to read root link of process %s: %s", pid, exc)
-    except OSError as exc:
-        log.warning("Failed to list /proc: %s", exc)
-    return pids
-
-
-def read_ppid(pid: int) -> int | None:
-    """Return the parent PID of *pid* from ``/proc/<pid>/stat``, or ``None``.
-
-    The process name in field 2 can contain spaces and parentheses, so we
-    split after the final ``)``: everything past it is space-separated and
-    the second field there is the PPID.
-    """
-    try:
-        with open(f"/proc/{pid}/stat") as fh:
-            stat = fh.read()
-        rpar = stat.rfind(")")
-        if rpar == -1:
-            return None
-        fields = stat[rpar + 2 :].split()
-        return int(fields[1])
-    except (OSError, ValueError, IndexError):
-        return None
-
-
-def has_tracked_ancestor(pid: int, tracked_pids: set[int]) -> bool:
-    """Return True if *pid* itself or any of its ancestors is in *tracked_pids*.
-
-    Walks the ``/proc`` parent chain up to init (PID 1), so descendants of a
-    tracked session (e.g. the browser helpers a login spawns) are recognised
-    as belonging to that session rather than mistaken for orphans.
-    """
-    seen: set[int] = set()
-    current: int | None = pid
-    while current and current > 1 and current not in seen:
-        if current in tracked_pids:
-            return True
-        seen.add(current)
-        current = read_ppid(current)
-    return False
-
-
-def _state_error(name: str, exc: OSError) -> ChrootDistroError:
-    return ChrootDistroError(f"cannot access session state for '{name}': {exc}")
+@dataclass(frozen=True)
+class MountState:
+    generation: str
+    holder: str | None
+    options: dict[str, object] | None
+    pending: bool = False
+    retain_detached: bool = False
 
 
 @contextlib.contextmanager
-def lock(name: str) -> typing.Iterator[int]:
-    """Acquire the session lock and yield its pinned state-directory fd."""
+def lock(name: str) -> Iterator[int]:
+    """Acquire the protected lifecycle lock and pin the legacy data directory."""
+    require_valid_name(name)
     with contextlib.ExitStack() as stack:
         try:
-            state_fd = open_container_data_dir(name, create=True)
-            stack.callback(os.close, state_fd)
-            lock_fd, _ = dirfd.open_regular_at(state_fd, "sessions.lock", os.O_RDWR | os.O_CREAT, 0o600)
+            lock_fd = holder_state.open_lock(paths.RUNTIME_DIR, "lifecycle", name)
             stack.callback(os.close, lock_fd)
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            stack.callback(fcntl.flock, lock_fd, fcntl.LOCK_UN)
+            state_fd = paths.open_container_data_dir(name, create=True)
+            stack.callback(os.close, state_fd)
         except OSError as exc:
-            raise _state_error(name, exc) from exc
-        try:
-            yield state_fd
-        finally:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            except OSError as exc:
-                raise _state_error(name, exc) from exc
-
-
-def _read_count(name: str, state_fd: int) -> int:
-    try:
-        fd, _ = dirfd.open_regular_at(state_fd, "sessions", os.O_RDONLY)
-        with os.fdopen(fd, "rb") as fh:
-            data = fh.read(_COUNTER_LIMIT + 1)
-    except FileNotFoundError:
-        return 0
-    except OSError as exc:
-        raise _state_error(name, exc) from exc
-    if len(data) > _COUNTER_LIMIT:
-        return 0
-    try:
-        return max(0, int(data.strip() or b"0"))
-    except ValueError:
-        return 0
-
-
-def _write_count(name: str, state_fd: int, value: int) -> None:
-    try:
-        with atomic_write("sessions", dir_fd=state_fd) as fh:
-            fh.write(str(value))
-    except OSError as exc:
-        raise _state_error(name, exc) from exc
-
-
-def increment(name: str, state_fd: int | None = None) -> int:
-    """Increment under the supplied lock's directory pin, or acquire a lock."""
-    if state_fd is None:
-        with lock(name) as state_fd:
-            return increment(name, state_fd=state_fd)
-    count_val = _read_count(name, state_fd)
-    if count_val > 0 and not (get_active_chroot_pids(name) or has_active_session(name)):
-        count_val = 0
-        clear_mount_options(name, state_fd=state_fd)
-    count_val += 1
-    _write_count(name, state_fd, count_val)
-    return count_val
-
-
-def decrement(name: str, state_fd: int | None = None) -> int:
-    """Decrement under the supplied lock's directory pin, or acquire a lock."""
-    if state_fd is None:
-        with lock(name) as state_fd:
-            return decrement(name, state_fd=state_fd)
-    count_val = _read_count(name, state_fd)
-    if count_val > 1 and get_active_chroot_pids(name):
-        count_val -= 1
-    elif has_active_session(name):
-        count_val = max(1, count_val - 1)
-    else:
-        count_val = 0
-    _write_count(name, state_fd, count_val)
-    return count_val
-
-
-def count(name: str) -> int:
-    """Return the current session count, adjusting for dead sessions."""
-    with lock(name) as state_fd:
-        count_val = _read_count(name, state_fd)
-        if count_val > 0 and not (get_active_chroot_pids(name) or has_active_session(name)):
-            count_val = 0
-            _write_count(name, state_fd, 0)
-        return count_val
-
-
-def reset(name: str, *, state_fd: int | None = None) -> None:
-    """Reset the active session count under the session lock."""
-    if state_fd is None:
-        with lock(name) as fd:
-            _write_count(name, fd, 0)
-    else:
-        _write_count(name, state_fd, 0)
+            raise ChrootDistroError(f"Cannot access session state for '{name}': {exc}") from exc
+        yield state_fd
 
 
 @contextlib.contextmanager
-def _state_dir(name: str, state_fd: int | None) -> typing.Iterator[int]:
-    if state_fd is not None:
-        yield state_fd
-        return
-    fd = open_container_data_dir(name, create=True)
+def _root_identity(name: str) -> Iterator[os.stat_result]:
+    fd = paths.open_container_rootfs(name)
     try:
-        yield fd
+        info = os.fstat(fd)
+        if os.path.samestat(info, os.stat("/")):
+            raise OSError(errno.EINVAL, "container root is the host root")
+        yield info
     finally:
         os.close(fd)
 
 
-def save_mount_options(name: str, opts: dict, *, state_fd: int | None = None) -> None:
-    """Persist the mount options applied by the latest session."""
-    payload = json.dumps(opts)
-    if len(payload) > _MOUNT_OPTIONS_LIMIT:
-        log.debug("Mount options for '%s' exceed the state size limit", name)
-        return
+def get_active_chroot_pids(name: str, *, holder=None) -> list[int]:
+    """Return host PIDs whose proc root matches the pinned container root."""
+    return list(get_active_chroot_processes(name, holder=holder))
+
+
+def get_active_chroot_processes(name: str, *, holder=None) -> dict[int, int]:
+    """Return each matching PID with its start time."""
     try:
-        with _state_dir(name, state_fd) as fd, atomic_write("mount_opts.json", dir_fd=fd) as fh:
-            fh.write(payload)
+        with _root_identity(name) as root:
+            return _chroot_processes(root, holder)
+    except FileNotFoundError as exc:
+        if exc.filename in ("/proc", "self/stat"):
+            raise ChrootDistroError(f"Cannot inspect procfs for '{name}': {exc}") from exc
+        return {}
     except OSError as exc:
-        log.debug("Failed to save mount options for '%s': %s", name, exc)
+        raise ChrootDistroError(f"Cannot inspect processes for '{name}': {exc}") from exc
 
 
-def load_mount_options(name: str, *, state_fd: int | None = None) -> dict[str, object] | None:
-    """Load bounded regular-file mount options, or return ``None``."""
+def _chroot_processes(root: os.stat_result, holder) -> dict[int, int]:
+    proc_fd = os.open("/proc", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    result = {}
     try:
-        with _state_dir(name, state_fd) as fd:
-            file_fd, _ = dirfd.open_regular_at(fd, "mount_opts.json", os.O_RDONLY)
-            with os.fdopen(file_fd, "rb") as fh:
-                payload = fh.read(_MOUNT_OPTIONS_LIMIT + 1)
-        if len(payload) > _MOUNT_OPTIONS_LIMIT:
+        os.stat("self/stat", dir_fd=proc_fd)
+        for entry in os.listdir(proc_fd):
+            pid = parse_pid(entry)
+            if pid is None or pid == os.getpid():
+                continue
+            try:
+                fd = open_process(pid, proc_fd=proc_fd)
+                try:
+                    if not os.path.samestat(root, os.stat("root", dir_fd=fd)):
+                        continue
+                    start = start_ticks(fd)
+                finally:
+                    os.close(fd)
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+            if holder is not None and holder.record is not None and pid == holder.pid and start == holder.record.start:
+                continue
+            result[pid] = start
+        return result
+    finally:
+        os.close(proc_fd)
+
+
+def _signal_chroot_process(root: os.stat_result, pid: int, start: int, signum: int, *, tracked: bool) -> None:
+    try:
+        fd = open_process(pid)
+        try:
+            if start_ticks(fd) == start and (tracked or os.path.samestat(root, os.stat("root", dir_fd=fd))):
+                send_signal(fd, signum)
+        finally:
+            os.close(fd)
+    except _GONE:
+        return
+
+
+def reap_chroot_processes(
+    name: str, holder, stop_signal: int, grace: float, kill_wait: float, *, state_fd: int,
+) -> list[int]:
+    """Stop only verified members and return the PIDs still rooted here."""
+    try:
+        with _root_identity(name) as root:
+            registered = {record["pid"]: record["pid_start"] for record in active_sessions(name, state_fd=state_fd)}
+
+            def remaining() -> dict[int, int]:
+                return _chroot_processes(root, holder) | {
+                    pid: start for pid, start in registered.items() if matches_process(pid, start)
+                }
+
+            pids = remaining()
+            for signum, delay in ((stop_signal, grace), (signal.SIGKILL, kill_wait)):
+                if not pids:
+                    break
+                for pid, start in pids.items():
+                    _signal_chroot_process(root, pid, start, signum, tracked=registered.get(pid) == start)
+                deadline = time.monotonic() + delay
+                while (pids := remaining()) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+            return list(pids)
+    except OSError as exc:
+        raise ChrootDistroError(f"Cannot stop processes in container '{name}': {exc}") from exc
+
+
+def load_mount_state(name: str, state_fd: int) -> MountState | None:
+    try:
+        with holder_state.authority() as fd:
+            record_fd, info = dirfd.open_regular_at(fd, mount_state_name(name), os.O_RDONLY)
+            with os.fdopen(record_fd, "rb") as stream:
+                if info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+                    raise ValueError("unsafe mount options record")
+                raw = stream.read(_MOUNT_OPTIONS_LIMIT + 1)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise ChrootDistroError(f"Cannot read saved mount options for '{name}': {exc}") from exc
+    try:
+        if len(raw) > _MOUNT_OPTIONS_LIMIT:
+            raise ValueError("oversized record")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("invalid mount options record")
+        if data.get("boot") != holder_state.boot_id():
             return None
-        data = json.loads(payload)
-        return dict(data) if isinstance(data, dict) else None
-    except (OSError, ValueError, RecursionError):
-        return None
+        if data.get("storage") != storage_identity(name, state_fd):
+            raise ValueError("container storage changed")
+        generation, holder, options, pending = (data[key] for key in ("generation", "holder", "options", "pending"))
+        retain_detached = data.get("retain_detached", False)
+        if not isinstance(generation, str) or not _TOKEN.fullmatch(generation):
+            raise ValueError("invalid mount generation")
+        if holder is not None and (not isinstance(holder, str) or not _TOKEN.fullmatch(holder)):
+            raise ValueError("invalid holder generation")
+        if type(pending) is not bool or type(retain_detached) is not bool or (options is None and not pending):
+            raise ValueError("invalid cleanup state")
+        if options is not None and not _valid_options(options):
+            raise ValueError("invalid saved mount options")
+        return MountState(generation, holder, options, pending, retain_detached)
+    except (KeyError, OSError, ValueError, RecursionError) as exc:
+        raise ChrootDistroError(f"Cannot verify saved mount options for '{name}': {exc}") from exc
 
 
-def live_mount_options(name: str, *, state_fd: int | None = None) -> dict[str, object] | None:
-    """Return the saved options of a container that has a session running now.
+def _valid_options(options: object) -> bool:
+    if not isinstance(options, dict) or not all(type(options.get(key)) is bool for key in _BOOL_KEYS):
+        return False
+    binds, env = options.get("custom_binds"), options.get("custom_env")
+    return (
+        isinstance(binds, list) and all(isinstance(bind, str) and "\0" not in bind for bind in binds)
+        and isinstance(env, dict)
+        and all(isinstance(key, str) and isinstance(value, str) and "\0" not in key + value for key, value in env.items())
+    )
 
-    ``None`` when nothing is chrooted into the rootfs: the record is then stale,
-    :func:`increment` is about to clear it, and the mounts it describes
-    are gone or about to be, so adopting it would ask for mounts nobody holds.
-    """
-    if not (get_active_chroot_pids(name) or has_active_session(name)):
-        return None
-    return load_mount_options(name, state_fd=state_fd) if state_fd is not None else load_mount_options(name)
+
+def save_mount_state(name: str, state_fd: int, state: MountState) -> None:
+    try:
+        raw = json.dumps({
+            "boot": holder_state.boot_id(),
+            "storage": storage_identity(name, state_fd),
+            "generation": state.generation,
+            "holder": state.holder,
+            "pending": state.pending,
+            "retain_detached": state.retain_detached,
+            "options": state.options,
+        })
+        if len(raw) > _MOUNT_OPTIONS_LIMIT:
+            raise ValueError("oversized record")
+        with holder_state.authority(create=True) as fd, atomic_write(mount_state_name(name), dir_fd=fd) as stream:
+            stream.write(raw)
+    except (OSError, ValueError) as exc:
+        raise ChrootDistroError(f"Cannot save mount options for '{name}': {exc}") from exc
 
 
-def clear_mount_options(name: str, *, state_fd: int | None = None) -> None:
-    """Remove mount options relative to the held or newly opened state pin."""
-    with contextlib.suppress(OSError), _state_dir(name, state_fd) as fd:
-        os.unlink("mount_opts.json", dir_fd=fd)
+def live_sessions(name: str, state_fd: int, state: MountState | None) -> list[dict]:
+    records = active_sessions(name, state_fd=state_fd, prune=True, include_exiting=True)
+    if records and (state is None or any(record["generation"] != state.generation for record in records)):
+        raise ChrootDistroError(f"Session and mount state disagree for '{name}'. Unmount it before starting another session.")
+    return records
+
+
+def has_active_session(container: str) -> bool:
+    """Check for a guest or a foreground launcher still completing exit."""
+    return bool(active_sessions(container, include_exiting=True))
+
+
+def reset(name: str, *, state_fd: int | None = None) -> None:
+    """Retire the generation after verifying cleanup."""
+    if state_fd is None:
+        with lock(name) as fd:
+            reset(name, state_fd=fd)
+        return
+    retire_sessions(name)
+    with contextlib.suppress(FileNotFoundError), holder_state.authority() as fd:
+        os.unlink(mount_state_name(name), dir_fd=fd)

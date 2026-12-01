@@ -338,6 +338,7 @@ def enter_and_run_with_pty(
     setup: typing.Callable[[], None] | None = None,
     join: typing.Callable[[int], None] | None = None,
     escalate: typing.Callable[[], None] | None = None,
+    on_ready: typing.Callable[[int], None] | None = None,
 ) -> int:
     """Enter namespaces via native ``setns(2)`` and exec *command* with a PTY.
 
@@ -375,13 +376,17 @@ def enter_and_run_with_pty(
     def _enter_pid() -> None:
         _join(CLONE_NEWPID)
 
-    def _launch() -> None:
+    def _launch(ready: typing.Callable[[], None] | None) -> None:
         # The chroot path can require the host UID until the chroot completes.
         _join(worker_flags)
         if setup is None:
             _apply_guest_privileges(drop_caps=drop_caps)
         else:
             setup()
+        if ready is not None:
+            ready()
         _try_exec(command, env if env is not None else dict(os.environ))
 
-    return run_foreground(_launch, enter_pid_namespace=_enter_pid if join_pid else None, escalate=escalate)
+    return run_foreground(
+        _launch, enter_pid_namespace=_enter_pid if join_pid else None, escalate=escalate, on_ready=on_ready,
+    )

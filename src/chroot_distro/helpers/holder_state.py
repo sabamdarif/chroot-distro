@@ -27,6 +27,13 @@ from chroot_distro.atomic import atomic_write
 from chroot_distro.constants import IS_TERMUX, PROGRAM_NAME
 from chroot_distro.exceptions import ChrootDistroError
 from chroot_distro.syscalls._constants import CLONE_NEWNS, NS_FILE_MAP
+from chroot_distro.syscalls.process import open_process, send_signal, start_ticks
+
+__all__ = (
+    "HolderRecord", "authority", "boot_id", "file_id", "load", "namespace_ids", "open_lock",
+    "open_process", "publish", "record_name", "refuse_shared_authority", "start_ticks", "stop",
+    "storage_key", "transaction", "verify",
+)
 
 _ID = re.compile(r"[0-9a-f]{32}")
 _LIMIT = 4096
@@ -89,6 +96,21 @@ def transaction(state_fd: int) -> Iterator[None]:
 
 def file_id(info: os.stat_result) -> tuple[int, int]:
     return info.st_dev, info.st_ino
+
+
+def storage_key(store: str) -> bytes:
+    return os.fsencode(os.path.realpath(store))
+
+
+def open_lock(store: str, scope: str, name: str) -> int:
+    """Open a stable lock inode outside the guest's runtime tree."""
+    key = hashlib.sha256(storage_key(store) + b"\0" + os.fsencode(name)).hexdigest()
+    with authority(create=True) as directory_fd:
+        fd, info = dirfd.open_regular_at(directory_fd, f"{scope}-{key}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        if info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+            os.close(fd)
+            raise PermissionError(errno.EPERM, "unsafe protected lock file")
+        return fd
 
 
 def record_name(container: str, state_fd: int) -> str:
@@ -164,21 +186,6 @@ def publish(fd: int, name: str, record: HolderRecord) -> None:
         json.dump(asdict(record), stream)
 
 
-def open_process(pid: int) -> int:
-    if pid <= 1:
-        raise ProcessLookupError(errno.ESRCH, "invalid namespace holder PID")
-    return os.open(f"/proc/{pid}", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-
-
-def start_ticks(proc_fd: int) -> int:
-    fd = os.open("stat", os.O_RDONLY, dir_fd=proc_fd)
-    with os.fdopen(fd, "rb") as stream:
-        fields = stream.read(_LIMIT).rpartition(b")")[2].split()
-    if len(fields) <= 19 or fields[0] in (b"Z", b"X", b"x") or not fields[19].isdigit():
-        raise ProcessLookupError(errno.ESRCH, "namespace holder has exited")
-    return int(fields[19])
-
-
 def namespace_ids(proc_fd: int, flags: int) -> dict[int, tuple[int, int]]:
     identities = {}
     for flag, name in NS_FILE_MAP.items():
@@ -211,12 +218,10 @@ def stop(fd: int, proc_fd: int, record: HolderRecord) -> None:
 
     if _wait_for_exit(proc_fd, record):
         return
-    send = getattr(signal, "pidfd_send_signal", None)
-    if send is not None:
-        with contextlib.suppress(OSError):
-            send(proc_fd, signal.SIGKILL)
-        if _wait_for_exit(proc_fd, record):
-            return
+    with contextlib.suppress(OSError):
+        send_signal(proc_fd, signal.SIGKILL)
+    if _wait_for_exit(proc_fd, record):
+        return
     raise ChrootDistroError(f"Namespace holder {record.pid} did not stop. Its runtime record was retained.")
 
 

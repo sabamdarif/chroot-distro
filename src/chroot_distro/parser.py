@@ -537,6 +537,7 @@ def _kill(sub):
     p = sub.add_parser("kill", aliases=["k", "stop"], add_help=False)
     p._cd_command = "kill"
     p.add_argument("container_or_pid", nargs="?", default=None)
+    p.add_argument("--name", action="store_true")
     p.add_argument("-h", "--help", action="store_true")
 
 

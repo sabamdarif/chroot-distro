@@ -24,7 +24,7 @@ from chroot_distro.commands import backup, restore
 from chroot_distro.commands.backup import command_backup
 from chroot_distro.commands.restore import command_restore
 from chroot_distro.exceptions import LockConflictError
-from chroot_distro.helpers import mount_manager, session_registry, tar_write
+from chroot_distro.helpers import mount_manager, session, session_registry, tar_write
 from chroot_distro.message import StdoutError
 from chroot_distro.parser import build_parser
 from chroot_distro.syscalls.mount import MountInfo
@@ -42,7 +42,6 @@ def _make_container(containers_dir, name):
 @pytest.fixture(autouse=True)
 def isolate_sessions(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "RUNTIME_DIR", str(tmp_path))
-    monkeypatch.setattr(paths, "SESSIONS_DIR", str(tmp_path / "sessions"))
 
 
 def test_restore_refuses_a_planted_lock_before_creating_the_container(tmp_path, monkeypatch, capsys):
@@ -478,10 +477,11 @@ def test_backup_refuses_live_or_mounted_container(backup_source, monkeypatch, tm
 
 
 def test_backup_refuses_detached_reservation(backup_source, tmp_path, capsys):
-    reservation = session_registry.register_session(
-        container="box", kind="run", command_argv=["sleep", "60"], user="root", detached=True,
-    )
-    assert reservation is not None
+    with session.lock("box") as fd:
+        reservation = session_registry.register_session(
+            container="box", state_fd=fd, generation="a" * 32, pid=os.getpid(),
+            kind="run", command_argv=["sleep", "60"], user="root", detached=True,
+        )
     try:
         output = tmp_path / "saved.tar"
         with pytest.raises(SystemExit, match="1"):

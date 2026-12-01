@@ -1,244 +1,152 @@
+"""Stop keeps cleanup state while processes or mount namespaces survive."""
+
+import contextlib
+import errno
+import os
 import signal
-from unittest.mock import ANY, MagicMock, call, patch
+import subprocess
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
-from chroot_distro.commands.unmount import command_unmount
-from chroot_distro.parser import ALIAS_TO_CANONICAL, build_parser
+from chroot_distro import paths
+from chroot_distro.commands import unmount
+from chroot_distro.exceptions import ChrootDistroError, MountError
+from chroot_distro.helpers import session, session_stop
+from chroot_distro.parser import build_parser
 
 
-@pytest.fixture(autouse=True)
-def mock_clear_isolation_mode(monkeypatch):
-    from chroot_distro.commands import unmount
-
-    monkeypatch.setattr(unmount.namespace, "clear_isolation_mode", MagicMock())
-
-
-def test_parser_unmount():
-    parser = build_parser()
-
-    # Test basic parsing of 'unmount'
-    args = parser.parse_args(["unmount", "alpine"])
-    assert args.command == "unmount"
-    assert args.container_name == "alpine"
-
-    # Test basic parsing of 'umount' alias. Argparse stores the actual
-    # subcommand string used, not the canonical name.
-    args = parser.parse_args(["umount", "debian"])
-    assert args.command == "umount"
-    assert args.container_name == "debian"
-
-    # Test basic parsing of 'um' alias
-    args = parser.parse_args(["um", "debian"])
-    assert args.command == "um"
-    assert args.container_name == "debian"
-
-    # Test alias mapping
-    assert ALIAS_TO_CANONICAL["umount"] == "unmount"
-    assert ALIAS_TO_CANONICAL["um"] == "unmount"
+@pytest.fixture
+def setup(tmp_path, monkeypatch):
+    runtime = tmp_path / "runtime"
+    rootfs = runtime / "containers/box/rootfs"
+    rootfs.mkdir(parents=True)
+    monkeypatch.setattr(paths, "IS_TERMUX", False)
+    monkeypatch.setattr(paths, "RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(paths, "CONTAINERS_DIR", str(runtime / "containers"))
+    outer_lock = Mock(side_effect=lambda *args, **kwargs: contextlib.nullcontext())
+    monkeypatch.setattr(unmount, "ContainerLock", outer_lock)
+    holder = SimpleNamespace(pid=555, do_umount=Mock())
+    monkeypatch.setattr(session_stop.namespace, "get_live_holder", lambda *args, **kwargs: holder)
+    monkeypatch.setattr(session_stop.namespace, "release_holder", Mock())
+    monkeypatch.setattr(session_stop.mount_manager, "unmount_all", Mock())
+    monkeypatch.setattr(session_stop.mount_manager, "get_active_mounts", Mock(return_value=[]))
+    monkeypatch.setattr(session_stop, "IS_TERMUX", False)
+    monkeypatch.setattr(session, "reap_chroot_processes", Mock(return_value=[]))
+    return holder, str(rootfs), outer_lock
 
 
-@patch("chroot_distro.commands.unmount.container_rootfs", return_value="/mock/containers/alpine/rootfs")
-@patch("os.path.isdir", return_value=False)
-@patch("chroot_distro.commands.unmount.crit_error")
-def test_unmount_container_not_installed(mock_crit_error, mock_isdir, mock_rootfs):
-    args = MagicMock()
-    args.container_name = "alpine"
-
-    with pytest.raises(SystemExit) as exc_info:
-        command_unmount(args)
-
-    assert exc_info.value.code == 1
-    mock_crit_error.assert_called_once_with("container 'alpine' is not installed.")
+def command(*args):
+    return unmount.command_unmount(build_parser().parse_args(["unmount", *(args or ("box",))]))
 
 
-@patch("chroot_distro.commands.unmount.namespace.get_live_holder", return_value=None)
-@patch("chroot_distro.commands.unmount.container_rootfs", return_value="/mock/containers/alpine/rootfs")
-@patch("os.path.isdir", return_value=True)
-@patch("chroot_distro.commands.unmount.ContainerLock")
-@patch("chroot_distro.commands.unmount.session")
-@patch("chroot_distro.commands.unmount.mount_manager")
-@patch("chroot_distro.commands.unmount.log_info")
-def test_unmount_no_active_sessions(mock_log, mock_mount, mock_session, mock_lock, mock_isdir, mock_rootfs, *_mocks):
-    args = MagicMock()
-    args.container_name = "alpine"
-
-    mock_session.get_active_chroot_pids.return_value = []
-    mock_mount.get_active_mounts.return_value = []
-
-    command_unmount(args)
-
-    mock_lock.assert_called_once_with("alpine", exclusive=True, command="unmount")
-    mock_session.reset.assert_called_once_with("alpine", state_fd=ANY)
-    mock_mount.unmount_all.assert_called_once_with("/mock/containers/alpine/rootfs", holder=None)
-    mock_log.assert_any_call("Container 'alpine' successfully unmounted.")
+def test_unmount_shared_lock_can_stop_foreground_and_releases_holder_last(setup):
+    holder, root, outer_lock = setup
+    checks = []
+    session.reap_chroot_processes.side_effect = lambda *a, **kw: checks.append("reap") or []
+    session_stop.mount_manager.unmount_all.side_effect = lambda root, *, holder: checks.append("holder" if holder else "host")
+    session_stop.namespace.release_holder.side_effect = lambda *a, **kw: checks.append("release")
+    command()
+    assert checks == ["reap", "holder", "host", "release"]
+    outer_lock.assert_called_once_with("box", exclusive=False, command="unmount")
+    assert session.reap_chroot_processes.call_args.args == ("box", holder, signal.SIGTERM, 2.0, 1.0)
+    with session.lock("box") as fd:
+        assert session.load_mount_state("box", fd) is None
 
 
-@patch("chroot_distro.commands.unmount.namespace.get_live_holder", return_value=None)
-@patch("chroot_distro.commands.unmount.container_rootfs", return_value="/mock/containers/alpine/rootfs")
-@patch("os.path.isdir", return_value=True)
-@patch("chroot_distro.commands.unmount.ContainerLock")
-@patch("chroot_distro.commands.unmount.session")
-@patch("chroot_distro.commands.unmount.mount_manager")
-@patch("chroot_distro.commands.unmount.log_info")
-@patch("chroot_distro.commands.unmount.warn")
-def test_unmount_unstoppable_processes_exits_1(mock_warn, mock_log, mock_mount, mock_session, mock_lock, mock_isdir, mock_rootfs, *_mocks):
-    """When processes refuse to die, unmount warns and exits 1."""
-    args = MagicMock()
-    args.container_name = "alpine"
-
-    mock_session.get_active_chroot_pids.return_value = [123]
-    mock_mount.get_active_mounts.return_value = []
-
-    with pytest.raises(SystemExit) as exc_info:
-        command_unmount(args)
-
-    assert exc_info.value.code == 1
-    mock_warn.assert_called_once_with("Some processes could not be stopped: [123]")
+def test_unknown_container_is_refused(setup, capsys):
+    with pytest.raises(SystemExit, match="1"):
+        command("unknown")
+    assert "not installed" in capsys.readouterr().err
 
 
-@patch("chroot_distro.commands.unmount.namespace.get_live_holder", return_value=None)
-@patch("chroot_distro.commands.unmount.container_rootfs", return_value="/mock/containers/alpine/rootfs")
-@patch("os.path.isdir", return_value=True)
-@patch("chroot_distro.commands.unmount.ContainerLock")
-@patch("chroot_distro.commands.unmount.session")
-@patch("chroot_distro.commands.unmount.mount_manager")
-@patch("chroot_distro.commands.unmount.log_info")
-@patch("chroot_distro.commands.unmount.warn")
-def test_unmount_remaining_mounts_exits_1(mock_warn, mock_log, mock_mount, mock_session, mock_lock, mock_isdir, mock_rootfs, *_mocks):
-    """When mounts remain after unmount_all, unmount warns and exits 1."""
-    args = MagicMock()
-    args.container_name = "alpine"
+@pytest.mark.parametrize("failure", ["survivor", "mount", "holder table", "signal unavailable", "termux"])
+def test_stop_retains_cleanup_state_and_allows_retry(setup, monkeypatch, failure):
+    holder, root, _ = setup
+    with monkeypatch.context() as patch:
+        if failure == "survivor":
+            patch.setattr(session, "reap_chroot_processes", lambda *a, **kw: [919])
+        elif failure == "mount":
+            patch.setattr(session_stop.mount_manager, "get_active_mounts", lambda *a, **kw: [root + "/dev"])
+        elif failure == "holder table":
+            patch.setattr(session_stop.mount_manager, "get_active_mounts", Mock(side_effect=MountError("missing table")))
+        elif failure == "signal unavailable":
+            error = ChrootDistroError("descriptor-based process signaling is unavailable")
+            patch.setattr(session, "reap_chroot_processes", Mock(side_effect=error))
+        else:
+            patch.setattr(session_stop, "IS_TERMUX", True)
+            patch.setattr(session_stop.mount_manager, "deep_clean_container_mounts", Mock(side_effect=MountError("remote")))
+        with pytest.raises((ChrootDistroError, MountError)):
+            command()
 
-    mock_session.get_active_chroot_pids.return_value = []
-    mock_mount.get_active_mounts.return_value = ["/proc/test"]
-
-    with pytest.raises(SystemExit) as exc_info:
-        command_unmount(args)
-
-    assert exc_info.value.code == 1
-    mock_warn.assert_called_once_with("Some active mounts remain: ['/proc/test']")
-
-
-@patch("chroot_distro.commands.unmount.namespace.get_live_holder", return_value=None)
-@patch("chroot_distro.commands.unmount.container_rootfs", return_value="/mock/containers/alpine/rootfs")
-@patch("os.path.isdir", return_value=True)
-@patch("chroot_distro.commands.unmount.ContainerLock")
-@patch("chroot_distro.commands.unmount.session")
-@patch("chroot_distro.commands.unmount.mount_manager")
-@patch("chroot_distro.commands.unmount.log_info")
-@patch("os.kill")
-@patch("chroot_distro.commands.unmount.time")
-def test_unmount_with_active_sessions_sigterm(
-    mock_time, mock_kill, mock_log, mock_mount, mock_session, mock_lock, mock_isdir, mock_rootfs, *_mocks
-):
-    """Processes exit after SIGTERM, no SIGKILL needed."""
-    args = MagicMock()
-    args.container_name = "alpine"
-
-    # time.time() sequence:
-    #   start_time = time.time()  -> 0
-    #   while check              -> 0.1  (enters loop)
-    mock_time.time.side_effect = [0, 0.1]
-    mock_time.sleep = MagicMock()
-
-    # get_active_chroot_pids sequence:
-    #  1. Initial check (line 28)         -> [123, 456]  (triggers SIGTERM)
-    #  2. Inside while loop (line 41)     -> []           (break)
-    #  3. After while loop  (line 46)     -> []           (skip SIGKILL)
-    mock_session.get_active_chroot_pids.side_effect = [[123, 456], [], []]
-    mock_mount.get_active_mounts.return_value = []
-
-    command_unmount(args)
-
-    mock_kill.assert_has_calls(
-        [
-            call(123, signal.SIGTERM),
-            call(456, signal.SIGTERM),
-        ]
-    )
-    mock_session.reset.assert_called_once_with("alpine", state_fd=ANY)
-    mock_mount.unmount_all.assert_called_once_with("/mock/containers/alpine/rootfs", holder=None)
-    mock_log.assert_any_call("Container 'alpine' successfully unmounted.")
+    session_stop.namespace.release_holder.assert_not_called()
+    with session.lock("box") as fd:
+        assert session.load_mount_state("box", fd).pending
+    command()
+    session_stop.namespace.release_holder.assert_called_once()
+    with session.lock("box") as fd:
+        assert session.load_mount_state("box", fd) is None
 
 
-@patch("chroot_distro.commands.unmount.namespace.get_live_holder", return_value=None)
-@patch("chroot_distro.commands.unmount.container_rootfs", return_value="/mock/containers/alpine/rootfs")
-@patch("os.path.isdir", return_value=True)
-@patch("chroot_distro.commands.unmount.ContainerLock")
-@patch("chroot_distro.commands.unmount.session")
-@patch("chroot_distro.commands.unmount.mount_manager")
-@patch("chroot_distro.commands.unmount.log_info")
-@patch("os.kill")
-@patch("chroot_distro.commands.unmount.time")
-def test_unmount_with_active_sessions_sigkill(
-    mock_time, mock_kill, mock_log, mock_mount, mock_session, mock_lock, mock_isdir, mock_rootfs, *_mocks
-):
-    """Process survives SIGTERM; falls back to SIGKILL."""
-    args = MagicMock()
-    args.container_name = "alpine"
+def test_force_is_used_only_after_normal_namespace_cleanup(setup):
+    holder, root, _ = setup
+    session_stop.mount_manager.get_active_mounts.side_effect = [[root + "/busy"], [], [], []]
+    with session.lock("box") as fd:
+        session_stop.stop("box", root, fd, force=True)
+    holder.do_umount.assert_called_once_with(root + "/busy", force=True)
 
-    # time.time() sequence:
-    #   1. start_time (first loop)  -> 0
-    #   2. while check              -> 0.1   (enters, still alive)
-    #   3. while check              -> 3.0   (> 2 s, exits loop)
-    #   4. start_time (second loop) -> 4.0
-    #   5. while check              -> 4.1   (enters, now gone)
-    mock_time.time.side_effect = [0, 0.1, 3.0, 4.0, 4.1]
-    mock_time.sleep = MagicMock()
 
-    # get_active_chroot_pids sequence:
-    #  1. Initial check              -> [123]   (triggers SIGTERM)
-    #  2. While-loop iter 1          -> [123]   (still alive, sleep)
-    #  3. After first while-loop     -> [123]   (still alive → SIGKILL)
-    #  4. While-loop iter 1 (kill)   -> []      (break)
-    #  5. After second while-loop    -> []      (done)
-    mock_session.get_active_chroot_pids.side_effect = [
-        [123],
-        [123],
-        [123],
-        [],
-        [],
+def test_reap_escalation_uses_start_times_for_each_signal(tmp_path, monkeypatch):
+    monkeypatch.setattr(session, "_root_identity", lambda name: contextlib.nullcontext(tmp_path.stat()))
+    monkeypatch.setattr(session, "active_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(session, "_chroot_processes", Mock(side_effect=[
+        {101: 5, 102: 6}, {102: 6}, {},
+    ]))
+    monkeypatch.setattr(session, "time", SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    send = Mock()
+    monkeypatch.setattr(session, "_signal_chroot_process", send)
+    assert session.reap_chroot_processes("box", None, signal.SIGTERM, 0, 0, state_fd=33) == []
+    assert [call.args[1:] for call in send.call_args_list] == [
+        (101, 5, signal.SIGTERM), (102, 6, signal.SIGTERM), (102, 6, signal.SIGKILL),
     ]
-    mock_mount.get_active_mounts.return_value = []
-
-    command_unmount(args)
-
-    mock_kill.assert_has_calls(
-        [
-            call(123, signal.SIGTERM),
-            call(123, signal.SIGKILL),
-        ]
-    )
-    mock_session.reset.assert_called_once_with("alpine", state_fd=ANY)
-    mock_mount.unmount_all.assert_called_once_with("/mock/containers/alpine/rootfs", holder=None)
-    mock_log.assert_any_call("Container 'alpine' successfully unmounted.")
 
 
-@patch("chroot_distro.commands.unmount.namespace.clear_isolation_mode")
-@patch("chroot_distro.commands.unmount.namespace.release_holder")
-@patch("chroot_distro.commands.unmount.namespace.get_live_holder")
-@patch("chroot_distro.commands.unmount.container_rootfs", return_value="/mock/containers/alpine/rootfs")
-@patch("os.path.isdir", return_value=True)
-@patch("chroot_distro.commands.unmount.ContainerLock")
-@patch("chroot_distro.commands.unmount.session")
-@patch("chroot_distro.commands.unmount.mount_manager")
-@patch("chroot_distro.commands.unmount.log_info")
-def test_unmount_releases_namespace_holder(
-    mock_log, mock_mount, mock_session, mock_lock, mock_isdir, mock_rootfs, mock_get_holder, mock_release, mock_clear
-):
-    holder = MagicMock()
-    mock_get_holder.return_value = holder
-    mock_session.get_active_chroot_pids.return_value = []
-    mock_mount.get_active_mounts.return_value = []
+def test_reap_does_not_hide_descriptor_signal_failure(tmp_path, monkeypatch):
+    monkeypatch.setattr(session, "_root_identity", lambda name: contextlib.nullcontext(tmp_path.stat()))
+    monkeypatch.setattr(session, "active_sessions", lambda *a, **kw: [])
+    monkeypatch.setattr(session, "_chroot_processes", lambda *a, **kw: {101: 5})
+    monkeypatch.setattr(session, "_signal_chroot_process", Mock(side_effect=OSError(errno.ENOSYS, "no pidfd")))
+    with pytest.raises(ChrootDistroError, match="no pidfd"):
+        session.reap_chroot_processes("box", None, signal.SIGTERM, 0, 0, state_fd=33)
 
-    args = MagicMock()
-    args.container_name = "alpine"
-    command_unmount(args)
 
-    assert mock_mount.unmount_all.call_args_list == [
-        call("/mock/containers/alpine/rootfs", holder=holder),
-        call("/mock/containers/alpine/rootfs", holder=None),
-    ]
-    mock_release.assert_called_once_with("alpine", holder, state_fd=ANY)
-    mock_clear.assert_not_called()
+@pytest.mark.skipif(not hasattr(signal, "pidfd_send_signal"), reason="requires descriptor-based signals")
+def test_signal_can_stop_a_suspended_process():
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        fd = session.open_process(child.pid)
+        try:
+            start = session.start_ticks(fd)
+        finally:
+            os.close(fd)
+        os.kill(child.pid, signal.SIGSTOP)
+        _, status = os.waitpid(child.pid, os.WUNTRACED)
+        assert os.WIFSTOPPED(status)
+        session._signal_chroot_process(os.stat("/"), child.pid, start, signal.SIGKILL, tracked=False)
+        assert child.wait(timeout=5) == -signal.SIGKILL
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait(timeout=5)
+
+
+def test_termux_mount_alias_requires_the_container_root_inode(tmp_path):
+    marker = "/chroot-distro/containers/box/rootfs"
+    root = tmp_path / ("termux" + marker)
+    unrelated = tmp_path / ("other" + marker)
+    root.mkdir(parents=True)
+    unrelated.mkdir(parents=True)
+    lines = [f"dev {path}/proc proc rw 0 0" for path in (unrelated, root)]
+    assert session_stop.mount_manager._mount_aliases(lines, marker, root.stat()) == [(str(root), str(root / "proc"))]

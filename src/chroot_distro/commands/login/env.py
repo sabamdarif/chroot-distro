@@ -241,9 +241,8 @@ def apply_user_env(env: dict, extra_env: list[str]) -> None:
 def persistable_env(entries: list[str]) -> dict[str, str]:
     """Return the ``--env``/``CD_ENV`` entries a later session may inherit.
 
-    A malformed name is dropped and so is a secret-shaped one: this feeds
-    `helpers/session.py`'s options record, which on Termux lives under a
-    `$PREFIX` the default mount set binds into the guest.
+    A malformed name is dropped and so is a secret-shaped one. The retained
+    values are available to later sessions in this mount generation.
     """
     persistable: dict[str, str] = {}
     for entry in entries:

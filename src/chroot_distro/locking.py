@@ -17,6 +17,9 @@ descended O_NOFOLLOW one level at a time and the file is opened as
 removing them. A peer could have installed and locked a regular file since the
 failed open, and deleting it would let another caller take a different lock.
 
+Container locks also take a protected host lock before opening the runtime
+entry. The runtime lock keeps older callers and status hints working.
+
 Only the advisory `.info` file holds the PID and command. Acquire writes the
 record to a fresh inode and renames it into place. A hard link can pass the
 plain-file check on the flock inode, so that inode never receives data writes.
@@ -502,6 +505,41 @@ class ContainerLock(_FlockBase):
         self._dir_parts = _CONTAINER_PARTS
         self._label = "container"
         self._display = name
+        self._guard_fd: int | None = None
+
+    def acquire(self) -> bool:
+        from chroot_distro.helpers.holder_state import open_lock
+
+        if self._lock_path in _held_exclusive:
+            return super().acquire()
+        try:
+            fd = open_lock(RUNTIME_DIR, "container", self._display)
+        except OSError as exc:
+            raise LockConflictError(f"Cannot open protected lock for container '{self._display}': {exc}") from exc
+        try:
+            operation = fcntl.LOCK_EX if self._exclusive else fcntl.LOCK_SH
+            fcntl.flock(fd, operation | fcntl.LOCK_NB)
+            if not super().acquire():
+                return False
+            self._guard_fd = fd
+            if self._exclusive:
+                _held_exclusive.add(self._lock_path)
+            return True
+        except BlockingIOError:
+            return False
+        except OSError as exc:
+            raise LockConflictError(f"Cannot lock container '{self._display}': {exc}") from exc
+        finally:
+            if self._guard_fd != fd:
+                os.close(fd)
+
+    def release(self) -> None:
+        try:
+            super().release()
+        finally:
+            if self._guard_fd is not None:
+                os.close(self._guard_fd)
+                self._guard_fd = None
 
 
 class BuildLock(_FlockBase):
