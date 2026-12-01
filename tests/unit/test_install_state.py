@@ -464,12 +464,7 @@ def test_failed_install_can_be_removed(store, monkeypatch):
     rootfs = marked_tree(store)
     (rootfs / "partial").touch()
     monkeypatch.setattr(paths, "RUNTIME_DIR", str(store.parent))
-    monkeypatch.setattr(remove.session, "get_active_chroot_pids", lambda _: [])
-    monkeypatch.setattr(remove.session, "reset", Mock())
-    monkeypatch.setattr(remove.session, "clear_mount_options", Mock())
-    monkeypatch.setattr(remove.namespace, "get_live_holder", lambda _: None)
-    monkeypatch.setattr(remove.mount_manager, "unmount_all", Mock())
-    monkeypatch.setattr(remove.mount_manager, "get_active_mounts", lambda _, **kw: [])
+    monkeypatch.setattr(remove.session_stop, "stop", Mock())
     remove.command_remove(SimpleNamespace(container_name="box"))
     assert not rootfs.parent.exists()
 

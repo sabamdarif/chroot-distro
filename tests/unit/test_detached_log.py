@@ -312,162 +312,178 @@ def test_log_refuses_symlinked_storage_parents(tmp_path, monkeypatch, platform, 
 
 @pytest.fixture
 def detached(state, monkeypatch):
-    handle = Mock()
-    handle.fileno.return_value = 99
-    sweep = Mock(return_value=[])
-    unmount = Mock()
-    decrement = Mock(return_value=0)
-    clear = Mock()
-    release = Mock()
-    mode = Mock()
+    from chroot_distro.commands.login.chroot_cmd import ChrootConfig
+    from chroot_distro.helpers import session
+
+    root = state.parents[1] / "containers/box/rootfs"
+    root.mkdir(parents=True)
+    monkeypatch.setattr(paths, "CONTAINERS_DIR", str(root.parents[1]))
     holder = SimpleNamespace(pid=123, record=None, _live_ns_flags=Mock(return_value=0))
-    monkeypatch.setattr(login, "_reap_session_processes", sweep)
-    monkeypatch.setattr(login.session, "lock", lambda name: contextlib.nullcontext(77))
-    monkeypatch.setattr(login.session, "decrement", decrement)
-    monkeypatch.setattr(login.session, "clear_mount_options", clear)
-    monkeypatch.setattr(login.mount_manager, "unmount_all", unmount)
-    monkeypatch.setattr(login.namespace, "generation_matches", Mock(return_value=True))
-    monkeypatch.setattr(login.namespace, "release_holder", release)
-    monkeypatch.setattr(login.namespace, "clear_isolation_mode", mode)
-    monkeypatch.setattr(login, "container_rootfs", lambda name: "rootfs")
-    config = SimpleNamespace(rootfs="rootfs", command=["sh"], uid=0, gid=0, groups=[], workdir="/")
-
-    def run():
-        login._run_detached(
-            "box",
-            chroot_config=config,
-            child_env={"KEY": "value"},
-            holder=holder,
-            session_handle=handle,
-            no_new_privs=True,
-        )
-
-    return SimpleNamespace(
-        run=run,
-        handle=handle,
-        sweep=sweep,
-        unmount=unmount,
-        decrement=decrement,
-        clear=clear,
-        release=release,
-        mode=mode,
-        holder=holder,
+    opts = {
+        "shared_display": False, "shared_home": False, "shared_tmp": False,
+        "use_namespaces": False, "isolated": False, "minimal": False, "host_dev": False,
+        "custom_binds": [], "custom_env": {},
+    }
+    prepared = login._PreparedLogin(
+        ChrootConfig(str(root), ["/bin/sh"]), {}, holder, False,
+        session.MountState("a" * 32, None, opts), None, [], "root", False, False,
     )
 
+    def prepare(name, args, fd, *values):
+        if prepared.previous_mounts is None:
+            session.save_mount_state(name, fd, session.MountState("a" * 32, None, None, pending=True))
+        return prepared
 
-@pytest.mark.parametrize("failure", ["log", "devnull", "flags", "spawn", "interrupt"])
+    monkeypatch.setattr(login, "_prepare_login", prepare)
+    monkeypatch.setattr(login.session, "reap_chroot_processes", Mock(return_value=[]))
+    monkeypatch.setattr(login.session_stop, "finish_mount_cleanup", Mock(
+        side_effect=lambda name, rootfs, fd, holder: session.reset(name, state_fd=fd),
+    ))
+    monkeypatch.setattr(login, "enter_chroot", Mock())
+    return SimpleNamespace(args=SimpleNamespace(_run_inner=["sh"], detach=True), prepared=prepared)
+
+
+@pytest.mark.parametrize("failure", ["log", "devnull", "flags", "fork", "after reservation", "interrupt"])
 def test_startup_failures_close_resources_before_shared_teardown(detached, state, monkeypatch, failure):
-    opened = []
-    real_open = login.open_container_log
+    from chroot_distro.helpers.session_registry import active_sessions
 
-    def log_open(name):
+    checked = []
+    real_open_log = login.open_container_log
+    real_open = open
+
+    def open_log(*args, **kwargs):
         if failure == "log":
-            raise OSError("log refused")
-        fd = real_open(name)
-        opened.append(fd)
+            raise OSError("log failed")
+        fd = real_open_log(*args, **kwargs)
+        checked.append(fd)
         return fd
 
-    monkeypatch.setattr(login, "open_container_log", log_open)
-    if failure == "devnull":
-        monkeypatch.setattr(login, "open", Mock(side_effect=OSError("devnull failed")), raising=False)
-    if failure == "flags":
-        detached.holder._live_ns_flags.side_effect = OSError("flags failed")
+    def open_devnull(*args, **kwargs):
+        if failure == "devnull":
+            raise OSError("devnull failed")
+        resource = real_open(*args, **kwargs)
+        checked.append(resource.fileno())
+        return resource
 
-    def spawn(command, **kwargs):
-        opened.append(kwargs["stdin_fd"])
+    def spawn(*args, on_ready, **kwargs):
+        assert active_sessions() == []
         if failure == "interrupt":
             raise KeyboardInterrupt
+        if failure == "after reservation":
+            on_ready(os.getpid())
+            assert active_sessions()[0]["pid"] == os.getpid()
+            raise login.DetachedLaunchError("spawn failed after reservation")
         raise OSError("spawn failed")
 
+    monkeypatch.setattr(login, "open_container_log", open_log)
+    monkeypatch.setattr(login, "open", open_devnull, raising=False)
     monkeypatch.setattr(login, "spawn_detached", spawn)
-
-    def decrement(name, *, state_fd):
-        detached.handle.close.assert_called_once_with()
-        for fd in opened:
-            assert_closed(fd)
-        return 0
-
-    detached.decrement.side_effect = decrement
-    expected = KeyboardInterrupt if failure == "interrupt" else ChrootDistroError
+    if failure == "flags":
+        detached.prepared.holder._live_ns_flags.side_effect = OSError("flags failed")
+    expected = KeyboardInterrupt if failure == "interrupt" else (ChrootDistroError, OSError)
     with pytest.raises(expected):
-        detached.run()
-    detached.decrement.assert_called_once_with("box", state_fd=77)
-    detached.sweep.assert_called_once_with("box", exclude_pid=123)
-    detached.unmount.assert_called_once_with("rootfs", holder=detached.holder)
-    detached.clear.assert_called_once_with("box", state_fd=77)
-    detached.release.assert_called_once_with("box", detached.holder, state_fd=77)
-    detached.mode.assert_not_called()
+        login._command_login_inner_once("box", detached.args)
+    assert active_sessions() == []
+    login.session_stop.finish_mount_cleanup.assert_called_once()
+    for fd in checked:
+        assert_closed(fd)
+    with login.session.lock("box") as fd:
+        assert login.session.load_mount_state("box", fd) is None
 
 
-@pytest.mark.parametrize("gate", ["peer", "survivor"])
-def test_failed_start_preserves_other_sessions_or_surviving_processes(detached, monkeypatch, gate):
-    monkeypatch.setattr(login, "open_container_log", Mock(side_effect=OSError("refused")))
-    if gate == "peer":
-        detached.decrement.return_value = 1
-    else:
-        detached.sweep.return_value = [456]
-    with pytest.raises(ChrootDistroError):
-        detached.run()
-    detached.handle.close.assert_called_once_with()
-    detached.unmount.assert_not_called()
-    detached.clear.assert_not_called()
-    detached.release.assert_not_called()
-    detached.mode.assert_not_called()
-    if gate == "peer":
-        detached.sweep.assert_not_called()
+def test_failed_start_keeps_live_peer_and_existing_options(detached, monkeypatch):
+    from chroot_distro.helpers.session_registry import active_sessions, register_session
+
+    previous = detached.prepared.mounts
+    detached.prepared.previous_mounts = previous
+    with login.session.lock("box") as fd:
+        login.session.save_mount_state("box", fd, previous)
+        peer = register_session(
+            container="box", state_fd=fd, generation=previous.generation, pid=os.getpid(),
+            kind="run", command_argv=["old"], user="root", detached=True,
+        )
+
+    def fail(*args, on_ready, **kwargs):
+        on_ready(os.getpid())
+        raise login.DetachedLaunchError("exec failed")
+
+    monkeypatch.setattr(login, "spawn_detached", fail)
+    with pytest.raises(ChrootDistroError, match="exec failed"):
+        login._command_login_inner_once("box", detached.args)
+    assert [record["command"] for record in active_sessions()] == [["old"]]
+    with login.session.lock("box") as fd:
+        assert login.session.load_mount_state("box", fd) == previous
+    login.session_stop.finish_mount_cleanup.assert_not_called()
+    login.session.reap_chroot_processes.assert_not_called()
+    peer.close()
 
 
-@pytest.mark.parametrize("failure", [None, "output", "close"])
-def test_successful_spawn_hands_off_log_and_never_tears_down(detached, state, monkeypatch, failure):
-    descriptors = []
-    child_copy = []
+def test_failed_start_keeps_pending_state_if_a_guest_survives(detached, monkeypatch):
+    monkeypatch.setattr(login, "spawn_detached", Mock(side_effect=OSError("fork failed")))
+    login.session.reap_chroot_processes.return_value = [888]
+    with pytest.raises(ChrootDistroError, match="888"):
+        login._command_login_inner_once("box", detached.args)
+    with login.session.lock("box") as fd:
+        assert login.session.load_mount_state("box", fd).pending
+    login.session_stop.finish_mount_cleanup.assert_not_called()
 
-    def spawn(command, **kwargs):
-        assert command == ["sh"]
-        assert kwargs["env"] == {"KEY": "value"}
-        assert kwargs["keep_fds"] == (99,)
-        assert kwargs["stdout_fd"] == kwargs["stderr_fd"]
-        log_fd = kwargs["stdout_fd"]
-        assert os.path.samestat(os.fstat(log_fd), (state / "run.log").stat())
-        os.write(log_fd, b"stdout\n")
-        os.write(kwargs["stderr_fd"], b"stderr\n")
-        assert os.read(kwargs["stdin_fd"], 1) == b""
-        descriptors.extend((log_fd, kwargs["stdin_fd"]))
-        child_copy.append(os.dup(log_fd))
-        return 456
+
+@pytest.mark.parametrize("error", [OSError("status pipe failed"), KeyboardInterrupt()])
+def test_uncertain_launch_after_publication_keeps_mounts_and_reservation(detached, monkeypatch, error):
+    from chroot_distro.helpers.session_registry import active_sessions
+
+    def spawn(*args, on_ready, **kwargs):
+        on_ready(os.getpid())
+        raise error
 
     monkeypatch.setattr(login, "spawn_detached", spawn)
-    if failure == "output":
-        monkeypatch.setattr("chroot_distro.message.log_info", Mock(side_effect=OSError("output failed")))
-    elif failure == "close":
-        detached.handle.close.side_effect = OSError("close failed")
-    try:
-        if failure:
-            expected = OSError if failure == "output" else ChrootDistroError
-            with pytest.raises(expected):
-                detached.run()
-        else:
-            detached.run()
-        for fd in descriptors:
-            assert_closed(fd)
-        detached.handle.close.assert_called_once_with()
-        detached.decrement.assert_not_called()
-        detached.unmount.assert_not_called()
-        detached.release.assert_not_called()
-        os.write(child_copy[0], b"child\n")
-        assert (state / "run.log").read_bytes() == b"stdout\nstderr\nchild\n"
-    finally:
-        for fd in child_copy:
-            os.close(fd)
+    expected = KeyboardInterrupt if isinstance(error, KeyboardInterrupt) else ChrootDistroError
+    with pytest.raises(expected):
+        login._command_login_inner_once("box", detached.args)
+    with login.session.lock("box") as fd:
+        assert login.session.load_mount_state("box", fd).retain_detached
+    assert active_sessions()[0]["pid"] == os.getpid()
+    login.session_stop.finish_mount_cleanup.assert_not_called()
 
 
-def test_log_success_path_escapes_control_bytes(detached, monkeypatch, capsys):
-    monkeypatch.setattr(login, "container_log_path", lambda name: "logs/\x1b[31m\nrun.log")
-    monkeypatch.setattr(login, "spawn_detached", Mock(return_value=456))
-    detached.run()
-    output = capsys.readouterr().err
-    assert "logs/\\e[31m\\nrun.log" in output
-    assert "\x1b[31m" not in output
+@pytest.mark.parametrize("fail_after_spawn", [False, True])
+def test_successful_spawn_hands_off_log_and_retains_session(detached, state, monkeypatch, capsys, fail_after_spawn):
+    from chroot_distro.helpers.session_registry import active_sessions
+
+    def spawn(*args, on_ready, stdout_fd, stderr_fd, **kwargs):
+        assert stdout_fd == stderr_fd
+        assert "keep_fds" not in kwargs
+        on_ready(os.getpid())
+        os.write(stdout_fd, b"guest output\n")
+        return os.getpid()
+
+    monkeypatch.setattr(login, "spawn_detached", spawn)
+    monkeypatch.setattr(login, "container_log_path", lambda name: "/log/\x1b[2J")
+    if fail_after_spawn:
+        monkeypatch.setattr(login, "log_info", Mock(side_effect=OSError("output failed")))
+        with pytest.raises(OSError, match="output failed"):
+            login._command_login_inner_once("box", detached.args)
+    else:
+        login._command_login_inner_once("box", detached.args)
+        assert "\x1b[2J" not in capsys.readouterr().err
+    assert (state / "run.log").read_bytes() == b"guest output\n"
+    assert active_sessions()[0]["pid"] == os.getpid()
+    login.session_stop.finish_mount_cleanup.assert_not_called()
+
+
+@pytest.mark.parametrize("issue", ["other owner", "group-write", "world-write"])
+def test_log_refuses_unsafe_ownership_or_permissions(state, monkeypatch, issue):
+    path = state / "run.log"
+    path.write_text("KEEP")
+    mode = 0o644
+    if issue == "other owner":
+        monkeypatch.setattr(paths.os, "geteuid", lambda: path.stat().st_uid + 1)
+    else:
+        mode |= 0o020 if issue == "group-write" else 0o002
+    path.chmod(mode)
+    with pytest.raises(PermissionError, match="unsafe ownership or permissions"):
+        paths.open_container_log("box")
+    assert path.read_text() == "KEEP"
 
 
 def test_real_spawn_uses_validated_log_after_parent_closes_it(state):

@@ -45,7 +45,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 
 from chroot_distro import dirfd
-from chroot_distro.constants import CONTAINERS_DIR, IS_TERMUX, RUNTIME_DIR, SESSIONS_DIR, TERMUX_PREFIX
+from chroot_distro.constants import CONTAINERS_DIR, IS_TERMUX, RUNTIME_DIR, TERMUX_PREFIX
 from chroot_distro.exceptions import (
     ChrootDistroError,
     ContainerNotFoundError,
@@ -76,15 +76,15 @@ def container_data_dir(name: str) -> str:
     return os.path.join(RUNTIME_DIR, "data", name)
 
 
-def open_container_log(name: str) -> int:
-    """Open a singly linked regular log for append under a pinned runtime directory.
+def open_container_log(name: str, *, state_fd: int | None = None) -> int:
+    """Open a singly linked, host-owned log under the pinned runtime directory.
 
     Check links before opening too: unlinking a planted hardlink after open
     can leave the host inode with one link. Refused entries are never modified.
     The caller owns the returned descriptor. Checks detect substitution, not
     links or renames made after the last check.
     """
-    parent_fd = open_container_data_dir(name, create=True)
+    parent_fd = open_container_data_dir(name, create=True) if state_fd is None else os.dup(state_fd)
     fd = None
     try:
         leaf = os.path.basename(container_log_path(name))
@@ -95,6 +95,8 @@ def open_container_log(name: str) -> int:
                 before = None
             if before is not None and (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1):
                 raise OSError(errno.EINVAL, "run log must be a singly linked regular file", leaf)
+            if before is not None and (before.st_uid != os.geteuid() or before.st_mode & 0o022):
+                raise PermissionError(errno.EPERM, "run log has unsafe ownership or permissions", leaf)
             flags = os.O_WRONLY | os.O_APPEND
             if before is None:
                 flags |= os.O_CREAT | os.O_EXCL
@@ -107,9 +109,13 @@ def open_container_log(name: str) -> int:
             current = dirfd.lstat_at(parent_fd, leaf)
             if (
                 opened.st_nlink != 1
+                or opened.st_uid != os.geteuid()
+                or opened.st_mode & 0o022
                 or (before is not None and not os.path.samestat(before, opened))
                 or not stat.S_ISREG(current.st_mode)
                 or current.st_nlink != 1
+                or current.st_uid != os.geteuid()
+                or current.st_mode & 0o022
                 or not os.path.samestat(opened, current)
             ):
                 raise OSError(errno.ESTALE, "run log was replaced or linked during open", leaf)
@@ -325,12 +331,6 @@ def open_container_data_dir(name: str, *, create: bool = False) -> int:
         raise InvalidNameError(f"invalid container name '{name}'.")
     anchor = TERMUX_PREFIX if IS_TERMUX else os.path.dirname(RUNTIME_DIR)
     return _open_storage_dir(container_data_dir(name), anchor, create=create)
-
-
-def open_sessions_dir(*, create: bool = False) -> int:
-    """Pin the session registry below its platform anchor; the caller closes it."""
-    anchor = TERMUX_PREFIX if IS_TERMUX else os.path.dirname(RUNTIME_DIR)
-    return _open_storage_dir(SESSIONS_DIR, anchor, create=create)
 
 
 def _open_storage_dir(path: str, anchor: str, *, create: bool) -> int:

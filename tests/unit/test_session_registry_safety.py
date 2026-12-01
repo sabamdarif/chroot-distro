@@ -1,424 +1,222 @@
-"""Registry publication and pruning stay under the pinned runtime directory."""
+"""Publication and PID identity for the protected session registry."""
 
 import contextlib
-import errno
 import fcntl
-import gc
 import json
 import os
-import select
+import signal
 import stat
-import subprocess
 import sys
-from types import SimpleNamespace
-from unittest.mock import Mock
+import uuid
 
 import pytest
 
-from chroot_distro import atomic, dirfd, paths
+from chroot_distro import paths
 from chroot_distro.exceptions import ChrootDistroError
-from chroot_distro.helpers import session_registry as registry
+from chroot_distro.helpers import holder_state, session, session_registry as registry
+from chroot_distro.syscalls import chroot
+from chroot_distro.syscalls.chroot import spawn_detached
+
+pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="requires Linux procfs")
 
 
 @pytest.fixture
-def sessions(tmp_path, monkeypatch):
-    runtime = tmp_path / "xdg" / "chroot-distro"
+def data_store(tmp_path, monkeypatch):
+    runtime = tmp_path / "runtime"
     monkeypatch.setattr(paths, "IS_TERMUX", False)
     monkeypatch.setattr(paths, "RUNTIME_DIR", str(runtime))
-    monkeypatch.setattr(paths, "SESSIONS_DIR", str(runtime / "sessions"))
-    directory = runtime / "sessions"
-    directory.mkdir(parents=True)
-    return directory
+    monkeypatch.setattr(paths, "CONTAINERS_DIR", str(runtime / "containers"))
+    (runtime / "containers/box/rootfs").mkdir(parents=True)
+    return runtime
 
 
-def register(command=None):
+def register(state_fd, *, pid=None, detached=False, command=None):
     return registry.register_session(
-        container="box", kind="run", command_argv=["sh"] if command is None else command, user="root"
+        container="box", state_fd=state_fd, generation="a" * 32, pid=pid if pid is not None else os.getpid(),
+        kind="run", command_argv=command or ["sh"], user="root", detached=detached,
     )
 
 
-def record_path(sessions):
-    return sessions / f"{os.getpid()}.json"
-
-
-@pytest.mark.parametrize("location", ["temporary", "final"])
-@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
-def test_planted_entries_cannot_overwrite_host_files(sessions, tmp_path, monkeypatch, location, kind):
-    victim = tmp_path / "host"
-    victim.write_text("KEEP")
-    victim.chmod(0o600)
-    final = record_path(sessions)
-    entry = final
-    if location == "temporary":
-        entry = sessions / f"{final.name}.{os.getpid()}.{'00' * 8}.tmp"
-        random_values = iter((bytes(8), b"\x01" * 8))
-        monkeypatch.setattr(atomic.os, "urandom", lambda size: next(random_values))
-    if kind == "symlink":
-        entry.symlink_to(victim)
-    else:
-        os.link(victim, entry)
-    handle = register()
-    assert handle is not None
-    try:
-        assert registry.active_sessions()[0]["container"] == "box"
-        assert stat.S_IMODE(final.stat().st_mode) == 0o644
-        assert not final.is_symlink()
-        assert victim.read_text() == "KEEP"
-        assert stat.S_IMODE(victim.stat().st_mode) == 0o600
-        if location == "temporary":
-            assert os.path.samefile(entry, victim)
-    finally:
-        handle.close()
-
-
-@pytest.mark.parametrize(
-    "platform,part",
-    [
-        ("linux", "runtime"),
-        ("linux", "sessions"),
-        ("termux", "var"),
-        ("termux", "lib"),
-        ("termux", "runtime"),
-        ("termux", "sessions"),
-    ],
-)
-def test_registry_refuses_symlinks_below_platform_anchor(tmp_path, monkeypatch, platform, part):
-    anchor = tmp_path / "anchor"
-    anchor.mkdir()
-    runtime = anchor / ("var/lib/chroot-distro" if platform == "termux" else "chroot-distro")
-    monkeypatch.setattr(paths, "IS_TERMUX", platform == "termux")
-    monkeypatch.setattr(paths, "TERMUX_PREFIX", str(anchor))
-    monkeypatch.setattr(paths, "RUNTIME_DIR", str(runtime))
-    monkeypatch.setattr(paths, "SESSIONS_DIR", str(runtime / "sessions"))
-    target = {"var": anchor / "var", "lib": anchor / "var/lib", "runtime": runtime, "sessions": runtime / "sessions"}[
-        part
-    ]
-    target.parent.mkdir(parents=True, exist_ok=True)
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    victim = outside / "123.json"
-    victim.write_text('{"pid":123}')
-    target.symlink_to(outside, target_is_directory=True)
-    assert register() is None
+def test_register_list_close_and_idempotent_delete(data_store, protected_runtime):
+    with session.lock("box") as fd:
+        handle = register(fd)
+    record, = registry.active_sessions()
+    assert record["pid"] == os.getpid()
+    assert record["container"] == "box"
+    assert record["pid_start"] == registry._process_start(os.getpid())
+    assert stat.S_IMODE((protected_runtime / handle.filename).stat().st_mode) == 0o600
+    handle.close()
+    handle.close()
     assert registry.active_sessions() == []
-    assert list(outside.iterdir()) == [victim]
-    assert victim.read_text() == '{"pid":123}'
 
 
-@pytest.mark.parametrize("termux", [False, True])
-def test_registry_allows_an_alias_at_platform_anchor(tmp_path, monkeypatch, termux):
-    actual = tmp_path / "actual"
-    actual.mkdir()
-    alias = tmp_path / "alias"
-    alias.symlink_to(actual, target_is_directory=True)
-    suffix = "var/lib/chroot-distro" if termux else "chroot-distro"
-    monkeypatch.setattr(paths, "IS_TERMUX", termux)
-    monkeypatch.setattr(paths, "TERMUX_PREFIX", str(alias))
-    monkeypatch.setattr(paths, "RUNTIME_DIR", str(alias / suffix))
-    monkeypatch.setattr(paths, "SESSIONS_DIR", str(alias / suffix / "sessions"))
-    handle = register()
-    assert handle is not None
-    try:
-        final = record_path(actual / suffix / "sessions")
-        assert stat.S_IMODE(final.stat().st_mode) == 0o644
-        assert registry.active_sessions()[0]["container"] == "box"
-    finally:
-        handle.close()
+def test_guest_visible_registry_is_never_authority(data_store):
+    old = data_store / "sessions" / f"{os.getpid()}.json"
+    old.parent.mkdir()
+    old.write_text(json.dumps({"container": "../host", "pid": os.getpid(), "start_time": 1}))
+    with old.open() as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert registry.active_sessions() == []
+    assert old.exists()
 
 
-@pytest.mark.parametrize("failure", [None, OSError, KeyboardInterrupt])
-@pytest.mark.parametrize("parent", ["runtime", "sessions"])
-def test_publication_and_cleanup_keep_parent_pin(sessions, tmp_path, monkeypatch, parent, failure):
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    target = sessions if parent == "sessions" else sessions.parent
-    moved = tmp_path / "moved"
-    relative = sessions.relative_to(target)
-    real_replace = os.replace
-
-    def replace(src, dst, **kwargs):
-        target.rename(moved)
-        target.symlink_to(outside, target_is_directory=True)
-        (outside / src).write_text("KEEP TEMP")
-        (outside / dst).write_text("KEEP FINAL")
-        if failure is not None:
-            raise failure("publication failed")
-        return real_replace(src, dst, **kwargs)
-
-    monkeypatch.setattr(atomic.os, "replace", replace)
-    if failure is KeyboardInterrupt:
-        with pytest.raises(KeyboardInterrupt):
-            register()
-        handle = None
-    else:
-        handle = register()
-    try:
-        assert (handle is not None) == (failure is None)
-        pinned = moved / relative
-        assert not list(pinned.glob("*.tmp"))
-        assert record_path(pinned).exists() == (failure is None)
-        assert sorted(p.read_text() for p in outside.iterdir()) == ["KEEP FINAL", "KEEP TEMP"]
-    finally:
-        if handle is not None:
-            handle.close()
+@pytest.mark.parametrize("changed", ["start", "boot"])
+def test_reused_pid_and_old_boot_are_not_live(data_store, protected_runtime, changed):
+    with session.lock("box") as fd:
+        handle = register(fd, detached=True)
+        path = protected_runtime / handle.filename
+        data = json.loads(path.read_text())
+        data.update({"boot": "old"} if changed == "boot" else {"pid_start": data["pid_start"] + 1})
+        path.write_text(json.dumps(data))
+        assert registry.active_sessions() == []
+        assert path.exists()
+        assert registry.active_sessions("box", state_fd=fd, prune=True) == []
+        assert not path.exists()
 
 
-def test_staging_substitution_does_not_publish_or_chmod_host_file(sessions, tmp_path, monkeypatch):
-    victim = tmp_path / "host"
-    victim.write_text("KEEP")
-    victim.chmod(0o600)
-    real_fsync = os.fsync
-
-    def fsync(fd):
-        if stat.S_ISREG(os.fstat(fd).st_mode):
-            (temporary,) = sessions.glob("*.tmp")
-            temporary.unlink()
-            temporary.symlink_to(victim)
-        real_fsync(fd)
-
-    monkeypatch.setattr(atomic.os, "fsync", fsync)
-    assert register() is None
-    assert not record_path(sessions).exists()
-    assert not list(sessions.iterdir())
-    assert victim.read_text() == "KEEP"
-    assert stat.S_IMODE(victim.stat().st_mode) == 0o600
+def test_a_live_foreground_owner_keeps_the_reservation_while_exiting(data_store, protected_runtime):
+    with session.lock("box") as fd:
+        handle = register(fd)
+        path = protected_runtime / handle.filename
+        data = json.loads(path.read_text())
+        data["pid_start"] += 1
+        path.write_text(json.dumps(data))
+        assert registry.active_sessions() == []
+        assert len(session.live_sessions("box", fd, session.MountState("a" * 32, None, {}))) == 1
 
 
-@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="requires descriptor inventory")
-@pytest.mark.parametrize("operation", ["dup", "fdopen", "set_inheritable", "replace", "fsync"])
-@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
-def test_failed_publication_closes_all_descriptors(sessions, monkeypatch, operation, error):
-    before = set(os.listdir("/proc/self/fd"))
-    original = getattr(os, operation)
-
-    def fail(*args, **kwargs):
-        if operation == "dup" and stat.S_ISDIR(os.fstat(args[0]).st_mode):
-            return original(*args, **kwargs)
-        raise error("injected failure")
-
-    with monkeypatch.context() as patcher:
-        patcher.setattr(os, operation, fail)
-        if error is KeyboardInterrupt:
-            with pytest.raises(KeyboardInterrupt):
-                register()
+@pytest.mark.parametrize("entry", ["symlink", "hardlink", "fifo", "directory"])
+def test_unsafe_protected_records_are_rejected(data_store, protected_runtime, tmp_path, entry):
+    with session.lock("box"):
+        path = protected_runtime / (registry._prefix("box") + uuid.uuid4().hex + ".json")
+        victim = tmp_path / "victim"
+        victim.write_text("KEEP")
+        if entry == "symlink":
+            path.symlink_to(victim)
+        elif entry == "hardlink":
+            os.link(victim, path)
+        elif entry == "fifo":
+            os.mkfifo(path)
         else:
-            assert register() is None
-    assert not list(sessions.glob("*.tmp"))
-    assert registry.active_sessions() == []
-    assert set(os.listdir("/proc/self/fd")) == before
+            path.mkdir()
+        with pytest.raises(ChrootDistroError, match="Cannot verify session"):
+            registry.active_sessions()
+        assert victim.read_text() == "KEEP"
 
 
-def test_handle_close_is_idempotent_and_drop_releases_lock(sessions):
-    handle = register()
-    assert handle is not None
-    handle.close()
-    handle.close()
-    with pytest.raises(ValueError, match="closed"):
-        handle.fileno()
-    assert registry.active_sessions() == []
-    handle = register()
-    assert handle is not None
-    fd = handle.fileno()
-    del handle
-    gc.collect()
-    with pytest.raises(OSError) as exc:
-        os.fstat(fd)
-    assert exc.value.errno == errno.EBADF
-    assert registry.active_sessions() == []
+@pytest.mark.parametrize("changed", [
+    {"container": "../../host"}, {"pid": True}, {"pid": 0}, {"start_time": float("inf")},
+    {"command": [True]}, {"detached": 1},
+])
+def test_record_shape_is_checked_before_output(data_store, protected_runtime, changed):
+    with session.lock("box") as fd:
+        handle = register(fd)
+        path = protected_runtime / handle.filename
+        data = json.loads(path.read_text())
+        path.write_text(json.dumps({**data, **changed}))
+        with pytest.raises(ChrootDistroError, match="invalid session record"):
+            registry.active_sessions()
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="requires inherited flock across exec")
-def test_session_lock_survives_exec_and_parent_handle_close(sessions):
-    handle = register()
-    assert handle is not None
-    ready_r, ready_w = os.pipe()
-    release_r, release_w = os.pipe()
-    child = None
-    try:
-        child = subprocess.Popen(
-            [
-                sys.executable,
-                "-c",
-                "import os,sys; os.write(int(sys.argv[1]),b'K'); os.read(int(sys.argv[2]),1)",
-                str(ready_w),
-                str(release_r),
-            ],
-            pass_fds=(handle.fileno(), ready_w, release_r),
-        )
-        os.close(ready_w)
-        os.close(release_r)
-        assert select.select([ready_r], [], [], 5)[0]
-        assert os.read(ready_r, 1) == b"K"
-        handle.close()
-        assert registry.active_sessions()[0]["pid"] == os.getpid()
-        os.write(release_w, b"X")
-        assert child.wait(timeout=5) == 0
-        assert registry.active_sessions() == []
-    finally:
-        handle.close()
-        for fd in (ready_r, ready_w, release_r, release_w):
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        if child is not None and child.poll() is None:
-            child.kill()
-            child.wait(timeout=5)
+@pytest.mark.parametrize("operation", ["link", "fsync"])
+@pytest.mark.parametrize("error", [OSError, KeyboardInterrupt])
+def test_failed_publication_closes_all_descriptors(data_store, protected_runtime, monkeypatch, operation, error):
+    with session.lock("box") as fd:
+        before = set(os.listdir("/proc/self/fd"))
 
+        def fail(*args, **kwargs):
+            raise error("publication failed")
 
-def test_detached_spawn_failure_releases_session_record(sessions, monkeypatch):
-    from chroot_distro.commands import login
-
-    handle = register()
-    assert handle is not None
-    unmount = Mock()
-    monkeypatch.setattr(login, "container_rootfs", lambda name: "rootfs")
-    monkeypatch.setattr(login, "_reap_session_processes", Mock(return_value=[]))
-    monkeypatch.setattr(login, "spawn_detached", Mock(side_effect=OSError("fork failed")))
-    monkeypatch.setattr(
-        login,
-        "session",
-        SimpleNamespace(
-            lock=lambda name: contextlib.nullcontext(None),
-            decrement=lambda *args, **kwargs: 0,
-            clear_mount_options=Mock(),
-        ),
-    )
-    monkeypatch.setattr(login, "mount_manager", SimpleNamespace(unmount_all=unmount))
-    try:
-        with pytest.raises(ChrootDistroError, match="fork failed"):
-            login._run_detached(
-                "box", chroot_config=SimpleNamespace(command=["sh"]), child_env={}, holder=None, session_handle=handle
-            )
-        unmount.assert_called_once_with("rootfs", holder=None)
-        assert registry.active_sessions() == []
-    finally:
-        handle.close()
-
-
-@pytest.mark.parametrize("kind", ["symlink", "fifo", "directory"])
-def test_reader_refuses_nonregular_entries(sessions, tmp_path, kind):
-    victim = tmp_path / "host"
-    victim.write_text('{"pid":123}')
-    entry = sessions / "123.json"
-    if kind == "symlink":
-        entry.symlink_to(victim)
-    elif kind == "fifo":
-        os.mkfifo(entry)
-    else:
-        entry.mkdir()
-    assert registry.active_sessions() == []
-    assert entry.lstat()
-    assert victim.read_text() == '{"pid":123}'
-
-
-@pytest.mark.parametrize("error", [errno.EIO, errno.EBADF, errno.ENOLCK])
-def test_unexpected_flock_error_does_not_prove_liveness_or_prune(sessions, monkeypatch, error):
-    entry = record_path(sessions)
-    entry.write_text('{"pid":123}')
-    monkeypatch.setattr(fcntl, "flock", Mock(side_effect=OSError(error, "flock failed")))
-    assert registry.active_sessions() == []
-    assert entry.read_text() == '{"pid":123}'
-
-
-def test_reader_and_lock_probe_use_same_inode(sessions, monkeypatch):
-    handle = register()
-    assert handle is not None
-    final = record_path(sessions)
-    real_flock = fcntl.flock
-
-    def flock(fd, operation):
-        final.rename(sessions / "old")
-        final.write_text('{"container":"replacement"}')
-        return real_flock(fd, operation)
-
-    monkeypatch.setattr(fcntl, "flock", flock)
-    try:
-        assert registry.active_sessions()[0]["container"] == "box"
-        assert json.loads(final.read_text())["container"] == "replacement"
-    finally:
-        handle.close()
-
-
-def test_pruning_keeps_directory_pin_after_parent_swap(sessions, tmp_path, monkeypatch):
-    final = record_path(sessions)
-    final.write_text('{"pid":123}')
-    outside = tmp_path / "outside"
-    outside.mkdir()
-    victim = outside / final.name
-    victim.write_text("KEEP")
-    moved = tmp_path / "moved"
-    real_listdir = os.listdir
-
-    def listdir(fd):
-        sessions.rename(moved)
-        sessions.symlink_to(outside, target_is_directory=True)
-        return real_listdir(fd)
-
-    monkeypatch.setattr(registry.os, "listdir", listdir)
-    assert registry.active_sessions() == []
-    assert not (moved / final.name).exists()
-    assert victim.read_text() == "KEEP"
-
-
-def test_pruning_refuses_entry_substituted_before_identity_check(sessions, monkeypatch):
-    final = record_path(sessions)
-    final.write_text('{"pid":123}')
-    real_lstat = dirfd.lstat_at
-
-    def lstat(directory_fd, name):
-        final.rename(sessions / "old")
-        final.write_text("KEEP REPLACEMENT")
-        return real_lstat(directory_fd, name)
-
-    monkeypatch.setattr(dirfd, "lstat_at", lstat)
-    assert registry.active_sessions() == []
-    assert final.read_text() == "KEEP REPLACEMENT"
-
-
-@pytest.mark.parametrize("payload", [b"x" * (1024 * 1024 + 1), b"[" * 20000 + b"0" + b"]" * 20000, b"\xff", b"{bad"])
-def test_locked_invalid_record_is_skipped_without_pruning(sessions, payload):
-    entry = record_path(sessions)
-    entry.write_bytes(payload)
-    with entry.open("rb") as fh:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        assert registry.active_sessions() == []
-        assert entry.read_bytes() == payload
-
-
-def test_writer_and_reader_share_exact_ascii_size_limit(sessions, monkeypatch):
-    monkeypatch.setattr(registry.time, "time", lambda: 1.0)
-    handle = register(["\u2603"])
-    assert handle is not None
-    try:
-        baseline = record_path(sessions).read_bytes()
-        assert b"\\u2603" in baseline
-        assert baseline.endswith(b"\n")
-    finally:
-        handle.close()
-    command = "\u2603" + "x" * (registry._RECORD_LIMIT - len(baseline))
-    handle = register([command])
-    assert handle is not None
-    try:
-        assert record_path(sessions).stat().st_size == registry._RECORD_LIMIT
-        assert registry.active_sessions()[0]["command"] == [command]
-        assert register([command + "x"]) is None
-        assert registry.active_sessions()[0]["command"] == [command]
-    finally:
-        handle.close()
-
-
-@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="requires descriptor inventory")
-@pytest.mark.parametrize("operation", ["listdir", "loads"])
-def test_reader_interrupt_closes_descriptors_without_releasing_holder(sessions, monkeypatch, operation):
-    handle = register()
-    assert handle is not None
-    before = set(os.listdir("/proc/self/fd"))
-    try:
         with monkeypatch.context() as patcher:
-            target = registry.os if operation == "listdir" else registry.json
-            patcher.setattr(target, operation, Mock(side_effect=KeyboardInterrupt))
-            with pytest.raises(KeyboardInterrupt):
-                registry.active_sessions()
+            patcher.setattr(os, operation, fail)
+            expected = KeyboardInterrupt if error is KeyboardInterrupt else ChrootDistroError
+            with pytest.raises(expected, match="publication failed"):
+                register(fd)
+        assert not list(protected_runtime.glob("*.tmp"))
+        assert registry.active_sessions() == []
         assert set(os.listdir("/proc/self/fd")) == before
-        assert registry.active_sessions()[0]["container"] == "box"
+
+
+def test_a_held_record_stays_readable_when_size_limit_rejects_new_registration(data_store, protected_runtime, monkeypatch):
+    monkeypatch.setattr(registry.time, "time", lambda: 1.0)
+    with session.lock("box") as fd:
+        first = register(fd, command=["☃"])
+        size = (protected_runtime / first.filename).stat().st_size
+        command = "☃" + "x" * (registry._RECORD_LIMIT - size)
+        first.close()
+        handle = register(fd, command=[command])
+        assert (protected_runtime / handle.filename).stat().st_size == registry._RECORD_LIMIT
+        with pytest.raises(ChrootDistroError, match="size limit"):
+            register(fd, command=[command + "x"])
+        assert registry.active_sessions()[0]["command"] == [command]
+
+
+def test_real_detached_exit_updates_registry_without_guest_registry_fd(data_store, tmp_path):
+    output = tmp_path / "out"
+    gate = tmp_path / "finish"
+    program = (
+        "import os, sys, time\n"
+        "print(os.getpid(), sorted(os.listdir('/proc/self/fd')), flush=True)\n"
+        "while not os.path.exists(sys.argv[1]): time.sleep(.01)"
+    )
+    with session.lock("box") as fd, output.open("wb") as stream, open(os.devnull) as stdin:
+        pid = spawn_detached(
+            [sys.executable, "-c", program, str(gate)],
+            stdin_fd=stdin.fileno(), stdout_fd=stream.fileno(), stderr_fd=stream.fileno(),
+            on_ready=lambda pid: register(fd, pid=pid, detached=True),
+        )
+    try:
+        assert registry.active_sessions()[0]["pid"] == pid
+        gate.touch()
+        assert os.waitpid(pid, 0)[1] == 0
+        assert output.read_text().strip() == f"{pid} ['0', '1', '2', '3']"
+        assert registry.active_sessions() == []
+        with session.lock("box") as fd:
+            assert registry.active_sessions("box", state_fd=fd, prune=True) == []
     finally:
-        handle.close()
+        with contextlib.suppress(ChildProcessError):
+            if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+
+
+def test_missing_procfs_does_not_look_like_a_stale_registry(data_store, monkeypatch):
+    with session.lock("box") as fd:
+        register(fd, detached=True)
+
+        def missing():
+            raise FileNotFoundError("proc boot ID missing")
+
+        monkeypatch.setattr(holder_state, "boot_id", missing)
+        with pytest.raises(ChrootDistroError, match="proc boot ID missing"):
+            registry.active_sessions("box", state_fd=fd, prune=True)
+
+
+@pytest.mark.parametrize("publish_fails", [False, True])
+def test_real_foreground_exec_waits_for_publication(tmp_path, monkeypatch, publish_fails):
+    prepared = tmp_path / "prepared"
+    executed = tmp_path / "executed"
+
+    def setup(*args, **kwargs):
+        prepared.write_text(str(os.getpid()))
+
+    def exec_guest(*args):
+        executed.write_text(str(os.getpid()))
+        os._exit(0)
+
+    def publish(pid):
+        assert prepared.read_text() == str(pid)
+        assert pid != os.getpid()
+        assert not executed.exists()
+        if publish_fails:
+            raise ChrootDistroError("publication failed")
+
+    monkeypatch.setattr(chroot, "enter_chroot", setup)
+    monkeypatch.setattr(chroot, "_try_exec", exec_guest)
+    if publish_fails:
+        with pytest.raises(ChrootDistroError, match="publication failed"):
+            chroot.chroot_and_run("/guest", ["guest"], on_ready=publish)
+        assert not executed.exists()
+    else:
+        assert chroot.chroot_and_run("/guest", ["guest"], on_ready=publish).returncode == 0
+        assert executed.read_text() == prepared.read_text()

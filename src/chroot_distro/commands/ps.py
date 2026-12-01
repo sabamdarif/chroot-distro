@@ -2,13 +2,10 @@
 # Copyright (C) 2025-2026 Md Arif
 """`chroot-distro ps`: list the container sessions that are alive right now.
 
-`session_registry.active_sessions` prunes dead entries itself, so the registry is
-taken as authoritative and this file only formats. What it adds is the untracked
-row: `containers_with_active_pids` scans /proc for processes chrooted into a
-container the registry knows nothing about, which is what a session whose parent
-died leaves behind. A container with any live tracked session owns all of its
-processes and never gets such a row, and a process descending from a tracked PID is
-dropped too, since a double-forked child reparented to init is not an orphan.
+`session_registry.active_sessions` verifies the saved PID and its start ticks.
+Untracked rows come from matching a process's root inode to an installed rootfs.
+A container with a live session suppresses its untracked row, including helpers
+that have reparented to init. Ancestry alone does not change another rootfs's row.
 
 `--quiet` prints bare PIDs to stdout so `kill` or `xargs` can consume them; the
 table goes to stderr, like every other human-facing output here. `--json` is the
@@ -25,8 +22,7 @@ import shlex
 import time
 
 from chroot_distro.constants import PROGRAM_NAME
-from chroot_distro.helpers.session import has_tracked_ancestor
-from chroot_distro.helpers.session_registry import active_sessions, containers_with_active_pids
+from chroot_distro.helpers.session_registry import active_sessions, containers_with_active_pids, matches_process
 from chroot_distro.message import C, emit_json, escape_controls, msg, quote_path, stdout_output
 
 # Fixed columns (everything except the trailing, space-filling COMMAND).
@@ -39,32 +35,18 @@ def command_ps(args) -> None:
     quiet = getattr(args, "quiet", False)
     sessions = active_sessions()
 
-    # Collect PIDs already tracked by the registry so we can detect orphans.
-    tracked_pids: set[int] = {sess.get("pid", -1) for sess in sessions}
-    # Containers that already have at least one live tracked session. Any
-    # extra processes sharing such a container's rootfs are that session's
-    # own children (e.g. a browser's helper processes, which double-fork and
-    # get reparented to init, breaking the /proc parent chain), not orphans,
-    # so a tracked container never gets an "untracked" row.
-    tracked_containers: set[str] = {str(sess.get("container", "")) for sess in sessions}
+    tracked_pids = {sess["pid"]: sess["pid_start"] for sess in sessions}
+    tracked_containers = {sess["container"] for sess in sessions}
 
     # Fallback: scan /proc/*/root for container processes not in the registry.
     # Group by container so the table shows one row per container, not per PID.
     untracked_rows: list[tuple[str, str, str, str, str, str]] = []
     all_untracked_pids: list[str] = []  # flat list for --quiet mode
     untracked_by_container: dict[str, list[int]] = {}  # kept for --json
-    try:
-        untracked = containers_with_active_pids()
-    except Exception:
-        untracked = {}
-    for cname, pids in untracked.items():
-        # A container with a live tracked session owns all of its processes;
-        # skip it entirely. Only containers with no tracked session at all can
-        # have genuine orphans, and even there a process descending from a
-        # tracked PID via the /proc parent chain is dropped.
+    for cname, pids in containers_with_active_pids().items():
         if cname in tracked_containers:
             continue
-        orphan_pids = [p for p in pids if not has_tracked_ancestor(p, tracked_pids)]
+        orphan_pids = [pid for pid in pids if pid not in tracked_pids or not matches_process(pid, tracked_pids[pid])]
         if orphan_pids:
             all_untracked_pids.extend(str(p) for p in orphan_pids)
             untracked_by_container[cname] = orphan_pids

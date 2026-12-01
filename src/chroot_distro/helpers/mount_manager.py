@@ -70,7 +70,7 @@ from chroot_distro.dirfd import _chmod_fd, _mount_id
 from chroot_distro.exceptions import MountError, MountRefusedError, MountRollbackError
 from chroot_distro.helpers import mount_targets
 from chroot_distro.message import warn
-from chroot_distro.paths import container_rootfs_exec_marker
+from chroot_distro.paths import container_rootfs_exec_marker, open_container_rootfs
 from chroot_distro.syscalls._constants import (
     MS_BIND,
     MS_NOEXEC,
@@ -450,15 +450,10 @@ def safe_unmount(target: str, holder: NamespaceHolder | None = None) -> None:
     if holder is not None:
         if not is_mounted(target, holder=holder):
             return
-        # Unmount inside the holder's mount namespace. do_umount already retries
-        # with a lazy unmount. If even that fails (e.g. a special submount such
-        # as sys/firmware/efi/efivars pulled in by a recursive /sys bind under a
-        # user namespace), it is non-fatal: the holder's mount namespace is torn
-        # down in full when the holder is killed, so nothing leaks.
         try:
             holder.do_umount(target)
         except (MountError, OSError) as e:
-            log.debug("Non-fatal: unmount of %s inside namespace failed: %s", target, e)
+            log.debug("Unmount of %s inside namespace failed: %s", target, e)
         return
 
     try:
@@ -648,150 +643,113 @@ def unmount_all(rootfs: str, holder: NamespaceHolder | None = None) -> None:
         release_rootfs_exec(rootfs)
 
 
-def _sweep_matching_mounts(marker: str) -> int:
-    """Unmount every mount whose mount point contains *marker*, deepest first.
-
-    Matches raw /proc/self/mounts entries by substring so that aliases of
-    the same rootfs under different prefixes (/data/data, /data/user/0,
-    /data_mirror/...) and recursive rootfs/.../rootfs phantom paths are all
-    caught. EINVAL/ENOENT mean the mount is already gone; anything else
-    falls back to a lazy unmount. Returns the number of removed mounts.
-    """
-    try:
-        with open("/proc/self/mounts") as f:
-            lines = f.readlines()
-    except OSError:
-        return 0
-    targets: list[str] = []
+def _mount_aliases(lines: list[str], marker: str, root: os.stat_result) -> list[tuple[str, str]]:
+    mounts = []
     for line in lines:
-        parts = line.strip().split()
-        if len(parts) < 2:
+        fields = line.split()
+        if len(fields) < 2:
             continue
-        mount_point = decode_mount_path(parts[1])
-        if marker + "/" in mount_point or mount_point.endswith(marker):
-            targets.append(mount_point)
-    targets.sort(key=lambda p: len(p.split(os.sep)), reverse=True)
-    removed = 0
-    for target in targets:
-        if target.endswith(marker):
-            try:
-                release_rootfs_exec(target, clear_marker=False)
-            except (OSError, MountError):
-                log.debug("deep-clean: failed to release rootfs bind at %s", target, exc_info=True)
+        target = decode_mount_path(fields[1])
+        prefix, marker_found, suffix = target.partition(marker)
+        if not marker_found or (suffix and not suffix.startswith("/")):
             continue
+        alias = prefix + marker
         try:
-            native_umount(target)
-            removed += 1
-        except OSError as e:
-            if e.errno in (errno.EINVAL, errno.ENOENT):
+            if os.path.samestat(root, os.stat(alias, follow_symlinks=False)):
+                mounts.append((alias, target))
+        except FileNotFoundError:
+            continue
+    return sorted(mounts, key=lambda entry: entry[1].count("/"), reverse=True)
+
+
+def _clean_mount_aliases(marker: str, root: os.stat_result, *, verify: bool) -> None:
+    with open("/proc/self/mounts", errors="surrogateescape") as stream:
+        mounts = _mount_aliases(stream.readlines(), marker, root)
+    for alias, target in mounts:
+        if alias == target:
+            with contextlib.suppress(MountError):
+                release_rootfs_exec(alias, clear_marker=False)
+            continue
+        root_fd = mount_targets.open_rootfs_fd(alias)
+        try:
+            if not os.path.samestat(root, os.fstat(root_fd)):
+                raise MountError(f"Rootfs alias changed during cleanup at {alias}.")
+            parts = target.removeprefix(alias + "/").split("/")
+            fd = mount_targets.resolve_mount_target(alias, parts, want="any", create=False, rootfs_fd=root_fd)
+            if fd is not None:
+                try:
+                    safe_unmount(fd_path(fd))
+                finally:
+                    os.close(fd)
+        finally:
+            os.close(root_fd)
+    if verify:
+        with open("/proc/self/mounts", errors="surrogateescape") as stream:
+            if _mount_aliases(stream.readlines(), marker, root):
+                raise MountError("Active mounts remain in a container mount namespace.")
+
+
+def _clean_other_mount_namespaces(marker: str, root: os.stat_result) -> None:
+    from chroot_distro.syscalls._constants import CLONE_NEWNS
+    from chroot_distro.syscalls._libc import py_setns
+
+    seen = {os.readlink("/proc/self/ns/mnt")}
+    proc = os.open("/proc", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for name in os.listdir(proc):
+            if not name.isascii() or not name.isdecimal():
                 continue
-            try:
-                native_umount(target, lazy=True)
-                removed += 1
-            except OSError:
-                log.debug("deep-clean: failed to unmount %s", target, exc_info=True)
-    return removed
-
-
-def _pids_with_container_mounts(marker: str) -> list[int]:
-    """Return one PID per distinct mount namespace whose table contains *marker*.
-
-    Scans /proc/<pid>/ns/mnt symlinks to deduplicate namespaces, skips the
-    caller's own namespace, and pre-filters by reading /proc/<pid>/mounts so
-    only namespaces that actually hold container mounts are visited.
-    """
-    seen: set[str] = set()
-    pids: list[int] = []
-    try:
-        entries = os.listdir("/proc")
-    except OSError:
-        return pids
-    try:
-        own_ns = os.readlink("/proc/self/ns/mnt")
-    except OSError:
-        own_ns = ""
-    for entry in entries:
-        if not entry.isdigit():
-            continue
-        pid = int(entry)
-        try:
-            ns_id = os.readlink(f"/proc/{pid}/ns/mnt")
-        except OSError:
-            continue
-        if ns_id in seen or ns_id == own_ns:
-            continue
-        seen.add(ns_id)
-        try:
-            with open(f"/proc/{pid}/mounts") as f:
-                if marker not in f.read():
+            with contextlib.ExitStack() as stack:
+                try:
+                    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=proc)
+                    stack.callback(os.close, fd)
+                    tag = os.readlink("ns/mnt", dir_fd=fd)
+                    if tag in seen:
+                        continue
+                    table = os.open("mounts", os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+                    with os.fdopen(table, errors="surrogateescape") as stream:
+                        relevant = any(marker in line for line in stream)
+                except (FileNotFoundError, PermissionError, ProcessLookupError):
                     continue
-        except OSError:
-            continue
-        pids.append(pid)
-    return pids
+                if not relevant:
+                    continue
+                try:
+                    ns = os.open("ns/mnt", os.O_RDONLY, dir_fd=fd)
+                    stack.callback(os.close, ns)
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                verified = os.readlink(f"/proc/self/fd/{ns}")
+                if verified != tag:
+                    raise MountError("A mount namespace changed during container cleanup. Retry unmount.")
+                child = os.fork()
+                if child == 0:
+                    try:
+                        py_setns(ns, CLONE_NEWNS)
+                        _clean_mount_aliases(marker, root, verify=True)
+                        os._exit(0)
+                    except BaseException:
+                        os._exit(1)
+                _, status = os.waitpid(child, 0)
+                if status != 0:
+                    raise MountError(f"Could not verify container mounts in {tag}.")
+                seen.add(tag)
+    finally:
+        os.close(proc)
 
 
 def deep_clean_container_mounts(container_name: str) -> None:
-    """Remove a container's mounts from the init (global) mount namespace.
-
-    Stale mounts created in the global namespace (e.g. by earlier
-    ``su --mount-master`` runs) propagate into app namespaces as slave
-    copies. Unmounting a slave never removes its master, so they cannot be
-    cleaned from a per-session namespace. Entering PID 1's mount namespace
-    and unmounting the origin mounts propagates the removal to every slave,
-    which also clears the copies visible inside the Termux app namespace.
-
-    The global-namespace sweep runs in a forked child so the caller's own
-    mount namespace is never changed. Requires root; every failure is
-    non-fatal and merely logged (a reboot then remains the fallback).
-    """
-    from chroot_distro.syscalls._constants import CLONE_NEWNS
-    from chroot_distro.syscalls.nsenter import enter_namespaces
-
-    if os.getuid() != 0:
-        return
-
+    """Clear Termux aliases and verify every reachable matching mount namespace."""
     marker = f"/chroot-distro/containers/{container_name}/rootfs"
-
-    # Sweep the caller's namespace first: the substring match catches
-    # aliases and phantom paths the rootfs-prefix walk in unmount_all
-    # cannot see.
-    _sweep_matching_mounts(marker)
-
-    # Sweep every other mount namespace that still holds container mounts.
-    # The stale origins are not necessarily in init's namespace:
-    # `su --mount-master` enters magiskd's namespace (where /data_mirror
-    # lives), and the copies propagated into app namespaces are MNT_LOCKED
-    # slaves whose umount2 fails with EINVAL locally. Unmounting at the true
-    # origin propagates the removal to every slave, locked ones included.
-    for pid in _pids_with_container_mounts(marker):
-        child = os.fork()
-        if child == 0:
-            # --- child: enter the target mount namespace and sweep ---
-            try:
-                enter_namespaces(pid, CLONE_NEWNS)
-                _sweep_matching_mounts(marker)
-                os._exit(0)
-            except BaseException:
-                os._exit(1)
-        _, status = os.waitpid(child, 0)
-        if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
-            log.debug("deep-clean: sweep failed for mount namespace of pid %d", pid)
-
-    # Final pass in the caller's namespace: origin unmounts above may have
-    # already cleared everything via propagation.
-    _sweep_matching_mounts(marker)
-
+    root_fd = open_container_rootfs(container_name)
     try:
-        with open("/proc/self/mounts") as f:
-            still_present = marker in f.read()
-    except OSError:
-        still_present = False
-    if still_present:
-        warn(
-            "Some stale container mounts could not be removed from their "
-            "origin mount namespace; a device reboot may be required."
-        )
+        root = os.fstat(root_fd)
+        _clean_mount_aliases(marker, root, verify=False)
+        _clean_other_mount_namespaces(marker, root)
+        _clean_mount_aliases(marker, root, verify=True)
+    except OSError as exc:
+        raise MountError(f"Could not verify mount cleanup for '{container_name}': {exc}") from exc
+    finally:
+        os.close(root_fd)
 
 
 def ensure_no_mounts(rootfs: str, holder: NamespaceHolder | None = None) -> None:

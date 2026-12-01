@@ -33,12 +33,10 @@ container that will not start is worse than one sharing a keyring. The seccomp
 denylist (`syscalls/seccomp.py`) installs last, before the identity change:
 it needs the privilege, and the keyring it denies must already be joined.
 
-`spawn_detached` clears close-on-exec on `keep_fds` deliberately: a caller passing
-a lock descriptor needs the flock to survive the exec, since that is what goes on
-signalling that the session is alive. Everything else is closed before the exec:
-a descriptor the child does not need is a way out of the rootfs (a session's
-PTY master still names a host file), so each forked child runs
-`_close_fds_above` between its own setup and the exec.
+The guest waits at a startup gate when login or run needs to publish a session.
+Temporary startup descriptors close before exec, including on cancellation.
+`spawn_detached` preserves only its standard streams and descriptors explicitly
+requested through `keep_fds`. Session state stays in the host.
 
 `_try_exec` retries through the binary's own PT_INTERP when a direct execve fails
 with ENOENT or EACCES on a binary that plainly exists. That is an Android/Termux
@@ -65,6 +63,7 @@ import typing
 from chroot_distro.syscalls._constants import PR_SET_NO_NEW_PRIVS
 from chroot_distro.syscalls._libc import check_syscall, get_libc, libc_prctl, syscall_libc
 from chroot_distro.syscalls.capabilities import clear_ambient_caps, drop_bounding_caps
+from chroot_distro.syscalls.launch_gate import LaunchGate, reap_cancelled_launch
 from chroot_distro.syscalls.seccomp import install_guest_filter, should_install_seccomp
 
 log = logging.getLogger(__name__)
@@ -228,6 +227,7 @@ def enter_chroot(
     drop_caps: bool = False,
     no_new_privs: bool = False,
     regain_ids: bool = False,
+    expected_root: tuple[int, int] | None = None,
 ) -> None:
     """Chroot into *rootfs* and take on the target identity, without exec'ing.
 
@@ -249,6 +249,10 @@ def enter_chroot(
     get_libc()
     os.chroot(rootfs)
     os.chdir("/")
+    if expected_root is not None:
+        info = os.stat("/")
+        if (info.st_dev, info.st_ino) != expected_root:
+            raise OSError(errno.ESTALE, "container root changed during startup")
 
     if regain_ids:
         from chroot_distro.syscalls.nsenter import _regain_mapped_root
@@ -293,6 +297,8 @@ def chroot_and_run(
     drop_caps: bool = False,
     no_new_privs: bool = False,
     escalate: typing.Callable[[], None] | None = None,
+    on_ready: typing.Callable[[int], None] | None = None,
+    expected_root: tuple[int, int] | None = None,
 ) -> subprocess.CompletedProcess:
     """Fork, chroot, exec command, and capture output.
 
@@ -331,7 +337,7 @@ def chroot_and_run(
     """
     import subprocess
 
-    def _launch() -> None:
+    def _launch(ready: typing.Callable[[], None] | None = None) -> None:
         enter_chroot(
             rootfs,
             uid=uid,
@@ -341,13 +347,16 @@ def chroot_and_run(
             fallback_workdir=fallback_workdir,
             drop_caps=drop_caps,
             no_new_privs=no_new_privs,
+            expected_root=expected_root,
         )
+        if ready is not None:
+            ready()
         _try_exec(command, env if env is not None else dict(os.environ))
 
     if not capture_output:
         from chroot_distro.syscalls.foreground import run_foreground
 
-        returncode = run_foreground(_launch, timeout=timeout, escalate=escalate)
+        returncode = run_foreground(_launch, timeout=timeout, escalate=escalate, on_ready=on_ready)
         return subprocess.CompletedProcess(args=command, returncode=returncode)
 
     stdout_r, stdout_w = os.pipe()
@@ -397,6 +406,10 @@ def chroot_and_run(
     )
 
 
+class DetachedLaunchError(OSError):
+    """The launcher reported that the guest could not reach exec."""
+
+
 def spawn_detached(
     command: list[str],
     *,
@@ -408,6 +421,7 @@ def spawn_detached(
     enter_namespaces: typing.Callable[[], None] | None = None,
     fork_for_pid: bool = False,
     setup: typing.Callable[[], None] | None = None,
+    on_ready: typing.Callable[[int], None] | None = None,
 ) -> int:
     """Start a command in its own session and return its host-visible PID.
 
@@ -416,6 +430,9 @@ def spawn_detached(
     A close-on-exec pipe reports ordinary failures in setup or exec.
     """
     with contextlib.ExitStack() as stack:
+        gate = LaunchGate() if on_ready is not None else None
+        if gate is not None:
+            stack.callback(gate.close)
         status_r, status_w = os.pipe()
         stack.callback(os.close, status_r)
         pid_r, pid_w = -1, -1
@@ -444,7 +461,8 @@ def spawn_detached(
                     stdio = tuple(fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 3) for fd in stdio)
                 for target, fd in enumerate(stdio):
                     os.dup2(fd, target)
-                _close_fds_above((*keep_fds, status_w, pid_w) if fork_for_pid else (*keep_fds, status_w))
+                gate_fds = gate.child_end() if gate is not None else ()
+                _close_fds_above((*keep_fds, *gate_fds, status_w, pid_w))
                 if enter_namespaces is not None:
                     enter_namespaces()
                 if fork_for_pid:
@@ -456,8 +474,11 @@ def spawn_detached(
                 os.setsid()
                 for fd in keep_fds:
                     os.set_inheritable(fd, True)
+                host_pid = int(os.readlink("/proc/self")) if gate is not None else 0
                 if setup is not None:
                     setup()
+                if gate is not None:
+                    gate.ready(host_pid)
                 _try_exec(command, env if env is not None else dict(os.environ))
             except BaseException as exc:
                 detail = (str(exc) or type(exc).__name__).encode("utf-8", errors="backslashreplace")[:1024]
@@ -475,11 +496,24 @@ def spawn_detached(
         else:
             guest_pid = launcher_pid
 
+        ready = True
+        if gate is not None and on_ready is not None:
+            def publish(pid: int) -> None:
+                if pid != guest_pid:
+                    raise OSError(errno.EIO, "guest PID did not match the launcher")
+                on_ready(pid)
+
+            try:
+                ready = gate.commit(publish) if guest_pid else False
+            except BaseException:
+                if not fork_for_pid:
+                    reap_cancelled_launch(launcher_pid)
+                raise
         error = _read_all(status_r)
-        if error or not guest_pid:
+        if error or not guest_pid or not ready:
             if not fork_for_pid:
                 os.waitpid(launcher_pid, 0)
-            raise OSError(errno.EIO, error.decode("utf-8", errors="replace") or "namespace launcher failed")
+            raise DetachedLaunchError(errno.EIO, error.decode("utf-8", errors="replace") or "guest startup failed")
         return guest_pid
 
 

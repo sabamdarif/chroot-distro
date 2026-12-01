@@ -7,8 +7,7 @@ refuses to run while anything is using the container: an active session would
 keep executing against a path that no longer exists, and a live mount under the
 old rootfs would still be listed in /proc/mounts under a name nothing resolves.
 Both container names are locked, ordered by name so two concurrent renames of
-the same pair cannot deadlock. Per-container state under `data/<name>/` is keyed
-by name, so a renamed container starts from a clean session count.
+the same pair cannot deadlock. Idle session state is retired before the move.
 """
 
 import os
@@ -16,6 +15,7 @@ import sys
 
 import chroot_distro.helpers.mount_manager as mount_manager
 import chroot_distro.helpers.session as session
+from chroot_distro.helpers import session_stop
 from chroot_distro.locking import ContainerLock
 from chroot_distro.message import crit_error, log_error, log_info
 from chroot_distro.names import require_valid_name
@@ -51,11 +51,12 @@ def command_rename(args) -> None:
             sys.exit(1)
 
         active_pids = session.get_active_chroot_pids(orig)
-        if active_pids:
+        if active_pids or session.has_active_session(orig):
             crit_error(f"Cannot rename container '{orig}': It has active sessions (PIDs: {active_pids}).")
             sys.exit(1)
 
         try:
+            session_stop.cleanup_idle(orig, orig_rootfs)
             mount_manager.ensure_no_mounts(orig_rootfs)
         except Exception as e:
             crit_error(f"Failed mount safety check: {e}")

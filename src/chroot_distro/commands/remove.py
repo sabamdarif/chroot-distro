@@ -21,15 +21,13 @@ parent by path and does not validate the storage ancestors.
 
 import contextlib
 import os
-import signal
 import sys
-import time
 
 import chroot_distro.helpers.mount_manager as mount_manager
-import chroot_distro.helpers.namespace as namespace
 import chroot_distro.helpers.session as session
 from chroot_distro import dirfd
 from chroot_distro.exceptions import ChrootDistroError
+from chroot_distro.helpers import session_stop
 from chroot_distro.locking import ContainerLock
 from chroot_distro.message import crit_error, log_error, log_info, quote_path
 from chroot_distro.names import require_valid_name
@@ -105,59 +103,8 @@ def _remove_one(container_name: str, verbose: bool) -> None:
         except OSError as exc:
             raise ChrootDistroError(f"Cannot open storage for container '{container_name}': {exc}") from exc
 
-        holder = namespace.get_live_holder(container_name)
-
-        def active_guest_pids() -> list[int]:
-            return [pid for pid in session.get_active_chroot_pids(container_name) if holder is None or pid != holder.pid]
-
-        active_pids = active_guest_pids()
-        if active_pids:
-            log_info(f"Stopping active sessions/processes in container '{container_name}' (PIDs: {active_pids})...")
-
-            for pid in active_pids:
-                with contextlib.suppress(OSError):
-                    os.kill(pid, signal.SIGTERM)
-
-            start_time = time.time()
-            while time.time() - start_time < 2.0:
-                remaining_pids = active_guest_pids()
-                if not remaining_pids:
-                    break
-                time.sleep(0.1)
-
-            remaining_pids = active_guest_pids()
-            if remaining_pids:
-                log_info(f"Processes {remaining_pids} did not exit. Sending SIGKILL...")
-                for pid in remaining_pids:
-                    with contextlib.suppress(OSError):
-                        os.kill(pid, signal.SIGKILL)
-
-                start_time = time.time()
-                while time.time() - start_time < 1.0:
-                    remaining_pids = active_guest_pids()
-                    if not remaining_pids:
-                        break
-                    time.sleep(0.1)
-
-        session.reset(container_name)
-        session.clear_mount_options(container_name)
-
-        with contextlib.suppress(Exception):
-            mount_manager.unmount_all(rootfs_dir, holder=holder)
-
-        if holder is not None:
-            namespace.release_holder(container_name, holder)
-            with contextlib.suppress(Exception):
-                mount_manager.unmount_all(rootfs_dir)
-
-        remaining_pids = active_guest_pids()
-        remaining_mounts = mount_manager.get_active_mounts(rootfs_dir, include_root=True)
-        if remaining_pids or remaining_mounts:
-            crit_error(
-                f"Cannot remove container '{container_name}': the distro is busy. "
-                "Kill any running processes and try again."
-            )
-            sys.exit(1)
+        with session.lock(container_name) as state_fd:
+            session_stop.stop(container_name, rootfs_dir, state_fd)
 
         checked_fd = dirfd.descend_at(containers_fd, (container_name, "rootfs"))
         try:

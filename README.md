@@ -314,8 +314,10 @@ cannot be entered. Its environment overrides apply to the command it starts.
 | `-d`, `--detach`          | Run in the background and return immediately. Output goes to a log file (path is printed). Stop it with `chroot-distro kill CONTAINER`. |
 
 Detached runs append to the container's existing log. New logs have owner-only
-permissions. A linked or non-regular log, or a symlink below the storage anchor,
-stops startup. Inspect the reported entry before retrying.
+permissions. A linked, non-regular, or untrusted log stops startup. The PID
+printed on startup is the guest's host PID. The session disappears from `ps`
+when the guest exits. Mounts left behind are cleaned by `kill`, `unmount`, or the
+next launch when the container is idle.
 
 ```sh
 chroot-distro run nextcloud
@@ -343,7 +345,9 @@ Show installed containers with their size, image source, and whether they are in
 chroot-distro ps [OPTIONS]
 ```
 
-Show active sessions: PID, container, type (`login` or `run`), user, uptime, and command. Detached sessions are marked with `*`.
+Show active sessions: host-visible guest PID, container, type (`login` or `run`),
+user, uptime, and command. Detached sessions are marked with `*`. The command
+elevates on Linux and Termux to verify session and process identities.
 
 | Option          | Description                                                                                                                                         |
 | --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -417,16 +421,27 @@ chroot-distro unmount CONTAINER
 Aliases: umount, um
 ```
 
-Cleanly end all sessions of a container and remove its mounts. The gentle version of `kill`.
+Send SIGTERM to the sessions of a container, then SIGKILL to processes that
+survive the grace period. Remove mounts after the guest processes stop. If
+cleanup fails, retry `unmount` or use `kill`.
 
 ### kill
 
 ```
-chroot-distro kill (CONTAINER | PID)
+chroot-distro kill [--name] (CONTAINER | PID)
 Aliases: k, stop
 ```
 
-Force-stop a running container, like `docker kill`. Accepts a container name or a session PID from `chroot-distro ps`. All its processes are terminated and everything is unmounted. Container data is kept.
+Force-stop a running container. A verified guest PID from `chroot-distro ps`
+takes precedence over a numeric container name. Pass `--name` to select a
+numeric name explicitly. The command uses the image's stop signal when it is
+valid, otherwise SIGTERM, then sends SIGKILL to survivors. Once the processes
+stop, the command removes the mounts, with forced unmount as a last resort.
+Container data is kept.
+
+Stopping a live guest requires descriptor-based signaling from the kernel.
+If signaling or mount verification fails, the command reports the failure
+and retains the cleanup state for a retry.
 
 ### reset
 
@@ -824,7 +839,6 @@ Inside the data folder:
 | --------------------------------- | ------------------------------------------ |
 | `containers/<name>/rootfs/`       | The container's filesystem                 |
 | `containers/<name>/manifest.json` | Image info used by `reset` and `run`       |
-| `sessions/`                       | Active session records used by `ps`        |
 | `locks/`                          | Lock files preventing conflicting commands |
 
 Container lock files remain after `remove` and are reused if you reinstall
@@ -832,18 +846,13 @@ with the same name. Separate `.info` files provide advisory holder details.
 If a command reports an unexpected lock entry, stop other `chroot-distro`
 commands and inspect the entry before removing it.
 
-Session counters and saved mount options use guarded directory opens and
-atomic file replacement. A symlink or non-regular file at the session lock
-stops the command. Stop other commands and inspect that entry before removing it.
-
-Namespace holder and isolation state use the same guarded directory opens and
-atomic replacement. Reads reject symlinks, multiply linked files and non-regular
-files. Unsafe state stops setup instead of causing a fallback without isolation.
-
-Session records use the same guarded directory walk for publication and stale
-record removal. Recording failures do not stop a guest from starting. `ps` skips
-unreadable records, invalid JSON and records over 1 MiB; on Termux the records
-remain readable without elevation.
+Container and session coordination, saved mount options, and namespace holder
+records use protected host storage under `/run/chroot-distro` on Linux and
+`/mnt/chroot-distro` on Termux. Only live reservations for the same mount
+generation allow another login to inherit its sharing flags, binds and
+environment. If an older release left running guest processes, `ps` can show
+them as untracked. Stop them before starting a new session to refresh its
+mount options.
 
 Inside the cache folder:
 

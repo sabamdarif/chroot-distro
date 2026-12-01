@@ -229,8 +229,7 @@ What lives here instead is what a contributor needs and a user has no use for, s
 anything in both is written in the README and referenced from here. Two such
 things:
 
-**Data-folder paths README omits:** `data/<name>/` (session count,
-`mount_opts.json`, holder pid/flags, `run.log`) and
+**Data-folder paths README omits:** `data/<name>/` (holder hints and `run.log`) and
 `cache/build_cache_index.json` (build step cache index). Paths come from
 `constants.py`; per-container paths come from `paths.py`. Never build these
 paths by hand.
@@ -321,8 +320,9 @@ goes through it:
 | File                           | Owns                                                        |
 | ------------------------------ | ----------------------------------------------------------- |
 | `locking.py`                   | `ContainerLock`, `BuildLock`, `RunCacheLock`                |
-| `helpers/session.py`           | the per-container session refcount                          |
-| `helpers/session_registry.py`  | one JSON file per live session                              |
+| `helpers/session.py`           | protected lifecycle lock, mount generation and process scan |
+| `helpers/session_registry.py`  | protected guest PID and start time per session               |
+| `helpers/session_stop.py`       | process stop and verified mount cleanup                     |
 | `helpers/mount_manager.py`     | every mount, unmount, `/dev` node and propagation change    |
 | `helpers/mount_targets.py`     | the O_NOFOLLOW walk every mount target resolves through     |
 | `commands/login/__init__.py`   | resolve a session, mount for it, enter it                   |
@@ -333,7 +333,7 @@ goes through it:
 | `commands/run.py`              | Entrypoint/Cmd resolution, then `login`                     |
 | `commands/ps.py`               | list the sessions that are alive now                        |
 | `commands/kill.py`             | stop everything in a container, tear the state down         |
-| `commands/unmount.py`          | the orderly end: signal, zero, unmount                      |
+| `commands/unmount.py`          | request a graceful stop and mount cleanup                   |
 
 ### Isolation and namespaces
 
