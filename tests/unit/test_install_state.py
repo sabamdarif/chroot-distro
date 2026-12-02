@@ -147,7 +147,7 @@ def test_retry_clears_pinned_rootfs_and_stale_metadata(store, monkeypatch, tmp_p
 
 
 @pytest.mark.parametrize("kind", ["regular", "symlink", "hardlink", "fifo", "directory"])
-def test_marker_types_block_execution_and_agree_with_list(store, tmp_path, monkeypatch, kind):
+def test_marker_types_block_execution_and_agree_with_list(store, tmp_path, monkeypatch, kind, make_hardlink):
     rootfs = store / "box" / "rootfs"
     rootfs.mkdir(parents=True)
     marker = rootfs.parent / ".install-incomplete"
@@ -158,7 +158,7 @@ def test_marker_types_block_execution_and_agree_with_list(store, tmp_path, monke
     elif kind == "symlink":
         marker.symlink_to(tmp_path / "missing")
     elif kind == "hardlink":
-        os.link(outside, marker)
+        make_hardlink(outside, marker)
     elif kind == "fifo":
         os.mkfifo(marker)
     else:
@@ -181,7 +181,7 @@ def test_marker_types_block_execution_and_agree_with_list(store, tmp_path, monke
 
 
 @pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo"])
-def test_retry_replaces_marker_without_touching_its_target(store, tmp_path, kind):
+def test_retry_replaces_marker_without_touching_its_target(store, tmp_path, kind, make_hardlink):
     rootfs = marked_tree(store)
     marker = rootfs.parent / ".install-incomplete"
     marker.unlink()
@@ -191,7 +191,7 @@ def test_retry_replaces_marker_without_touching_its_target(store, tmp_path, kind
     if kind == "symlink":
         marker.symlink_to(outside)
     elif kind == "hardlink":
-        os.link(outside, marker)
+        make_hardlink(outside, marker)
     else:
         os.mkfifo(marker)
     run_install()

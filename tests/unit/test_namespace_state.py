@@ -72,16 +72,16 @@ def spawned(tmp_path, monkeypatch):
     return spawn
 
 
-def plant(entry, victim, kind):
+def plant(entry, victim, kind, make_hardlink):
     if kind == "symlink":
         entry.symlink_to(victim)
     else:
-        os.link(victim, entry)
+        make_hardlink(victim, entry)
 
 
 @pytest.mark.parametrize("name", READERS)
 @pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo", "directory"])
-def test_reads_refuse_unsafe_entries(state, tmp_path, name, kind):
+def test_reads_refuse_unsafe_entries(state, tmp_path, name, kind, make_hardlink):
     victim = tmp_path / "host"
     victim.write_text("KEEP")
     entry = state / name
@@ -90,7 +90,7 @@ def test_reads_refuse_unsafe_entries(state, tmp_path, name, kind):
     elif kind == "directory":
         entry.mkdir()
     else:
-        plant(entry, victim, kind)
+        plant(entry, victim, kind, make_hardlink)
     with pytest.raises(ChrootDistroError) as exc:
         READERS[name]("box")
     assert not isinstance(exc.value, ns.NamespaceError)
@@ -100,17 +100,17 @@ def test_reads_refuse_unsafe_entries(state, tmp_path, name, kind):
 
 @pytest.mark.parametrize("name", ["holder.pid", *READERS])
 @pytest.mark.parametrize("kind", ["symlink", "hardlink"])
-def test_publication_replaces_links(state, tmp_path, spawned, name, kind):
+def test_publication_replaces_links(state, tmp_path, spawned, name, kind, make_hardlink):
     victim = tmp_path / "host"
     victim.write_text("KEEP")
     if name == "isolation.mode":
-        plant(state / name, victim, kind)
+        plant(state / name, victim, kind, make_hardlink)
         ns.write_isolation_mode("box", ns.ISOLATION_MODE_NAMESPACE)
     else:
         start = spawned.side_effect
 
         def spawn(*args, **kwargs):
-            plant(state / name, victim, kind)
+            plant(state / name, victim, kind, make_hardlink)
             return start(*args, **kwargs)
 
         spawned.side_effect = spawn
@@ -122,11 +122,11 @@ def test_publication_replaces_links(state, tmp_path, spawned, name, kind):
 
 
 @pytest.mark.parametrize("kind", ["symlink", "hardlink"])
-def test_cleanup_unlinks_entries_without_touching_targets(state, tmp_path, kind):
+def test_cleanup_unlinks_entries_without_touching_targets(state, tmp_path, kind, make_hardlink):
     victim = tmp_path / "host"
     victim.write_text("KEEP")
     for name in READERS:
-        plant(state / name, victim, kind)
+        plant(state / name, victim, kind, make_hardlink)
     ns._remove_holder_state("box")
     ns.clear_isolation_mode("box")
     assert not list(state.iterdir())

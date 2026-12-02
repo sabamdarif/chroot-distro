@@ -184,7 +184,7 @@ def test_parent_replacement_after_pin_keeps_write_in_original(desktop, tmp_path,
 
 @pytest.mark.parametrize("kind", ["x11", "wsl"])
 @pytest.mark.parametrize("entry", ["symlink", "hardlink", "fifo", "directory"])
-def test_planted_final_entries_do_not_modify_host(desktop, tmp_path, kind, entry):
+def test_planted_final_entries_do_not_modify_host(desktop, tmp_path, kind, entry, make_hardlink):
     victim = tmp_path / "host-file"
     victim.write_text("KEEP")
     victim.chmod(0o640)
@@ -193,7 +193,7 @@ def test_planted_final_entries_do_not_modify_host(desktop, tmp_path, kind, entry
     if entry == "symlink":
         dest.symlink_to(victim)
     elif entry == "hardlink":
-        dest.hardlink_to(victim)
+        make_hardlink(victim, dest)
     elif entry == "fifo":
         os.mkfifo(dest)
     else:
@@ -372,7 +372,7 @@ def test_simultaneous_guests_keep_separate_cookies(desktop, monkeypatch):
 
 @pytest.mark.parametrize("kind", ["symlink", "hardlink"])
 @pytest.mark.parametrize("temporary", ["legacy", "exclusive"])
-def test_cookie_temporary_collision_does_not_touch_target(tmp_path, monkeypatch, kind, temporary):
+def test_cookie_temporary_collision_does_not_touch_target(tmp_path, monkeypatch, kind, temporary, make_hardlink):
     victim = tmp_path / "victim"
     victim.write_text("KEEP")
     victim.chmod(0o644)
@@ -386,7 +386,7 @@ def test_cookie_temporary_collision_does_not_touch_target(tmp_path, monkeypatch,
     if kind == "symlink":
         planted.symlink_to(victim)
     else:
-        planted.hardlink_to(victim)
+        make_hardlink(victim, planted)
     previous_umask = os.umask(0o777)
     try:
         xauthority.write_xauthority(str(dest), entries())
@@ -401,14 +401,14 @@ def test_cookie_temporary_collision_does_not_touch_target(tmp_path, monkeypatch,
 
 
 def test_wsl_config_race_preserves_new_entry(desktop, monkeypatch):
-    real_link = os.link
+    real_link = atomic.link_at
     dest = leaf("wsl", desktop.root)
 
-    def link(src, dst, **kwargs):
+    def link(src_fd, src, dst_fd, dst):
         dest.write_text("existing configuration\n")
-        real_link(src, dst, **kwargs)
+        real_link(src_fd, src, dst_fd, dst)
 
-    monkeypatch.setattr(os, "link", link)
+    monkeypatch.setattr(atomic, "link_at", link)
     setup("wsl", desktop)
 
     assert dest.read_text() == "existing configuration\n"
@@ -426,7 +426,7 @@ def test_failed_wsl_creation_cleans_up_and_can_retry(desktop, monkeypatch, failu
 
     with monkeypatch.context() as patch:
         if failure == "link":
-            patch.setattr(os, "link", fail)
+            patch.setattr(atomic, "link_at", fail)
         else:
             @contextlib.contextmanager
             def write(*args, **kwargs):

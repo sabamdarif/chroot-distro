@@ -58,13 +58,13 @@ def test_shared_home_passwd_refuses_unverified_mounts(container_store, account_f
 
 
 def test_passwd_alignment_refuses_hardlinks_and_rootfs_replacement(
-    container_store, account_files, tmp_path, capsys
+    container_store, account_files, tmp_path, capsys, make_hardlink
 ):
     user = login._resolve_login_user("box", "demo")
     host = tmp_path / "host"
     (host / "etc").mkdir(parents=True)
     sentinel = host / "etc/passwd"
-    sentinel.hardlink_to(account_files)
+    make_hardlink(account_files, sentinel)
     before = snapshot(sentinel)
 
     assert login._align_login_account("box", "demo", user, owner_ids=(1550, 1550), shared_home=True) is user
@@ -408,7 +408,7 @@ def snapshot(path):
 
 @pytest.mark.parametrize("kind", ["profile", "hosts"])
 @pytest.mark.parametrize("link", ["symlink", "hardlink"])
-def test_final_links_leave_host_unchanged(guest, tmp_path, kind, link):
+def test_final_links_leave_host_unchanged(guest, tmp_path, kind, link, make_hardlink):
     outside = tmp_path / "host-file"
     outside.write_text("KEEP\n")
     outside.chmod(0o640)
@@ -417,7 +417,7 @@ def test_final_links_leave_host_unchanged(guest, tmp_path, kind, link):
     if link == "symlink":
         dest.symlink_to(outside)
     else:
-        dest.hardlink_to(outside)
+        make_hardlink(outside, dest)
     before = snapshot(outside)
 
     update(guest, kind)

@@ -61,7 +61,7 @@ def test_existing_log_keeps_its_mode_and_bytes(state):
 
 
 @pytest.mark.parametrize("kind", ["symlink", "hardlink", "fifo", "directory", "socket", "device"])
-def test_unsafe_log_is_refused_before_open(state, tmp_path, monkeypatch, kind):
+def test_unsafe_log_is_refused_before_open(state, tmp_path, monkeypatch, kind, make_hardlink):
     victim = tmp_path / "host"
     victim.write_bytes(b"KEEP")
     victim.chmod(0o600)
@@ -70,7 +70,7 @@ def test_unsafe_log_is_refused_before_open(state, tmp_path, monkeypatch, kind):
         if kind == "symlink":
             entry.symlink_to(victim)
         elif kind == "hardlink":
-            os.link(victim, entry)
+            make_hardlink(victim, entry)
         elif kind == "fifo":
             os.mkfifo(entry)
         elif kind == "directory":
@@ -96,11 +96,11 @@ def test_unsafe_log_is_refused_before_open(state, tmp_path, monkeypatch, kind):
     assert stat.S_IMODE(victim.stat().st_mode) == 0o600
 
 
-def test_hardlink_removed_after_initial_stat_is_refused(state, tmp_path, monkeypatch):
+def test_hardlink_removed_after_initial_stat_is_refused(state, tmp_path, monkeypatch, make_hardlink):
     victim = tmp_path / "host"
     victim.write_bytes(b"KEEP")
     entry = state / "run.log"
-    os.link(victim, entry)
+    make_hardlink(victim, entry)
     real_stat = paths.dirfd.lstat_at
 
     def observe(fd, leaf):
@@ -117,7 +117,7 @@ def test_hardlink_removed_after_initial_stat_is_refused(state, tmp_path, monkeyp
 
 @pytest.mark.parametrize("when", ["before", "after"])
 @pytest.mark.parametrize("kind", ["symlink", "hardlink", "regular"])
-def test_replaced_log_is_never_handed_off(state, tmp_path, monkeypatch, when, kind):
+def test_replaced_log_is_never_handed_off(state, tmp_path, monkeypatch, when, kind, make_hardlink):
     victim = tmp_path / "host"
     victim.write_bytes(b"KEEP")
     entry = state / "run.log"
@@ -131,7 +131,7 @@ def test_replaced_log_is_never_handed_off(state, tmp_path, monkeypatch, when, ki
         if kind == "symlink":
             entry.symlink_to(victim)
         elif kind == "hardlink":
-            os.link(victim, entry)
+            make_hardlink(victim, entry)
         else:
             entry.write_bytes(b"replacement")
 
@@ -152,7 +152,7 @@ def test_replaced_log_is_never_handed_off(state, tmp_path, monkeypatch, when, ki
     assert victim.read_bytes() == b"KEEP"
 
 
-def test_substituted_host_hardlink_unlinked_before_fstat_is_refused(state, tmp_path, monkeypatch):
+def test_substituted_host_hardlink_unlinked_before_fstat_is_refused(state, tmp_path, monkeypatch, make_hardlink):
     victim = tmp_path / "host"
     victim.write_bytes(b"KEEP")
     entry = state / "run.log"
@@ -162,7 +162,7 @@ def test_substituted_host_hardlink_unlinked_before_fstat_is_refused(state, tmp_p
 
     def opening(fd, leaf, flags, mode):
         entry.unlink()
-        os.link(victim, entry)
+        make_hardlink(victim, entry)
         result = real_open(fd, leaf, flags, mode)
         entry.unlink()
         assert os.fstat(result).st_nlink == 1
@@ -177,7 +177,7 @@ def test_substituted_host_hardlink_unlinked_before_fstat_is_refused(state, tmp_p
 
 
 @pytest.mark.parametrize("kind", ["regular", "symlink", "hardlink"])
-def test_create_collision_validates_the_winner(state, tmp_path, monkeypatch, kind):
+def test_create_collision_validates_the_winner(state, tmp_path, monkeypatch, kind, make_hardlink):
     entry = state / "run.log"
     victim = tmp_path / "host"
     victim.write_bytes(b"KEEP")
@@ -192,7 +192,7 @@ def test_create_collision_validates_the_winner(state, tmp_path, monkeypatch, kin
             elif kind == "symlink":
                 entry.symlink_to(victim)
             else:
-                os.link(victim, entry)
+                make_hardlink(victim, entry)
         return real_open(fd, leaf, flags, mode)
 
     monkeypatch.setattr(paths.dirfd, "open_regular_at", opening)

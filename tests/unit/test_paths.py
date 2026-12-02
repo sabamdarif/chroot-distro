@@ -174,10 +174,10 @@ def test_deref_leaf_false_keeps_the_final_component(rootfs):
     assert resolve_container_path("distro:/link", deref_leaf=False) == str(rootfs / "link")
 
 
-def test_overlap_is_weighed_on_the_resolved_paths(rootfs):
+def test_overlap_is_weighed_on_the_resolved_paths(rootfs, make_hardlink):
     (rootfs / "data" / "inner").mkdir(parents=True)
     (rootfs / "data" / "f.txt").write_text("payload")
-    os.link(rootfs / "data" / "f.txt", rootfs / "hardlink")
+    make_hardlink(rootfs / "data" / "f.txt", rootfs / "hardlink")
     os.symlink("/data", rootfs / "backup")
 
     def check(src, dest, **kwargs):

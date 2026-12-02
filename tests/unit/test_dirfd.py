@@ -149,7 +149,7 @@ def test_open_regular_at_refuses_a_directory(tmp_path):
         dirfd.open_regular_at(fd, "d", os.O_RDONLY)
 
 
-def test_open_new_at_never_writes_through_a_hardlink(tmp_path):
+def test_open_new_at_never_writes_through_a_hardlink(tmp_path, make_hardlink):
     """The one thing O_NOFOLLOW cannot give: a planted link is not refusable.
 
     A guest that hardlinks a host file into its rootfs under the name a transfer
@@ -158,7 +158,7 @@ def test_open_new_at_never_writes_through_a_hardlink(tmp_path):
     """
     victim = tmp_path / "victim"
     victim.write_text("host data")
-    os.link(victim, tmp_path / "planted")
+    make_hardlink(victim, tmp_path / "planted")
 
     with opened(tmp_path) as fd:
         new_fd, _ = dirfd.open_new_at(fd, "planted")

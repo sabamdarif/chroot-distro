@@ -48,14 +48,14 @@ def test_legacy_regular_file_cannot_supply_options(store):
 
 @pytest.mark.parametrize("entry", ["sessions.lock", "sessions", "mount_opts.json"])
 @pytest.mark.parametrize("kind", ["symlink", "hardlink"])
-def test_protected_session_state_ignores_legacy_links(store, tmp_path, entry, kind):
+def test_protected_session_state_ignores_legacy_links(store, tmp_path, entry, kind, make_hardlink):
     victim = tmp_path / "host"
     victim.write_text("KEEP")
     planted = store / entry
     if kind == "symlink":
         planted.symlink_to(victim)
     else:
-        os.link(victim, planted)
+        make_hardlink(victim, planted)
     state = session.MountState("a" * 32, None, options(shared_display=True))
     with session.lock("box") as fd:
         session.save_mount_state("box", fd, state)

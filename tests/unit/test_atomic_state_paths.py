@@ -124,7 +124,7 @@ def test_mode_is_applied_before_the_rename(state_root):
     assert stat.S_IMODE(dest.stat().st_mode) == 0o640
 
 
-def test_a_hardlink_under_the_temp_name_is_not_written_through(state_root, monkeypatch, tmp_path):
+def test_a_hardlink_under_the_temp_name_is_not_written_through(state_root, monkeypatch, tmp_path, make_hardlink):
     # O_NOFOLLOW cannot tell a hardlink from an ordinary file; O_EXCL is what
     # keeps the write off an inode the caller did not create. The temp name is
     # unpredictable in production, so it is pinned here to plant one at all.
@@ -132,7 +132,7 @@ def test_a_hardlink_under_the_temp_name_is_not_written_through(state_root, monke
     victim = outside / "victim"
     victim.write_text("KEEP")
     monkeypatch.setattr(atomic.dirfd, "temp_name", lambda name, suffix: "pinned.tmp")
-    os.link(str(victim), str(state_root / "pinned.tmp"))
+    make_hardlink(victim, state_root / "pinned.tmp")
 
     with atomic.atomic_write(str(state_root / "sentinel")) as fh:
         fh.write("new")
@@ -188,7 +188,9 @@ def test_descriptor_write_retains_parent_and_file_mode(state_root, binary):
 
 @pytest.mark.parametrize("kind", ["symlink", "hardlink"])
 @pytest.mark.parametrize("timing", ["before", "during"])
-def test_descriptor_publication_detects_staging_substitution(state_root, tmp_path, monkeypatch, kind, timing):
+def test_descriptor_publication_detects_staging_substitution(
+    state_root, tmp_path, monkeypatch, kind, timing, make_hardlink
+):
     victim = tmp_path / "outside"
     victim.write_text("KEEP")
     victim.chmod(0o600)
@@ -199,7 +201,7 @@ def test_descriptor_publication_detects_staging_substitution(state_root, tmp_pat
         if kind == "symlink":
             tmp.symlink_to(victim)
         else:
-            os.link(victim, tmp)
+            make_hardlink(victim, tmp)
 
     def replace(src, dst, **kwargs):
         if timing == "during":
@@ -239,7 +241,7 @@ def test_descriptor_write_follows_original_parent_after_rename(state_root, tmp_p
 
 @pytest.mark.parametrize("descriptor", [False, True])
 @pytest.mark.parametrize("entry", ["absent", "file", "symlink", "hardlink", "racing"])
-def test_no_replace_preserves_existing_entries(tmp_path, descriptor, entry):
+def test_no_replace_preserves_existing_entries(tmp_path, descriptor, entry, make_hardlink):
     parent = tmp_path / "parent"
     parent.mkdir()
     victim = tmp_path / "victim"
@@ -250,7 +252,7 @@ def test_no_replace_preserves_existing_entries(tmp_path, descriptor, entry):
     elif entry == "symlink":
         dest.symlink_to(victim)
     elif entry == "hardlink":
-        dest.hardlink_to(victim)
+        make_hardlink(victim, dest)
     fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY) if descriptor else None
     try:
         def publish():
@@ -292,8 +294,8 @@ def test_no_replace_interrupt_leaves_no_file(tmp_path, descriptor):
 
 
 @pytest.mark.parametrize("timing", ["before", "during"])
-def test_no_replace_detects_substituted_staging_inode(tmp_path, monkeypatch, timing):
-    real_link = os.link
+def test_no_replace_detects_substituted_staging_inode(tmp_path, monkeypatch, timing, make_hardlink):
+    real_link = atomic.link_at
     parent = tmp_path / "parent"
     parent.mkdir()
     victim = tmp_path / "victim"
@@ -303,14 +305,14 @@ def test_no_replace_detects_substituted_staging_inode(tmp_path, monkeypatch, tim
     def substitute(src):
         path = parent / src
         path.unlink()
-        real_link(victim, path)
+        make_hardlink(victim, path)
 
-    def link(src, dst, **kwargs):
+    def link(src_fd, src, dst_fd, dst):
         if timing == "during":
             substitute(src)
-        real_link(src, dst, **kwargs)
+        real_link(src_fd, src, dst_fd, dst)
 
-    monkeypatch.setattr(os, "link", link)
+    monkeypatch.setattr(atomic, "link_at", link)
     try:
         with pytest.raises(OSError) as exc:
             with atomic.atomic_write("result", dir_fd=fd, replace=False, mode=0o644) as fh:
