@@ -365,7 +365,7 @@ def test_fresh_layer_wrong_size_is_never_published_even_with_correct_digest(regi
     registry.apply_layer.assert_not_called()
 
 
-def test_cached_manifest_refetches_a_corrupt_layer_before_applying_it(registry, monkeypatch, tmp_path):
+def test_cached_manifest_refetches_a_corrupt_layer_before_applying_it(registry, monkeypatch, tmp_path, capsys):
     import sys
 
     if sys.version_info >= (3, 14):
@@ -396,3 +396,10 @@ def test_cached_manifest_refetches_a_corrupt_layer_before_applying_it(registry, 
     assert registry.requests == [API + "/blobs/" + digest]
     assert path.read_bytes() == body
     assert (tmp_path / "rootfs" / "recovered").read_bytes() == b"ok"
+    assert "is cached." not in capsys.readouterr().err
+
+    registry.requests.clear()
+    registry.pull()
+
+    assert registry.requests == []
+    assert f"Image '{REF}' ({PLATFORM}) is cached." in capsys.readouterr().err

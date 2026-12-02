@@ -508,6 +508,9 @@ def pull_image(image_ref: str, rootfs_fd: int, platform: Platform, insecure: boo
                 raise RuntimeError(f"Could not recover layer {short_id}: {registry_failure(exc)}") from exc
             apply_layer(layer_path, rootfs_fd, digest=digest, size=sizes[digest])
 
+    if base is None:
+        log_info(f"Image '{image_ref}' ({platform}) is cached.")
+
     return {
         "manifest": manifest,
         "image_config": image_config,
