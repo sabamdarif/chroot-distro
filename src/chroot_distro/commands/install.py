@@ -2,13 +2,12 @@
 # Copyright (C) 2025-2026 Md Arif
 """Install a container from a registry image, a URL, or a local archive.
 
-The three source kinds are told apart by the reference's shape alone: a leading `/`,
-`./`, `../` or `~` is a local file, an `http://` or `https://` prefix a URL, anything
-else a registry reference, which is then held to Docker's grammar before a name is
-derived from it or a lock taken. Archive names come from the filename or URL path
-with the longest recognized suffix stripped. A source without an inferable name
-requires `--name`. Download URLs are request inputs only. URL archives can supply
-a registry tag for reset through their image metadata.
+An `http://` or `https://` prefix selects a URL. A leading `/`, `./`, `../` or `~`
+selects a local file. Otherwise a recognized archive suffix selects a local file
+unless the input is a valid tagged registry reference. Registry references are
+validated before deriving a name or taking a lock. Archives use the filename or
+URL path with the longest recognized suffix stripped. A source without an
+inferable name requires `--name`. Archives can supply a registry tag for reset.
 
 The container and rootfs are pinned for marker, metadata, extraction and guest
 configuration writes. The marker is atomically published and synced before
@@ -42,8 +41,8 @@ from chroot_distro.arch import get_device_cpu_arch, normalize_arch, platform_fro
 from chroot_distro.atomic import atomic_write
 from chroot_distro.commands.install_local import install_from_archive, install_from_local_file
 from chroot_distro.commands.login import find_login_shell
-from chroot_distro.commands.login.env import read_manifest_has_command
-from chroot_distro.commands.login.passwd import read_passwd_field
+from chroot_distro.commands.login.env import image_config_from_manifest, manifest_has_command
+from chroot_distro.commands.login.passwd import read_account_records
 from chroot_distro.constants import (
     BASE_CACHE_DIR,
     DEFAULT_LAYER_DOWNLOAD_WORKERS,
@@ -61,11 +60,12 @@ from chroot_distro.helpers.docker import (
     pull_image,
 )
 from chroot_distro.helpers.docker.cache import open_cache_directory
-from chroot_distro.helpers.download import download_file
+from chroot_distro.helpers.download import MAX_METADATA_BYTES, download_file
 from chroot_distro.helpers.install_state import (
     clear_incomplete_rootfs,
     create_install_rootfs,
     finish_install,
+    validate_image_config_maps,
     write_incomplete_marker,
 )
 from chroot_distro.helpers.rootfs import (
@@ -77,7 +77,6 @@ from chroot_distro.locking import ContainerLock
 from chroot_distro.message import C, crit_error, escape_controls, log_error, log_info, msg, quote_path
 from chroot_distro.names import is_valid_name, require_valid_name
 from chroot_distro.paths import (
-    container_dir,
     container_incomplete_marker,
     container_manifest,
     container_rootfs,
@@ -116,8 +115,16 @@ def _is_local_path(ref: str) -> bool:
         return False
     if ref.startswith(("/", "./", "../", "~")):
         return True
-    low = ref.lower()
-    return any(low.endswith(ext) for ext in _ARCHIVE_EXTS)
+    if not ref.lower().endswith(_ARCHIVE_EXTS):
+        return False
+    if ":" in ref.rsplit("/", 1)[-1]:
+        try:
+            parse_tag_reference(ref)
+        except InvalidReferenceError:
+            pass
+        else:
+            return False
+    return True
 
 
 def _normalize_local_path(path: str) -> str:
@@ -270,16 +277,29 @@ def _hint(label: str, command: str) -> None:
     msg(f"{C['CYAN']}{label:<{_HINT_WIDTH}} {C['GREEN']}{command}{C['RST']}")
 
 
-def _print_start_hints(install_name: str, container_path: str, rootfs: str) -> None:
+def _print_start_hints(install_name: str, container_fd: int, rootfs_fd: int) -> None:
     """Print the commands that work on an installed tree.
 
     A rootfs with no shell takes the image's own Entrypoint/Cmd only, so a
     login line there would name a command that always fails.
     """
-    login_shell = read_passwd_field(rootfs, "root", 6) or "/bin/sh"
-    if find_login_shell(rootfs, container_path, login_shell) is not None:
+    login_shell = "/bin/sh"
+    with contextlib.suppress(OSError, ValueError):
+        records = read_account_records(rootfs_fd, "passwd")
+        login_shell = next((r[6].strip() for r in records if len(r) > 6 and r[0] == "root"), "") or login_shell
+
+    config = {}
+    with contextlib.suppress(OSError, ValueError, RecursionError):
+        leaf = os.path.basename(container_manifest(install_name))
+        fd, _ = dirfd.open_regular_at(container_fd, leaf, os.O_RDONLY)
+        with os.fdopen(fd, "rb") as manifest:
+            data = manifest.read(MAX_METADATA_BYTES + 1)
+        if len(data) <= MAX_METADATA_BYTES:
+            config = image_config_from_manifest(json.loads(data))
+
+    if find_login_shell(fd_path(rootfs_fd), config, login_shell) is not None:
         _hint("Start shell:", f"{PROGRAM_NAME} login {install_name}")
-    if read_manifest_has_command(container_path):
+    if manifest_has_command(config):
         _hint("Run entrypoint:", f"{PROGRAM_NAME} run {install_name}")
 
 
@@ -294,7 +314,6 @@ def _run_install(
     require_platform: bool = False,
 ) -> None:
     """Inner install logic, called with the container lock already held."""
-    container_path = container_dir(install_name)
     rootfs_dir = container_rootfs(install_name)
     incomplete_marker = container_incomplete_marker(install_name)
 
@@ -319,7 +338,7 @@ def _run_install(
             msg()
             crit_error(f"container '{install_name}' already exists. Specify a different name with '--name NAME'.")
             msg()
-            _print_start_hints(install_name, container_path, rootfs_dir)
+            _print_start_hints(install_name, container_fd, rootfs_fd)
             _hint("Reinstall:", f"{PROGRAM_NAME} reset {install_name}")
             _hint("Uninstall:", f"{PROGRAM_NAME} remove {install_name}")
             msg()
@@ -364,19 +383,23 @@ def _run_install(
 
         if metadata is not None:
             saved_ref = metadata.get("image_ref") or ""
-            if url is not None:
+            if local_path is not None or url is not None:
                 try:
                     parse_tag_reference(saved_ref)
                 except InvalidReferenceError:
                     saved_ref = ""
-            elif local_path is None:
+            else:
                 saved_ref = saved_ref or image_ref
             manifest_data = {
                 "image_ref": saved_ref,
                 "arch": metadata.get("arch") or dist_arch,
-                "manifest": metadata.get("manifest", {}),
-                "image_config": metadata.get("image_config", {}),
+                "manifest": metadata.get("manifest") or {},
+                "image_config": metadata.get("image_config") or {},
             }
+            try:
+                validate_image_config_maps(image_config_from_manifest(manifest_data))
+            except ValueError as exc:
+                raise RuntimeError(f"Invalid image metadata: {exc}") from exc
             try:
                 with atomic_write(manifest_leaf, mode=0o644, dir_fd=container_fd) as fh:
                     json.dump(manifest_data, fh, indent=2)
@@ -410,6 +433,11 @@ def _run_install(
         clear_bar()
         log_error(f"Failed to install: {escape_controls(str(exc))}")
         sys.exit(1)
+    else:
+        log_info("Finished installation.")
+        msg()
+        _print_start_hints(install_name, container_fd, rootfs_fd)
+        msg()
     finally:
         if rootfs_fd is not None:
             os.close(rootfs_fd)
@@ -422,8 +450,3 @@ def _run_install(
                 with contextlib.suppress(OSError, ValueError):
                     stream.flush()
         os._exit(1)
-
-    log_info("Finished installation.")
-    msg()
-    _print_start_hints(install_name, container_path, rootfs_dir)
-    msg()

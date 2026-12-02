@@ -137,7 +137,7 @@ def is_sensitive_env_key(key: str) -> bool:
     return bool(_SENSITIVE_ENV_KEY_RE.search(key))
 
 
-def _image_config(data: object) -> dict:
+def image_config_from_manifest(data: object) -> dict:
     if not isinstance(data, dict):
         raise ValueError("manifest must be an object")
     image = data.get("image_config")
@@ -164,7 +164,7 @@ def read_runtime_manifest(container_name: str, *, required: bool = False) -> tup
             os.close(parent_fd)
         with os.fdopen(fd, encoding="utf-8") as fh:
             data = json.load(fh)
-        return data, _image_config(data)
+        return data, image_config_from_manifest(data)
     except FileNotFoundError:
         if required:
             raise ChrootDistroError(f"no image manifest found for container '{container_name}', required by 'run'.") from None
@@ -176,7 +176,7 @@ def read_runtime_manifest(container_name: str, *, required: bool = False) -> tup
 def _read_manifest_config(container_dir: str) -> dict:
     try:
         with open(os.path.join(container_dir, "manifest.json"), encoding="utf-8") as fh:
-            return _image_config(json.load(fh))
+            return image_config_from_manifest(json.load(fh))
     except (OSError, ValueError):
         return {}
 
@@ -305,9 +305,9 @@ def runtime_env(config: dict) -> list[str]:
     return values
 
 
-def read_manifest_shell(container_dir: str) -> str | None:
+def manifest_shell(config: dict) -> str | None:
     """Return the image Shell's interpreter path (e.g. ``"sh"``), or None."""
-    shell = _read_manifest_config(container_dir).get("Shell")
+    shell = config.get("Shell")
     if isinstance(shell, list) and shell and isinstance(shell[0], str):
         return shell[0]
     return None

@@ -99,14 +99,7 @@ def test_extract_tar_to_rootfs():
 
 
 @patch("os.fchown")
-@patch("os.chown")
-def test_extract_tar_preserves_ownership(mock_chown, mock_fchown, tmp_path):
-    """Each member's uid/gid still goes on, now through its descriptor.
-
-    A regular file is chown'ed on the fd it was written through (before the
-    fchmod, since chown(2) drops setuid/setgid), and a directory by name off
-    its parent's descriptor with follow_symlinks=False.
-    """
+def test_extract_tar_preserves_ownership(mock_fchown, tmp_path):
     tar_path = str(tmp_path / "test.tar")
     rootfs_dir = tmp_path / "rootfs"
     rootfs_dir.mkdir()
@@ -124,8 +117,64 @@ def test_extract_tar_preserves_ownership(mock_chown, mock_fchown, tmp_path):
         extract_tar_to_rootfs(tar_path, fd)
 
     assert any(call.args[1:] == (1005, 1006) for call in mock_fchown.call_args_list)
-    assert any(call.args[1:] == (1007, 1008) for call in mock_chown.call_args_list)
+    assert any(call.args[1:] == (1007, 1008) for call in mock_fchown.call_args_list)
     assert (rootfs_dir / "dir" / "file.txt").read_text() == "hello"
+
+
+def test_regular_member_sets_mtime_through_its_open_descriptor(tmp_path, monkeypatch):
+    rootfs = tmp_path / "rootfs"
+    rootfs.mkdir()
+    archive = tmp_path / "test.tar"
+    file = tarfile.TarInfo("file")
+    file.mtime = 300
+    _tar_with(archive, [(file, b"data")])
+    real_utime = os.utime
+    updated = []
+
+    def set_mtime(fd, times):
+        updated.append(os.fstat(fd).st_ino)
+        real_utime(fd, times)
+
+    monkeypatch.setattr(os, "utime", set_mtime)
+    with _rootfs_fd(rootfs) as fd:
+        extract_tar_to_rootfs(str(archive), fd)
+
+    assert updated == [(rootfs / "file").stat().st_ino]
+    assert (rootfs / "file").stat().st_mtime == 300
+
+
+def test_symlink_member_sets_own_metadata(tmp_path):
+    rootfs = tmp_path / "rootfs"
+    rootfs.mkdir()
+    archive = tmp_path / "test.tar"
+    target = tarfile.TarInfo("target")
+    target.mtime = 300
+    link = tarfile.TarInfo("link")
+    link.type, link.linkname, link.mtime = tarfile.SYMTYPE, "target", 600
+    _tar_with(archive, [(target, b"data"), (link, None)])
+
+    with _rootfs_fd(rootfs) as fd:
+        extract_tar_to_rootfs(str(archive), fd)
+
+    assert (rootfs / "target").stat().st_mtime == 300
+    assert (rootfs / "link").lstat().st_mtime == 600
+
+
+@pytest.mark.parametrize("kind", [tarfile.REGTYPE, tarfile.DIRTYPE])
+def test_archive_does_not_ignore_required_mode_write_failure(tmp_path, monkeypatch, kind):
+    rootfs = tmp_path / "rootfs"
+    rootfs.mkdir()
+    archive = tmp_path / "test.tar"
+    member = tarfile.TarInfo("file")
+    member.type = kind
+    _tar_with(archive, [(member, None)])
+
+    def fail_fchmod(fd, mode):
+        raise OSError("mode write failed")
+
+    monkeypatch.setattr(os, "fchmod", fail_fchmod)
+    with _rootfs_fd(rootfs) as fd, pytest.raises(OSError, match="mode write failed"):
+        extract_tar_to_rootfs(str(archive), fd)
 
 
 def test_extract_tar_zst_to_rootfs():
@@ -389,6 +438,36 @@ def test_layer_rejects_unresolved_hardlinks(tmp_path, target, error):
 
     with _rootfs_fd(rootfs) as fd, pytest.raises(OSError, match=error):
         apply_layer(str(layer), fd)
+    assert not list(rootfs.iterdir())
+
+
+def test_deferred_hardlink_shadows_lower_symlink_before_children_are_processed(tmp_path):
+    rootfs = tmp_path / "rootfs"
+    target = rootfs / "target"
+    target.mkdir(parents=True)
+    (rootfs / "alias").symlink_to("/target")
+    layer = tmp_path / "layer.tar"
+    _tar_with(layer, [(_hardlink("alias", "source"), None), (tarfile.TarInfo("alias/child"), b"child")])
+
+    with _rootfs_fd(rootfs) as fd, pytest.raises(OSError, match="beneath a pending hardlink"):
+        apply_layer(str(layer), fd)
+
+    assert not list(target.iterdir())
+
+
+@pytest.mark.parametrize("field", ["uid", "gid"])
+@pytest.mark.parametrize("value", ["-1", "4294967295", "4294967296", "invalid"])
+def test_archive_rejects_invalid_numeric_ownership(tmp_path, field, value):
+    rootfs = tmp_path / "rootfs"
+    rootfs.mkdir()
+    layer = tmp_path / "layer.tar"
+    member = tarfile.TarInfo("file")
+    member.pax_headers[field] = value
+    _tar_with(layer, [(member, b"file")])
+
+    with _rootfs_fd(rootfs) as fd, pytest.raises(tarfile.ReadError, match=f"invalid tar {field}"):
+        extract_tar_to_rootfs(str(layer), fd)
+
     assert not list(rootfs.iterdir())
 
 

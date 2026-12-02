@@ -18,6 +18,8 @@ from chroot_distro.commands import install
         ("http://x/y.tar", False),
         ("oracle-sqldeveloper.tar.xz", True),
         ("rootfs.tar.gz", True),
+        ("local/archive:release.tar.gz", False),
+        ("./local/archive:release.tar.gz", True),
     ],
 )
 def test_is_local_path(ref, expected):
@@ -89,6 +91,18 @@ def test_install_derives_url_name_and_passes_original_url(monkeypatch, url, name
     install.command_install(args)
 
     run_install.assert_called_once_with(expected, url, None, url, "x86_64", insecure=False, require_platform=True)
+
+
+@pytest.mark.parametrize("ref", ["alpine:release.tar.gz", "registry.example:5000/team/alpine:release.tgz"])
+def test_install_sends_archive_suffixed_tags_to_the_registry(monkeypatch, ref):
+    run_install = Mock()
+    monkeypatch.setattr(install, "_run_install", run_install)
+    monkeypatch.setattr(install, "ContainerLock", lambda *args, **kwargs: nullcontext())
+    args = SimpleNamespace(image_ref=[ref], override_arch="x86_64")
+
+    install.command_install(args)
+
+    run_install.assert_called_once_with("alpine", ref, None, None, "x86_64", insecure=False, require_platform=True)
 
 
 @pytest.mark.parametrize(

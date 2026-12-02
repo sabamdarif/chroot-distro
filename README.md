@@ -106,7 +106,9 @@ Create a container. `IMAGE` can be:
 | Web link         | `https://example.com/rootfs.tar.xz`  |
 
 References follow Docker's own grammar, so `localhost:5000/foo` names a registry on
-this machine. Pinning an image by digest (`debian@sha256:...`) is not supported yet.
+this machine. An explicit registry tag can end in `.tar.gz` or another archive
+suffix. Use `./` to select a local file with an ambiguous name. Pinning an image
+by digest (`debian@sha256:...`) is not supported yet.
 
 OCI archives must provide matching sizes and SHA-256 digests for the manifests,
 configs and layers used during install. A verified cached layer can supply a
@@ -115,8 +117,9 @@ the host CPU or the CPU given with `--architecture`. Without that flag, an
 archive containing a single supported Linux image can also install that image
 on a different CPU.
 
-Archives and image layers must contain a complete tar stream. Compressed
-archives must also have a complete compression stream.
+Archives and image layers must contain a complete tar stream. Install detects
+uncompressed tar, gzip, bzip2, xz, legacy LZMA and zstd. Compressed archives
+must also have a complete compression stream.
 
 When fetching an image from a registry, install and build look for the requested
 Linux architecture in the index, including nested indexes. An exact CPU variant
@@ -125,9 +128,9 @@ and image config against the declared sizes and SHA-256 digests before caching
 them. Fresh layer downloads are also verified before their cache files become
 visible.
 
-When installing a backup, `install` extracts only its container's rootfs tree
-and uses the matching manifest when present. Backups without a manifest can
-also be installed.
+When installing a backup, `install` extracts only its container's rootfs tree.
+It uses the matching manifest when it contains valid metadata and is at most
+16 MiB. Backups without usable metadata still install their rootfs.
 
 Failed or interrupted installs retain marked partial data. `list` reports these
 as incomplete, and `login` and `run` refuse them. Repeat the install command to
@@ -144,10 +147,10 @@ The default container name for an archive comes from its filename, with the
 recognized extension removed. For a URL, the filename comes from its path.
 Use `--name` if the URL path has no filename.
 
-Archive downloads use the supplied URL for the request only. Install saves a
-registry tag if the archive supplies one. Download failures can show the
-original endpoint and HTTP status without displaying the request path,
-credentials, or server error text.
+Archive downloads use the supplied URL for the request only. Install saves an
+archive's source reference for reset if it is a valid registry tag. Download
+failures can show the original endpoint and HTTP status without displaying
+the request path, credentials, or server error text.
 
 | Option                      | Description                                                                                                                                                              |
 | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |

@@ -13,7 +13,6 @@ manifest is published as a regular host metadata file.
 
 import contextlib
 import errno
-import json
 import os
 import shutil
 import stat
@@ -34,6 +33,7 @@ from chroot_distro.helpers.install_state import (
     clear_incomplete_rootfs,
     create_install_rootfs,
     finish_install,
+    read_backup_manifest,
     write_incomplete_marker,
 )
 from chroot_distro.helpers.tar_extract import safe_resolve_parts_at
@@ -46,7 +46,6 @@ from chroot_distro.message import (
     log_info,
     msg,
     quote_path,
-    warn,
 )
 from chroot_distro.names import is_valid_name
 from chroot_distro.paths import (
@@ -61,8 +60,6 @@ from chroot_distro.progress import (
     draw_bytes_bar,
 )
 from chroot_distro.syscalls.mount import fd_path
-
-_MANIFEST_LIMIT = 16 << 20
 
 
 def _dest_path(path: str) -> tuple[str, tuple[str, ...] | None] | None:
@@ -251,40 +248,6 @@ def _validate_tar_metadata(member: tar.TarInfo) -> None:
         raise tar.ReadError(f"invalid symlink target for {member.name!r}")
 
 
-def _invalid_json_constant(value: str) -> typing.NoReturn:
-    raise ValueError(f"invalid JSON constant {value}")
-
-
-def _read_manifest(tf: tar.TarFile, member: tar.TarInfo) -> bytes | None:
-    if member.size > _MANIFEST_LIMIT:
-        warn("Backup manifest exceeds 16 MiB and was skipped.")
-        return None
-    content = tf.extractfile(member)
-    if content is None:
-        raise tar.ReadError("manifest has no data stream")
-    with content:
-        payload = content.read()
-    if len(payload) != member.size:
-        raise tar.ReadError("incomplete manifest data")
-
-    try:
-        data = json.loads(payload.decode("utf-8"), parse_constant=_invalid_json_constant)
-        if not isinstance(data, dict):
-            raise ValueError("expected a JSON object")
-        for key, field_type in (("image_ref", str), ("arch", str), ("manifest", dict), ("image_config", dict)):
-            value = data.get(key)
-            if value is not None and not isinstance(value, field_type):
-                raise ValueError(f"invalid {key} field")
-        image_config = data.get("image_config") or {}
-        config = image_config.get("config")
-        if config is not None and not isinstance(config, dict):
-            raise ValueError("invalid image_config.config field")
-    except (ValueError, RecursionError) as exc:
-        warn(f"Invalid backup manifest was skipped: {escape_controls(str(exc))}")
-        return None
-    return payload
-
-
 def _restore_stream(
     tf: tar.TarFile,
     on_entry: typing.Callable[[int, str], None],
@@ -329,7 +292,8 @@ def _restore_stream(
             if manifest_seen:
                 raise ChrootDistroError("archive contains more than one regular manifest.")
             manifest_seen = True
-            manifest = _read_manifest(tf, member)
+            sidecar = read_backup_manifest(tf, member)
+            manifest = sidecar[0] if sidecar is not None else None
         else:
             continue
         on_entry(member.size, member.name)

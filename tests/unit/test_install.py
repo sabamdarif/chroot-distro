@@ -1,4 +1,5 @@
 import json
+import os
 from unittest.mock import Mock
 
 import pytest
@@ -38,11 +39,23 @@ def _installed_tree(tmp_path, *, shell: bool, entrypoint=None, cmd=None):
     return str(container), str(rootfs)
 
 
+def _start_hints(install_name, container, rootfs):
+    container_fd = os.open(container, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        rootfs_fd = os.open(rootfs, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            _print_start_hints(install_name, container_fd, rootfs_fd)
+        finally:
+            os.close(rootfs_fd)
+    finally:
+        os.close(container_fd)
+
+
 def test_start_hints_skip_login_when_the_rootfs_has_no_shell(tmp_path, capsys):
     # hello-world: an Entrypoint and nothing login could exec.
     container, rootfs = _installed_tree(tmp_path, shell=False, entrypoint=["/hello"])
 
-    _print_start_hints("hello-world", container, rootfs)
+    _start_hints("hello-world", container, rootfs)
 
     err = capsys.readouterr().err
     assert "run hello-world" in err
@@ -53,7 +66,7 @@ def test_start_hints_offer_login_and_run_when_a_shell_exists(tmp_path, capsys):
     # alpine: a shell to log into, and a Cmd `run` can execute.
     container, rootfs = _installed_tree(tmp_path, shell=True, cmd=["/bin/sh"])
 
-    _print_start_hints("alpine", container, rootfs)
+    _start_hints("alpine", container, rootfs)
 
     err = capsys.readouterr().err
     assert "login alpine" in err

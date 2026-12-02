@@ -80,10 +80,10 @@ from chroot_distro.commands.login.env import (
     inject_env_profile,
     manifest_arch,
     manifest_has_command,
+    manifest_shell,
     persistable_env,
     read_cd_env,
     read_manifest_arch,
-    read_manifest_shell,
     read_runtime_manifest,
     resolve_override,
     resolve_term,
@@ -530,11 +530,11 @@ def _usable_login_shell(rootfs: str, shell: str) -> bool:
     return stat.S_ISREG(mode) and bool(mode & 0o111)
 
 
-def find_login_shell(rootfs, container_path, login_shell):
+def find_login_shell(rootfs, config, login_shell):
     """Find an executable passwd shell or the image's Shell[0] fallback."""
     if _usable_login_shell(rootfs, login_shell):
         return login_shell
-    fallback = read_manifest_shell(container_path)
+    fallback = manifest_shell(config)
     return fallback if fallback and _usable_login_shell(rootfs, fallback) else None
 
 

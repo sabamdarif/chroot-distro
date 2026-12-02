@@ -16,8 +16,8 @@ were checked against the layer descriptor.
 A backup begins with `<name>/manifest.json` if metadata is present, followed by the
 `<name>/rootfs` directory. A matching sidecar and rootfs tree also identify a backup
 even if the explicit rootfs directory entry is absent. Extraction is limited to the
-selected rootfs prefix, and only its sidecar is read as metadata. The probe, metadata
-read and extraction use the same open archive.
+selected rootfs prefix, and only its bounded, validated sidecar is read as metadata.
+The probe, metadata read and extraction use the same pinned regular archive.
 
 Every member read out of the outer archive must be a regular file, since
 `tarfile.extractfile` follows hardlinks and symlinks within the archive.
@@ -27,10 +27,12 @@ A plain tarball returns None, since it carries no image metadata to record.
 """
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from collections.abc import Iterator
 from typing import IO, Any, BinaryIO, NamedTuple
@@ -49,13 +51,18 @@ from chroot_distro.helpers.docker.media import (
     DOCKER_MANIFEST_MEDIA,
     OCI_INDEX_MEDIA,
     OCI_MANIFEST_MEDIA,
+    manifest_layers,
+    normalized_variant,
+    read_descriptor,
 )
 from chroot_distro.helpers.download import MAX_METADATA_BYTES
+from chroot_distro.helpers.install_state import read_backup_manifest
 from chroot_distro.helpers.tar_extract import extract_tar_stream, tar_path_parts
 from chroot_distro.helpers.tar_stream import open_tar
-from chroot_distro.message import escape_controls, log_info, quote_path, warn
+from chroot_distro.message import log_info, quote_path, warn
 from chroot_distro.names import is_valid_name
 from chroot_distro.progress import ByteCounter, fmt_size
+from chroot_distro.syscalls.mount import fd_path
 
 # Top-level directory names that signal a rootfs filesystem root.
 _ROOTFS_DIRS = frozenset(
@@ -116,14 +123,8 @@ class _Blob(NamedTuple):
 
 
 def _oci_blob(descriptor: object, label: str) -> _Blob:
-    if not isinstance(descriptor, dict):
-        raise RuntimeError(f"OCI {label} descriptor must be an object.")
-    digest = descriptor.get("digest")
-    if not isinstance(digest, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
-        raise RuntimeError(f"OCI {label} descriptor must have a lowercase SHA-256 digest.")
-    size = descriptor.get("size")
-    if type(size) is not int or not 0 <= size < 2**63:
-        raise RuntimeError(f"OCI {label} descriptor has an invalid size.")
+    digest, size = read_descriptor(descriptor, f"OCI {label}")
+    assert size is not None
     return _Blob(digest, size)
 
 
@@ -165,6 +166,12 @@ def _oci_read_json(tf, member_map, path: str, blob: _Blob | None = None) -> dict
     return document
 
 
+def _check_oci_schema(document: dict[str, Any]) -> None:
+    version = document.get("schemaVersion", 2)
+    if type(version) is not int or version != 2:
+        raise RuntimeError("OCI index or manifest schemaVersion must be 2.")
+
+
 def _oci_read_config(tf, member_map, manifest) -> dict[str, Any]:
     blob = _oci_blob(manifest.get("config"), "config")
     config = _oci_read_json(tf, member_map, blob.path, blob)
@@ -182,6 +189,7 @@ class _OciImage(NamedTuple):
 
 
 def _oci_index_entries(index: dict[str, Any]) -> list[dict[str, Any]]:
+    _check_oci_schema(index)
     entries = index.get("manifests")
     if not isinstance(entries, list) or not all(isinstance(entry, dict) for entry in entries):
         raise RuntimeError("OCI index must contain a list of manifest descriptors.")
@@ -190,7 +198,8 @@ def _oci_index_entries(index: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _oci_platform_fields(value: object, label: str) -> dict[str, str]:
     if not isinstance(value, dict) or any(
-        key in value and not isinstance(value[key], str) for key in _PLATFORM_FIELDS
+        key in value and (not isinstance(value[key], str) or (key != "variant" and not value[key]))
+        for key in _PLATFORM_FIELDS
     ):
         raise RuntimeError(f"OCI {label} must have string OS, architecture and variant fields.")
     return {key: value[key] for key in _PLATFORM_FIELDS if key in value and (key != "variant" or value[key])}
@@ -207,9 +216,7 @@ def _merge_platform(
 
 def _oci_platform(fields: dict[str, str]) -> Platform | None:
     architecture = fields.get("architecture", "")
-    variant = fields.get("variant", "")
-    if (architecture, variant) in (("arm64", "v8"), ("amd64", "v1")):
-        variant = ""
+    variant = normalized_variant(architecture, fields.get("variant", ""))
     try:
         return Platform(fields.get("os", "linux"), architecture, variant)
     except ValueError:
@@ -220,7 +227,7 @@ def _oci_images(tf, member_map, index, wanted: Platform | None) -> Iterator[_Oci
     stack: list[tuple[Iterator[dict[str, Any]], dict[str, str], tuple[dict[str, Any], ...]]] = [
         (iter(_oci_index_entries(index)), {}, ())
     ]
-    seen: set[tuple[str, tuple[tuple[str, str], ...]]] = set()
+    seen: set[tuple[_Blob, tuple[tuple[str, str], ...]]] = set()
     while stack:
         entries, inherited, ancestors = stack[-1]
         entry = next(entries, None)
@@ -240,7 +247,7 @@ def _oci_images(tf, member_map, index, wanted: Platform | None) -> Iterator[_Oci
             continue
 
         blob = _oci_blob(entry, "manifest")
-        key = (blob.digest, tuple(sorted(fields.items())))
+        key = (blob, tuple(sorted(fields.items())))
         if key in seen:
             continue
         seen.add(key)
@@ -252,6 +259,7 @@ def _oci_images(tf, member_map, index, wanted: Platform | None) -> Iterator[_Oci
             continue
         if manifest.get("artifactType"):
             continue
+        _check_oci_schema(manifest)
         config = _oci_read_config(tf, member_map, manifest)
         platform = _oci_platform(_merge_platform(fields, _oci_platform_fields(config, "image config"), "image config"))
         if platform is not None:
@@ -338,14 +346,15 @@ def _extract_oci(tf, member_map, rootfs_fd, dist_arch, require_platform) -> dict
     index = _oci_read_json(tf, member_map, "index.json")
     image = _oci_select_image(tf, member_map, index, dist_arch, require_platform)
 
-    layers = image.manifest.get("layers")
-    if not isinstance(layers, list):
-        raise RuntimeError("OCI image manifest must contain a list of layers.")
-    blobs = [_oci_blob(layer, "layer") for layer in layers]
+    layers, sizes = manifest_layers(image.manifest)
     image_ref = _oci_image_ref(image.entries)
 
-    n_layers = len(blobs)
-    for i, blob in enumerate(blobs):
+    n_layers = len(layers)
+    for i, layer in enumerate(layers):
+        digest = layer["digest"]
+        size = sizes[digest]
+        assert size is not None
+        blob = _Blob(digest, size)
         short_id = blob.digest[:19]
         size_str = f" ({fmt_size(blob.size)})" if blob.size else ""
         cache_path = layer_cache_path(blob.digest)
@@ -391,24 +400,22 @@ def _read_backup_manifest(tf: tarfile.TarFile, member: tarfile.TarInfo) -> dict 
     if not member.isreg():
         warn(f"backup manifest '{manifest_name}' is not a regular file; ignoring it.")
         return None
-    fobj = tf.extractfile(member)
-    if fobj is None:
-        return None
-    with fobj:
-        try:
-            data = json.load(fobj)
-        except (ValueError, RecursionError) as exc:
-            warn(f"backup manifest '{manifest_name}' is not valid JSON ({escape_controls(str(exc))}); ignoring it.")
-            return None
-    return data if isinstance(data, dict) else None
+    sidecar = read_backup_manifest(tf, member)
+    return sidecar[1] if sidecar is not None else None
 
 
 def install_from_local_file(
     archive_path: str, rootfs_fd: int, dist_arch: str, *, require_platform: bool = False
 ) -> dict | None:
     """Detect an archive format and extract from the same open file throughout."""
-    with open(archive_path, "rb") as archive:
-        return install_from_archive(archive, rootfs_fd, dist_arch, require_platform=require_platform)
+    pinned = os.open(archive_path, os.O_PATH)
+    try:
+        if not stat.S_ISREG(os.fstat(pinned).st_mode):
+            raise OSError(errno.EINVAL, "not a regular archive file", archive_path)
+        with open(fd_path(pinned), "rb") as archive:
+            return install_from_archive(archive, rootfs_fd, dist_arch, require_platform=require_platform)
+    finally:
+        os.close(pinned)
 
 
 def install_from_archive(
