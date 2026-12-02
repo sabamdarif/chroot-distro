@@ -875,7 +875,7 @@ def test_restore_recovers_files_with_invalid_optional_manifest(restore_store, tm
 
 def test_restore_skips_oversized_optional_manifest(restore_store, tmp_path, monkeypatch, capsys):
     archive = tmp_path / "metadata.tar"
-    monkeypatch.setattr(restore, "_MANIFEST_LIMIT", 10)
+    monkeypatch.setattr("chroot_distro.helpers.install_state.MAX_METADATA_BYTES", 10)
     with tarfile.open(archive, "w") as tf:
         _add_restore_entry(tf, "box/manifest.json", b'{"extra": true}')
         _add_restore_entry(tf, "box/rootfs/hello", b"contents")

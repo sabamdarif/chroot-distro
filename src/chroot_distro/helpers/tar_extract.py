@@ -37,15 +37,18 @@ a *descriptor* on the rootfs, re-walks each resolved parent off it with O_NOFOLL
 created O_EXCL (`dirfd.open_new_at`), which covers the one thing O_NOFOLLOW
 cannot: a hardlink left under a member's name is indistinguishable from an
 ordinary file, and a write through it would land on the inode it shares.
+Metadata updates use the opened member so a replaced name cannot redirect them.
 
 Hardlinks become independent copies in dependency order after the ordinary
-members. A later entry at the same destination supersedes a pending copy.
+members. A pending copy occupies its destination as a file would. A later entry
+at the same destination supersedes it.
 Directories get at least S_IRWXU while children are written and receive their
 mtimes after the last write. Parent descriptors are cached one deep
 (`_Parents`). Progress counts compressed bytes consumed (`ByteCounter`).
 """
 
 import contextlib
+import errno
 import os
 import shutil
 import stat
@@ -63,6 +66,8 @@ from chroot_distro import dirfd
 from chroot_distro.helpers.tar_stream import open_tar
 from chroot_distro.message import quote_path
 from chroot_distro.progress import ByteCounter, clear_bar, draw_bytes_bar
+from chroot_distro.syscalls._libc import chown_fd
+from chroot_distro.syscalls.mount import fd_path
 
 _Parts = tuple[str, ...]
 
@@ -89,10 +94,7 @@ def extract_tar_to_rootfs(
     can be redirected by a component swapped since it was resolved. The caller
     owns the descriptor.
 
-    See the module comment for the shared invariants. The function consumes a
-    compressed-or-not tar stream via tarfile's `'r|*'` auto-detect, so it works
-    for raw tar, .tar.gz, .tar.bz2, .tar.xz, .tar.zst and a Docker/OCI layer
-    blob alike.
+    The shared tar reader detects compression and verifies stream completion.
     """
     total_size = os.path.getsize(archive_path)
     with open(archive_path, "rb") as archive:
@@ -260,10 +262,19 @@ def _relative_parts(name: str, strip: int, rootfs_prefix: tuple[str, ...]) -> Se
 
 
 def _member_parts(name: str, strip: int, rootfs_prefix: _Parts) -> _Parts:
+    if "\0" in name:
+        return ()
     parts = _relative_parts(name, strip, rootfs_prefix)
     if not parts or parts[-1] == "." or any(part in ("..", "") for part in parts):
         return ()
     return tuple(part for part in parts if part != ".")
+
+
+def _validate_ownership(member: tarfile.TarInfo) -> None:
+    for field, value in (("uid", member.uid), ("gid", member.gid)):
+        raw = member.pax_headers.get(field)
+        if not 0 <= value < 0xFFFFFFFF or (raw is not None and not (raw.isascii() and raw.isdecimal())):
+            raise tarfile.ReadError(f"invalid tar {field} for {quote_path(member.name)}")
 
 
 def _apply_layer_whiteouts(
@@ -325,6 +336,12 @@ def _process_member(
     link_parts = _member_parts(member.linkname, strip, rootfs_prefix) if member.islnk() else ()
     if member.islnk() and not link_parts:
         return
+    _validate_ownership(member)
+    for depth in range(1, len(dest)):
+        ancestor = dest[:depth]
+        link = deferred_links.get(ancestor)
+        if link is not None and not _ancestor_removed(ancestor, link.offset, removed_dirs):
+            raise tarfile.ReadError(f"tar member is beneath a pending hardlink: {quote_path(member.name)}")
 
     parent_fd = parents.get(parent_parts)
     deferred_links.pop(dest, None)
@@ -338,16 +355,21 @@ def _process_member(
             if existing is not None:
                 dirfd.rmtree_at(parent_fd, name, force=True)
             os.mkdir(name, 0o777, dir_fd=parent_fd)
-        with contextlib.suppress(OSError):
-            os.chown(name, member.uid, member.gid, dir_fd=parent_fd, follow_symlinks=False)
-        dirfd.chmod_at(parent_fd, name, stat.S_IMODE(member.mode) | stat.S_IRWXU, only_dir=True)
+        fd = dirfd.opendir_at(parent_fd, name)
+        try:
+            with contextlib.suppress(OSError):
+                os.fchown(fd, member.uid, member.gid)
+            os.fchmod(fd, stat.S_IMODE(member.mode) | stat.S_IRWXU)
+        finally:
+            os.close(fd)
         deferred_dirs[dest] = (member.mtime, member.offset)
         return
 
     deferred_dirs.pop(dest, None)
-    if existing is not None and stat.S_ISDIR(existing.st_mode):
+    if existing is not None and (link_parts or stat.S_ISDIR(existing.st_mode)):
         dirfd.rmtree_at(parent_fd, name, force=True)
-        removed_dirs[dest] = member.offset
+        if stat.S_ISDIR(existing.st_mode):
+            removed_dirs[dest] = member.offset
     if link_parts:
         deferred_links[dest] = _Hardlink(link_parts, member.uid, member.gid, member.offset)
     elif member.issym():
@@ -393,16 +415,22 @@ def _write_symlink(parent_fd, name, member) -> None:
     wrote however deep and however sealed the image made it. symlink(2) has no
     O_TRUNC and would only report EEXIST.
     """
+    if not member.linkname or "\0" in member.linkname:
+        raise tarfile.ReadError(f"invalid tar symlink target for {quote_path(member.name)}")
     if dirfd.exists_at(parent_fd, name):
         dirfd.rmtree_at(parent_fd, name, force=True)
+    os.symlink(member.linkname, name, dir_fd=parent_fd)
+    fd = dirfd.open_entry_at(parent_fd, name)
     try:
-        os.symlink(member.linkname, name, dir_fd=parent_fd)
-    except OSError:
-        return
-    with contextlib.suppress(OSError):
-        os.chown(name, member.uid, member.gid, dir_fd=parent_fd, follow_symlinks=False)
-    with contextlib.suppress(OSError, OverflowError, ValueError):
-        os.utime(name, (member.mtime, member.mtime), dir_fd=parent_fd, follow_symlinks=False)
+        opened = os.fstat(fd)
+        if not stat.S_ISLNK(opened.st_mode) or opened.st_nlink != 1:
+            raise OSError(errno.ESTALE, "tar symlink changed during extraction", name)
+        with contextlib.suppress(OSError):
+            chown_fd(fd, member.uid, member.gid)
+        with contextlib.suppress(OSError, OverflowError, ValueError):
+            os.utime(fd_path(fd), (member.mtime, member.mtime))
+    finally:
+        os.close(fd)
 
 
 def _safe_resolve(root: str, parts: list[str]) -> str | None:
@@ -521,7 +549,7 @@ def _write_regular(parent_fd, name, member, tf) -> None:
     """
     fobj = tf.extractfile(member)
     if fobj is None:
-        return
+        raise tarfile.ReadError(f"regular tar member has no data stream: {quote_path(member.name)}")
     try:
         fd, _st = dirfd.open_new_at(parent_fd, name, stat.S_IMODE(member.mode))
         try:
@@ -532,11 +560,10 @@ def _write_regular(parent_fd, name, member, tf) -> None:
             # mode open() created with is umask-masked anyway.
             with contextlib.suppress(OSError):
                 os.fchown(fd, member.uid, member.gid)
-            with contextlib.suppress(OSError):
-                os.fchmod(fd, stat.S_IMODE(member.mode))
+            os.fchmod(fd, stat.S_IMODE(member.mode))
+            with contextlib.suppress(OSError, OverflowError, ValueError):
+                os.utime(fd, (member.mtime, member.mtime))
         finally:
             os.close(fd)
-        with contextlib.suppress(OSError, OverflowError, ValueError):
-            os.utime(name, (member.mtime, member.mtime), dir_fd=parent_fd, follow_symlinks=False)
     finally:
         fobj.close()

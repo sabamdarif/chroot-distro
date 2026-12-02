@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2025-2026 Md Arif
-"""Read tar archives through their compression trailers, including from pipes."""
+"""Read tar archives through their compression trailers, including from pipes.
+
+Legacy LZMA has no magic number. Check its header fields and give a valid raw
+tar header precedence when the same bytes also look like legacy LZMA.
+"""
 
 import bz2
 import contextlib
@@ -25,7 +29,6 @@ from chroot_distro.progress import ByteCounter
 _MAGIC_COMPRESS = (
     (b"\x1f\x8b\x08", "gz"),
     (b"\xfd7zXZ\x00", "xz"),
-    (b"\x5d\x00", "xz"),
     (b"\x28\xb5\x2f\xfd", "zst"),
 )
 
@@ -37,7 +40,34 @@ def detect_compression(header: bytes) -> str:
     for magic, mode in _MAGIC_COMPRESS:
         if header.startswith(magic):
             return mode
+    if _is_legacy_lzma(header):
+        return "xz"
     return ""
+
+
+def _is_legacy_lzma(header: bytes) -> bool:
+    if len(header) < 14 or header[13] != 0:
+        return False
+    properties = header[0]
+    if properties >= 225 or properties % 9 + (properties // 9) % 5 > 4:
+        return False
+    dictionary = int.from_bytes(header[1:5], "little")
+    power = 1 << (dictionary.bit_length() - 1) if dictionary else 0
+    if dictionary not in (power, power + (power >> 1), 0xFFFFFFFF):
+        return False
+    size = int.from_bytes(header[5:13], "little")
+    if 1 << 38 <= size < 0xFFFFFFFFFFFFFFFF:
+        return False
+    if len(header) >= tar.BLOCKSIZE:
+        try:
+            tar.TarInfo.frombuf(header[:tar.BLOCKSIZE], "utf-8", "surrogateescape")
+        except tar.EOFHeaderError:  # type: ignore[attr-defined]
+            return False
+        except tar.HeaderError:
+            pass
+        else:
+            return False
+    return True
 
 
 class _TarInput(io.RawIOBase):
@@ -45,9 +75,9 @@ class _TarInput(io.RawIOBase):
 
     def __init__(self, source: ByteCounter) -> None:
         self._source = source
-        self.header = source.read(10)
-        while len(self.header) < 10:
-            chunk = source.read(10 - len(self.header))
+        self.header = source.read(tar.BLOCKSIZE)
+        while len(self.header) < tar.BLOCKSIZE:
+            chunk = source.read(tar.BLOCKSIZE - len(self.header))
             if not chunk:
                 break
             self.header += chunk
@@ -91,7 +121,7 @@ def open_tar(source: ByteCounter, *, seekable: bool = False) -> Iterator[tar.Tar
         stream: typing.Any = source
         if seekable:
             offset = source.tell()
-            header = source.read(10)
+            header = source.read(tar.BLOCKSIZE)
             source.seek(offset)
         else:
             replay = _TarInput(source)

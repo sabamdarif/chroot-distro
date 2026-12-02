@@ -4,6 +4,8 @@ exists', and a finished install must not carry the marker."""
 
 from __future__ import annotations
 
+import errno
+import io
 import json
 import os
 import tarfile
@@ -59,6 +61,78 @@ def test_truncated_plain_archive_does_not_complete_install(containers, capsys):
     assert "invalid tar header or terminator" in capsys.readouterr().err
     assert marker.is_file()
     assert not list(rootfs.iterdir())
+
+
+def test_install_reports_link_creation_failure_and_retains_marker(containers, monkeypatch, capsys):
+    archive = containers / "archive.tar"
+    link = tarfile.TarInfo("link")
+    link.type = tarfile.SYMTYPE
+    link.linkname = "target"
+    with tarfile.open(archive, "w") as tf:
+        tf.addfile(link)
+
+    def refuse_symlink(*args, **kwargs):
+        raise OSError(errno.EIO, "symlink write failed")
+
+    monkeypatch.setattr(os, "symlink", refuse_symlink)
+    with pytest.raises(SystemExit, match="1"):
+        _run_install("box", str(archive), str(archive), None, "x86_64")
+
+    assert _paths(containers, "box")[2].is_file()
+    error = capsys.readouterr().err
+    assert "symlink write failed" in error
+    assert "Finished installation" not in error
+
+
+def test_install_hints_allow_non_utf8_passwd_after_publication(containers, capsys):
+    archive = containers / "archive.tar"
+    passwd = b"root:x:0:0:\xff:/root:/bin/sh\n"
+    with tarfile.open(archive, "w") as tf:
+        entry = tarfile.TarInfo("etc/passwd")
+        entry.size = len(passwd)
+        tf.addfile(entry, io.BytesIO(passwd))
+        shell = tarfile.TarInfo("bin/sh")
+        shell.mode = 0o755
+        tf.addfile(shell)
+
+    _run_install("box", str(archive), str(archive), None, "x86_64")
+
+    assert not _paths(containers, "box")[2].exists()
+    output = capsys.readouterr().err
+    assert "Finished installation" in output
+    assert "login box" in output
+
+
+def test_local_backup_does_not_publish_non_registry_source(containers):
+    archive = containers / "backup.tar"
+    metadata = b'{"image_ref":"https://example.com/archive.tar?token=private","image_config":null}'
+    with tarfile.open(archive, "w") as tf:
+        entry = tarfile.TarInfo("old/manifest.json")
+        entry.size = len(metadata)
+        tf.addfile(entry, io.BytesIO(metadata))
+        rootfs = tarfile.TarInfo("old/rootfs")
+        rootfs.type = tarfile.DIRTYPE
+        tf.addfile(rootfs)
+
+    _run_install("box", str(archive), str(archive), None, "x86_64")
+
+    saved = json.loads((containers / "box/manifest.json").read_text())
+    assert saved["image_ref"] == ""
+    assert saved["image_config"] == {}
+
+
+@pytest.mark.parametrize("field", ["Labels", "ExposedPorts"])
+def test_install_refuses_metadata_with_invalid_runtime_maps(containers, monkeypatch, capsys, field):
+    config = {"config": {field: "invalid"}}
+    monkeypatch.setattr(install, "pull_image", lambda *_args, **_kwargs: {"image_config": config})
+
+    with pytest.raises(SystemExit, match="1"):
+        _run_install("box", "alpine", None, None, "x86_64")
+
+    cdir, _, marker = _paths(containers, "box")
+    assert marker.is_file()
+    assert not (cdir / "manifest.json").exists()
+    assert f"{field} must be an object" in capsys.readouterr().err
 
 
 @patch("chroot_distro.commands.install.pull_image", return_value=None)

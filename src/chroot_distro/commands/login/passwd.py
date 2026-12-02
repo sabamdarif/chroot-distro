@@ -117,23 +117,6 @@ def resolve_rootfs_path(rootfs: str, guest_path: str) -> str:
     return os.path.join(rootfs, current_guest.lstrip("/"))
 
 
-def read_passwd_field(rootfs: str, user: str, field_index: int) -> str:
-    """Return a single colon-delimited field for *user* from /etc/passwd."""
-    try:
-        passwd = resolve_rootfs_path(rootfs, "/etc/passwd")
-    except OSError:
-        return ""
-    try:
-        with open(passwd) as fh:
-            for line in fh:
-                parts = line.strip().split(":")
-                if parts and parts[0] == user and len(parts) > field_index:
-                    return parts[field_index]
-    except OSError as exc:
-        log.debug("Failed to read fields from /etc/passwd: %s", exc)
-    return ""
-
-
 def find_passwd_by_uid(rootfs: str, uid: str) -> tuple:
     """Return (home, shell, primary_gid) for the given UID, or ('','','')."""
     try:

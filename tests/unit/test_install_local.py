@@ -2,6 +2,7 @@ import gzip
 import hashlib
 import io
 import json
+import lzma
 import os
 import sys
 from pathlib import Path
@@ -123,7 +124,7 @@ def _cached_blob(layer_blob):
     return Path(cache.layer_cache_path(layer_blob["digest"]))
 
 
-def _write_index(archive, images, *, mode="w", late=False, prefix="", nested=False):
+def _write_index(archive, images, *, mode="w", late=False, prefix="", nested=False, index_fields=None):
     with tarfile.open(archive, mode) as tf:
         def add_blob(data, **metadata):
             descriptor = _descriptor(data) | metadata
@@ -145,7 +146,7 @@ def _write_index(archive, images, *, mode="w", late=False, prefix="", nested=Fal
         if late:
             for i in range(501):
                 _add_bytes(tf, f"filler-{i}", b"")
-        _add_bytes(tf, prefix + "index.json", json.dumps({"manifests": entries}).encode())
+        _add_bytes(tf, prefix + "index.json", json.dumps({"manifests": entries} | (index_fields or {})).encode())
         _add_bytes(tf, prefix + "oci-layout", b'{"imageLayoutVersion":"1.0.0"}')
 
 
@@ -158,6 +159,56 @@ def test_late_dot_prefixed_oci_layout_installs(oci, mode):
     assert _install_archive(archive, rootfs)["arch"] == "x86_64"
     assert (rootfs / "etc" / "fixture").read_bytes() == b"image"
     assert not (rootfs / "oci-layout").exists()
+
+
+def test_legacy_lzma_archive_with_nondefault_properties_installs(oci):
+    archive, rootfs, _ = oci
+    platform = {"os": "linux", "architecture": "amd64"}
+    _write_index(archive, [(b"image", platform, platform)])
+    archive.write_bytes(lzma.compress(
+        archive.read_bytes(), format=lzma.FORMAT_ALONE, filters=[{"id": lzma.FILTER_LZMA1, "lc": 2}]
+    ))
+
+    assert _install_archive(archive, rootfs)["arch"] == "x86_64"
+    assert (rootfs / "etc/fixture").read_bytes() == b"image"
+
+
+def test_raw_tar_header_takes_precedence_over_legacy_lzma(oci):
+    archive, rootfs, _ = oci
+    with tarfile.open(archive, "w") as tf:
+        _add_bytes(tf, "]", b"plain")
+
+    assert _install_archive(archive, rootfs) is None
+    assert (rootfs / "]").read_bytes() == b"plain"
+
+
+@pytest.mark.parametrize("version", [None, True, 1, 2.0, "2"])
+def test_oci_rejects_explicit_invalid_schema_version(oci, version):
+    archive, rootfs, _ = oci
+    platform = {"os": "linux", "architecture": "amd64"}
+    _write_index(archive, [(b"image", platform, platform)], index_fields={"schemaVersion": version})
+
+    with pytest.raises(RuntimeError, match="schemaVersion must be 2"):
+        _install_archive(archive, rootfs)
+
+    assert not list(rootfs.iterdir())
+
+
+def test_oci_checks_size_of_repeated_manifest_descriptor(oci):
+    archive, rootfs, _ = oci
+    config = b'{"os":"linux","architecture":"arm"}'
+    config_blob = _descriptor(config)
+    manifest = json.dumps({"config": config_blob, "layers": []}).encode()
+    entry = _descriptor(manifest)
+    invalid = entry | {"size": entry["size"] + 1}
+    with tarfile.open(archive, "w") as tf:
+        _add_bytes(tf, "oci-layout", b'{"imageLayoutVersion":"1.0.0"}')
+        _add_bytes(tf, "index.json", json.dumps({"manifests": [entry, invalid]}).encode())
+        _add_bytes(tf, _blob_path(entry), manifest)
+        _add_bytes(tf, _blob_path(config_blob), config)
+
+    with pytest.raises(RuntimeError, match="size mismatch"):
+        _install_archive(archive, rootfs, "arm", require_platform=True)
 
 
 def test_nested_oci_index_prefers_explicit_arm_v7(oci):
@@ -567,6 +618,52 @@ def test_install_from_backup_ignores_non_regular_manifest(tmp_path):
     # the rootfs still installs.
     assert result is None
     assert (rootfs / "etc" / "passwd").exists()
+
+
+@pytest.mark.parametrize("payload,warning", [
+    (b'{"image_ref":42}', "invalid image_ref"),
+    (b'{"arch":[]}', "invalid arch"),
+    (b'{"manifest":"wrong"}', "invalid manifest"),
+    (b'{"image_config":{"config":true}}', "invalid image_config.config"),
+    (b'{"image_config":{"config":{"Labels":[]}}}', "Labels must be an object"),
+    (b'{"bad":NaN}', "invalid JSON constant"),
+    (b"[]", "expected a JSON object"),
+])
+def test_install_backup_ignores_unusable_optional_metadata(tmp_path, capsys, payload, warning):
+    archive = tmp_path / "backup.tar"
+    rootfs = tmp_path / "rootfs"
+    rootfs.mkdir()
+    _write_backup_archive(archive, "box", payload)
+
+    assert _install_archive(archive, rootfs) is None
+    assert warning in capsys.readouterr().err
+    assert (rootfs / "etc/passwd").is_file()
+
+
+def test_install_backup_ignores_oversized_sidecar(tmp_path, monkeypatch, capsys):
+    archive = tmp_path / "backup.tar"
+    rootfs = tmp_path / "rootfs"
+    rootfs.mkdir()
+    _write_backup_archive(archive, "box", b'{"image_ref":"alpine"}')
+    monkeypatch.setattr("chroot_distro.helpers.install_state.MAX_METADATA_BYTES", 10)
+
+    assert _install_archive(archive, rootfs) is None
+    assert "Backup manifest exceeds" in capsys.readouterr().err
+    assert (rootfs / "etc/passwd").is_file()
+
+
+def test_install_local_refuses_fifo_before_opening_data_stream(tmp_path, monkeypatch):
+    archive = tmp_path / "backup.tar"
+    rootfs = tmp_path / "rootfs"
+    rootfs.mkdir()
+    os.mkfifo(archive)
+    data_open = MagicMock(side_effect=AssertionError("archive data stream opened"))
+    monkeypatch.setattr(install_local, "open", data_open, raising=False)
+
+    with pytest.raises(OSError, match="not a regular archive file"):
+        _install_archive(archive, rootfs)
+
+    data_open.assert_not_called()
 
 
 def test_install_from_backup_named_after_rootfs_dir(tmp_path):
