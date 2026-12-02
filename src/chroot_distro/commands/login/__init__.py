@@ -32,7 +32,8 @@ Display forwarding uses the resulting guest identity.
 A Termux rootfs is a separate shape rather than a variant: the session runs
 `$PREFIX/bin/login` and takes its uid from the owner of the in-rootfs Termux home,
 because Termux executables are commonly mode 700 and a mismatched uid cannot run
-them. On Android, cache setup creates directories only on the guest rootfs mount.
+them. Detection requires a launcher from the guest rootfs. On Android, cache
+setup creates directories only on the guest rootfs mount.
 
 An Android kernel refusal can lead to one retry with an unchrooted holder.
 A missing mount namespace uses a chroot with a warning. Maximum isolation
@@ -154,6 +155,7 @@ from chroot_distro.syscalls.chroot import (
     enter_chroot,
     spawn_detached,
 )
+from chroot_distro.syscalls.mount import fd_path
 from chroot_distro.syscalls.nsenter import enter_and_run_with_pty
 
 log = logging.getLogger(__name__)
@@ -217,16 +219,28 @@ def command_login(args) -> None:
 
 
 def _detect_dist_type(rootfs: str) -> str:
-    termux_usr = rootfs + TERMUX_PREFIX
-    login_path = os.path.join(termux_usr, "bin", "login")
-    if os.path.isfile(login_path):
-        # A bind-mounted host /data makes the Termux login binary visible in
-        # normal distros too. Disambiguate via /usr/bin: normal distros ship
-        # it, Termux containers don't, and no bind mount creates it.
-        if os.path.isdir(os.path.join(rootfs, "usr", "bin")):
+    """Distinguish the guest launcher from one exposed by a host /data bind."""
+    launcher = (*TERMUX_PREFIX.strip("/").split("/"), "bin", "login")
+    with contextlib.ExitStack() as stack:
+        try:
+            root_fd = dirfd.opendir(rootfs)
+            stack.callback(os.close, root_fd)
+            parts = safe_resolve_parts_at(root_fd, launcher)
+            if not parts:
+                return "normal"
+            parent_fd = dirfd.descend_at(root_fd, parts[:-1])
+            stack.callback(os.close, parent_fd)
+            if not stat.S_ISREG(dirfd.lstat_at(parent_fd, parts[-1]).st_mode):
+                return "normal"
+            root = os.readlink(fd_path(root_fd))
+        except OSError:
             return "normal"
-        return "termux"
-    return "normal"
+
+        paths = (os.path.join(root, *launcher), os.path.join(root, *parts))
+        for mount in mount_manager.get_active_mounts(root):
+            if any(os.path.commonpath((mount, path)) == mount for path in paths):
+                return "normal"
+    return "termux"
 
 
 def _resolve_login_user(container_name: str, user_arg: str) -> dict:
