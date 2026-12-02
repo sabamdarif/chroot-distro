@@ -2,21 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
-import os
-import urllib.request
+import threading
 import urllib.error
-import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from unittest import mock
 
 import pytest
 
+from chroot_distro.helpers.docker import cache, layers, pull
 from chroot_distro.helpers.docker.layers import (
     _probe_blob,
     download_blob,
-)
-from chroot_distro.helpers.download import (
-    _ProbeResult,
 )
 
 # ---------------------------------------------------------------------------
@@ -75,7 +74,7 @@ class TestProbeBlob:
         )
         mock_opener = mock.MagicMock()
         mock_opener.open.return_value = resp
-        with mock.patch("chroot_distro.helpers.docker.layers.auth_opener", return_value=mock_opener):
+        with mock.patch("chroot_distro.helpers.docker.layers.opener", return_value=mock_opener):
             result = _probe_blob("https://registry-1.docker.io/v2/f", {})
         assert result is not None
         assert result.range_ok is True
@@ -89,7 +88,7 @@ class TestProbeBlob:
         )
         mock_opener = mock.MagicMock()
         mock_opener.open.return_value = resp
-        with mock.patch("chroot_distro.helpers.docker.layers.auth_opener", return_value=mock_opener):
+        with mock.patch("chroot_distro.helpers.docker.layers.opener", return_value=mock_opener):
             result = _probe_blob("https://registry-1.docker.io/v2/f", {})
         assert result is not None
         assert result.range_ok is False
@@ -116,7 +115,7 @@ class TestProbeBlob:
             return get_resp
 
         mock_opener.open.side_effect = _open_side_effect
-        with mock.patch("chroot_distro.helpers.docker.layers.auth_opener", return_value=mock_opener):
+        with mock.patch("chroot_distro.helpers.docker.layers.opener", return_value=mock_opener):
             result = _probe_blob("https://registry-1.docker.io/v2/f", {})
         assert result is not None
         assert result.range_ok is True
@@ -125,7 +124,7 @@ class TestProbeBlob:
     def test_network_error(self):
         mock_opener = mock.MagicMock()
         mock_opener.open.side_effect = urllib.error.URLError("Connection refused")
-        with mock.patch("chroot_distro.helpers.docker.layers.auth_opener", return_value=mock_opener):
+        with mock.patch("chroot_distro.helpers.docker.layers.opener", return_value=mock_opener):
             result = _probe_blob("https://registry-1.docker.io/v2/f", {})
         assert result is None
 
@@ -157,7 +156,7 @@ class TestProbeBlob:
             return get_resp
 
         mock_opener.open.side_effect = _open_side_effect
-        with mock.patch("chroot_distro.helpers.docker.layers.auth_opener", return_value=mock_opener):
+        with mock.patch("chroot_distro.helpers.docker.layers.opener", return_value=mock_opener):
             result = _probe_blob("https://registry-1.docker.io/v2/f", {})
 
         assert result is not None
@@ -167,373 +166,238 @@ class TestProbeBlob:
 
 
 # ---------------------------------------------------------------------------
-# download_blob segmented tests
-# ---------------------------------------------------------------------------
+def _digest(body):
+    return "sha256:" + hashlib.sha256(body).hexdigest()
 
 
-class TestDownloadBlobSegmented:
-    """Tests for download_blob() when connections > 1."""
+@pytest.fixture
+def blob_cache(tmp_path, monkeypatch):
+    layer_dir = tmp_path / "layers"
+    monkeypatch.setattr(cache, "LAYER_CACHE_DIR", str(layer_dir))
+    monkeypatch.setattr("chroot_distro.helpers.download.MIN_SEGMENT_BYTES", 4)
+    monkeypatch.setenv("CD_DOWNLOAD_MAX_RETRIES", "0")
+    return layer_dir
 
-    @pytest.fixture
-    def mock_cache_path(self, tmp_path):
-        digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-        path = str(tmp_path / "cache_file")
-        with mock.patch("chroot_distro.helpers.docker.layers.layer_cache_path", return_value=path):
-            yield digest, path
 
-    def test_successful_segmented_download(self, mock_cache_path, tmp_path):
-        digest, path = mock_cache_path
-        content = b"A" * (8 * 1024 * 1024)  # 8 MiB (forces 2 segments of 4MiB)
-        import hashlib
+def _response(body):
+    return _FakeResp(body=body, headers={"Content-Length": str(len(body))})
 
-        expected_hex = hashlib.sha256(content).hexdigest()
-        digest = f"sha256:{expected_hex}"
-        path = str(tmp_path / f"layer_{expected_hex}")
 
-        with mock.patch("chroot_distro.helpers.docker.layers.layer_cache_path", return_value=path):
-            probe_result = _ProbeResult(
-                content_length=len(content),
-                final_url="https://cdn.example.com/final.blob",
-                range_ok=True,
+def test_registry_range_failure_allows_fallback_and_sibling_download(blob_cache, monkeypatch):
+    bodies = {body: _digest(body) for body in (b"first fixture: rejected ranges", b"second fixture: accepted ranges")}
+    first, second = bodies
+    fallback_started = threading.Event()
+    requests = []
+    buckets = []
+    original_download = layers.download_blob
+    monkeypatch.setenv("CD_DOWNLOAD_RATE_LIMIT", "100M")
+    monkeypatch.setattr(pull, "layer_download_workers", lambda: 4)
+
+    def transfer(*args, **kwargs):
+        buckets.append(kwargs["bucket"])
+        return original_download(*args, **kwargs)
+
+    def network(request, *, timeout):
+        assert request.get_header("Authorization") == "Bearer fixture"
+        digest = request.full_url.rsplit("/", 1)[1]
+        body = first if digest == bodies[first] else second
+        byte_range = request.get_header("Range")
+        requests.append((body, request.get_method(), byte_range))
+        if request.get_method() == "HEAD":
+            return _FakeResp(
+                url=request.full_url, headers={"Content-Length": str(len(body)), "Accept-Ranges": "bytes"},
             )
+        if byte_range is None:
+            assert body == first
+            fallback_started.set()
+            return _response(body)
+        if body == first:
+            return _response(body)
+        assert fallback_started.wait(3)
+        start, end = map(int, byte_range.removeprefix("bytes=").split("-"))
+        return _FakeResp(
+            status=206, url=request.full_url, body=body[start:end + 1],
+            headers={"Content-Range": f"bytes {start}-{end}/{len(body)}"},
+        )
 
-            # Mock _download_segment to write part of the content to seg.tmp_path
-            def mock_download_segment(seg, url, headers, progress, abort, bucket=None, live_responses=None, **kwargs):
-                with open(seg.tmp_path, "wb") as f:
-                    f.write(content[seg.start : seg.end + 1])
+    monkeypatch.setattr(pull, "download_blob", transfer)
+    monkeypatch.setattr(layers, "opener", lambda *_a: mock.Mock(open=network))
+    monkeypatch.setattr(layers, "auth_opener", lambda: mock.Mock(open=network))
+    descriptors = [{"digest": digest, "size": len(body)} for body, digest in bodies.items()]
+    sizes = {entry["digest"]: entry["size"] for entry in descriptors}
 
-            with (
-                mock.patch("chroot_distro.helpers.docker.layers._probe_blob", return_value=probe_result),
-                mock.patch("chroot_distro.helpers.docker.layers._download_segment", side_effect=mock_download_segment),
-            ):
-                result_path = download_blob(
-                    repo="library/nextcloud",
-                    digest=digest,
-                    auth="Bearer test_token",
-                    connections=2,
-                )
+    pull._download_layers_parallel("library/demo", descriptors, sizes, "Bearer fixture", "https://example.invalid",
+                                   "demo")
 
-        assert result_path == path
-        assert os.path.isfile(path)
-        with open(path, "rb") as f:
-            assert f.read() == content
+    assert len(buckets) == 2 and buckets[0] is buckets[1] and buckets[0] is not None
+    assert sum(body == first and method == "GET" and byte_range is None for body, method, byte_range in requests) == 1
+    for body, digest in bodies.items():
+        assert Path(cache.layer_cache_path(digest)).read_bytes() == body
 
-    @pytest.mark.parametrize("wrong_size", [False, True])
-    def test_integrity_check_failed(self, mock_cache_path, tmp_path, wrong_size):
-        digest, path = mock_cache_path
-        content = b"A" * (8 * 1024 * 1024)
-        # Expected hash is correct for b"A" * 8MiB, but we will write different data to cause validation error
-        import hashlib
 
-        expected_hex = hashlib.sha256(content).hexdigest()
-        digest = f"sha256:{expected_hex}"
-        path = str(tmp_path / f"layer_{expected_hex}")
+@pytest.mark.parametrize("entry", ["corrupt", "symlink"])
+def test_corrupt_cache_hit_is_replaced_even_with_zero_retries(blob_cache, monkeypatch, entry, tmp_path):
+    body = b"good bytes"
+    digest = _digest(body)
+    blob_cache.mkdir()
+    dest = Path(cache.layer_cache_path(digest))
+    outside = tmp_path / "other"
+    outside.write_bytes(b"bad  bytes")
+    if entry == "corrupt":
+        dest.write_bytes(outside.read_bytes())
+    else:
+        dest.symlink_to(outside)
+    transport = mock.Mock(open=mock.Mock(return_value=_response(body)))
+    monkeypatch.setattr(layers, "auth_opener", lambda: transport)
 
-        with mock.patch("chroot_distro.helpers.docker.layers.layer_cache_path", return_value=path):
-            probe_result = _ProbeResult(
-                content_length=len(content),
-                final_url="https://cdn.example.com/final.blob",
-                range_ok=True,
-            )
+    assert download_blob("library/demo", digest, "", expected_size=len(body)) == str(dest)
+    assert dest.read_bytes() == body
+    assert not dest.is_symlink()
+    assert outside.read_bytes() == b"bad  bytes"
+    transport.open.assert_called_once()
 
-            # Write bad data
-            def mock_download_segment_bad(
-                seg, url, headers, progress, abort, bucket=None, live_responses=None, **kwargs
-            ):
-                with open(seg.tmp_path, "wb") as f:
-                    f.write((b"A" if wrong_size else b"B") * (seg.end - seg.start + 1))
 
-            with (
-                mock.patch("chroot_distro.helpers.docker.layers._probe_blob", return_value=probe_result),
-                mock.patch(
-                    "chroot_distro.helpers.docker.layers._download_segment", side_effect=mock_download_segment_bad
-                ),
-                pytest.raises(RuntimeError, match="Layer size mismatch" if wrong_size else "Layer integrity check failed"),
-            ):
-                download_blob(
-                    repo="library/nextcloud",
-                    digest=digest,
-                    auth="Bearer test_token",
-                    connections=2,
-                    expected_size=len(content) + 1 if wrong_size else len(content),
-                )
-        # Ensure target file was not created due to atomic replace failure
-        assert not os.path.isfile(path)
+def test_concurrent_writers_do_not_expose_partial_blobs(blob_cache, monkeypatch):
+    import os
 
-    @pytest.mark.parametrize(("target", "keeps_auth"), [
-        ("https://cdn.example.com/final.blob", False),
-        ("http://registry-1.docker.io/final.blob", False),
-        ("https://registry-1.docker.io:443/final.blob", True),
-    ])
-    def test_segment_auth_scope(self, tmp_path, target, keeps_auth):
-        import hashlib
+    body = b"verified bytes"
+    digest = _digest(body)
+    copying = threading.Barrier(3)
+    published = threading.Barrier(2)
+    finish = threading.Event()
 
-        content = b"A" * (8 * 1024 * 1024)
-        digest = "sha256:" + hashlib.sha256(content).hexdigest()
-        captured = []
+    class Paused(_FakeResp):
+        def read(self, size):
+            chunk = super().read(size)
+            if chunk:
+                copying.wait(3)
+                assert finish.wait(3)
+            return chunk
 
-        def download(seg, url, headers, *_args, **kwargs):
-            captured.append(headers.get("Authorization"))
-            handler = next(
-                h for h in kwargs["opener_factory"]().handlers
-                if isinstance(h, urllib.request.HTTPRedirectHandler)
-            )
-            request = urllib.request.Request(url, headers={**headers, "Range": "bytes=0-0"})
-            redirected = handler.redirect_request(request, None, 302, "Found", {}, "https://storage.example/blob")
-            assert redirected.get_header("Authorization") is None
-            assert redirected.get_header("Range") == "bytes=0-0"
-            with open(seg.tmp_path, "wb") as fh:
-                fh.write(content[seg.start : seg.end + 1])
+    monkeypatch.setattr(layers, "auth_opener", lambda: mock.Mock(open=lambda *_a, **_k: Paused(body=body)))
+    dest = Path(cache.layer_cache_path(digest))
+    replace = os.replace
 
-        with (
-            mock.patch("chroot_distro.helpers.docker.layers.layer_cache_path", return_value=str(tmp_path / "blob")),
-            mock.patch("chroot_distro.helpers.docker.layers._probe_blob", return_value=_ProbeResult(
-                content_length=len(content), final_url=target, range_ok=True,
-            )),
-            mock.patch("chroot_distro.helpers.docker.layers._download_segment", side_effect=download),
-        ):
-            download_blob("library/nextcloud", digest, "Bearer fixture", connections=2, insecure=True)
+    def replace_together(source, target, **kwargs):
+        replace(source, target, **kwargs)
+        if target == dest.name:
+            published.wait(3)
 
-        assert captured == ["Bearer fixture" if keeps_auth else None] * 2
+    monkeypatch.setattr(os, "replace", replace_together)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(download_blob, "library/demo", digest, "") for _ in range(2)]
+        try:
+            copying.wait(3)
+            assert not dest.exists()
+        finally:
+            finish.set()
+        assert [future.result() for future in futures] == [str(dest)] * 2
+    with cache.verified_blob(str(dest), digest, len(body)) as stream:
+        assert stream.read() == body
+    assert list(blob_cache.iterdir()) == [dest]
 
-    def test_fallback_on_segment_download_error(self, mock_cache_path, tmp_path):
-        digest, path = mock_cache_path
-        content = b"A" * 100
-        import hashlib
 
-        expected_hex = hashlib.sha256(content).hexdigest()
-        digest = f"sha256:{expected_hex}"
-        path = str(tmp_path / f"layer_{expected_hex}")
+def test_cache_stage_substitution_refuses_to_publish(blob_cache, monkeypatch):
+    body = b"verified bytes"
+    digest = _digest(body)
+    dest = Path(cache.layer_cache_path(digest))
 
-        with mock.patch("chroot_distro.helpers.docker.layers.layer_cache_path", return_value=path):
-            probe_result = _ProbeResult(
-                content_length=len(content),
-                final_url="https://cdn.example.com/final.blob",
-                range_ok=True,
-            )
+    class Replaced(_FakeResp):
+        def read(self, size):
+            chunk = super().read(size)
+            if chunk:
+                stage, = blob_cache.iterdir()
+                stage.rename(blob_cache / "moved-original")
+                stage.write_bytes(b"replacement")
+            return chunk
 
-            # Mock _download_segment to fail
-            def mock_dl_segment_error(seg, url, headers, progress, abort, bucket=None, **kwargs):
-                raise RuntimeError("segment download failed")
+    monkeypatch.setattr(layers, "auth_opener", lambda: mock.Mock(open=lambda *_a, **_k: Replaced(body=body)))
+    with pytest.raises(OSError, match="staging file was replaced"):
+        download_blob("library/demo", digest, "")
+    assert not dest.exists()
 
-            # Mock single connection download as success
-            single_resp = _FakeResp(status=200, body=content, url="https://cdn.example.com/final.blob")
-            mock_opener = mock.MagicMock()
-            mock_opener.open.return_value = single_resp
 
-            with (
-                mock.patch("chroot_distro.helpers.docker.layers._probe_blob", return_value=probe_result),
-                mock.patch("chroot_distro.helpers.docker.layers._download_segment", side_effect=mock_dl_segment_error),
-                mock.patch("chroot_distro.helpers.docker.layers.auth_opener", return_value=mock_opener),
-            ):
-                result_path = download_blob(
-                    repo="library/nextcloud",
-                    digest=digest,
-                    auth="Bearer test_token",
-                    connections=2,
-                )
+def test_cache_snapshot_checks_the_bytes_read_during_inode_mutation(blob_cache):
+    import os
 
-        assert result_path == path
-        assert os.path.isfile(path)
-        with open(path, "rb") as f:
-            assert f.read() == content
+    body = b"z" * ((1 << 18) + 100)
+    digest = _digest(body)
+    blob_cache.mkdir()
+    dest = Path(cache.layer_cache_path(digest))
+    dest.write_bytes(body)
 
-    def test_segmented_resume(self, mock_cache_path, tmp_path):
-        digest, path = mock_cache_path
-        content = b"A" * (8 * 1024 * 1024)  # 8 MiB (forces 2 segments of 4MiB: 0-4194303, 4194304-8388607)
-        import hashlib
+    class Writer(io.BytesIO):
+        def write(self, chunk):
+            with dest.open("r+b") as live:
+                live.seek(-1, os.SEEK_END)
+                live.write(b"x")
+            return super().write(chunk)
 
-        expected_hex = hashlib.sha256(content).hexdigest()
-        digest = f"sha256:{expected_hex}"
-        path = str(tmp_path / f"layer_{expected_hex}")
+    fd = os.open(blob_cache, os.O_RDONLY)
+    try:
+        with pytest.raises(cache.CachedBlobError, match="digest mismatch"):
+            cache.snapshot_blob(fd, dest.name, digest, len(body), Writer())
+    finally:
+        os.close(fd)
 
-        with mock.patch("chroot_distro.helpers.docker.layers.layer_cache_path", return_value=path):
-            probe_result = _ProbeResult(
-                content_length=len(content),
-                final_url="https://cdn.example.com/final.blob",
-                range_ok=True,
-            )
 
-            # Mock build_opener for 1st run: segment 0 succeeds, segment 1 fails after 1MB
-            def mock_open_first(req, *args, **kwargs):
-                range_header = req.headers.get("Range", "")
-                if range_header == "bytes=0-4194303":
-                    return _FakeResp(status=206, body=b"A" * (4 * 1024 * 1024))
-                if range_header == "bytes=4194304-8388607":
+def test_blob_download_refuses_a_symlinked_cache_parent(blob_cache, monkeypatch, tmp_path):
+    from chroot_distro import atomic
 
-                    class BrokenStream:
-                        def __init__(self):
-                            self.bytes_read = 0
+    monkeypatch.setattr(atomic, "_STATE_ROOTS", (str(tmp_path),))
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    blob_cache.symlink_to(outside, target_is_directory=True)
+    transport = mock.Mock()
+    monkeypatch.setattr(layers, "auth_opener", transport)
 
-                        def read(self, n):
-                            if self.bytes_read >= 1024 * 1024:
-                                chunk0_path = f"{path}.chunk0.tmp"
-                                import time
+    with pytest.raises(OSError):
+        download_blob("library/demo", _digest(b"fixture"), "")
+    transport.assert_not_called()
+    assert not list(outside.iterdir())
 
-                                for _ in range(50):
-                                    if os.path.isfile(chunk0_path) and os.path.getsize(chunk0_path) == 4 * 1024 * 1024:
-                                        break
-                                    time.sleep(0.1)
-                                raise ConnectionResetError("Connection reset by peer")
-                            chunk = b"A" * min(n, 1024 * 1024 - self.bytes_read)
-                            self.bytes_read += len(chunk)
-                            return chunk
 
-                    resp = _FakeResp(status=206)
-                    resp._body = BrokenStream()
-                    return resp
-                raise ConnectionResetError("Connection reset by peer")
+def test_failed_pull_joins_sibling_writer_before_releasing_the_cache(blob_cache, monkeypatch):
+    started = threading.Event()
+    finished = threading.Event()
+    first, second = _digest(b"a"), _digest(b"b")
 
-            mock_opener_first = mock.MagicMock()
-            mock_opener_first.open.side_effect = mock_open_first
+    def fetch(repo, digest, auth, *, abort_event, **kwargs):
+        if digest == first:
+            assert started.wait(2)
+            raise RuntimeError("stop the pull")
+        started.set()
+        assert abort_event.wait(2)
+        threading.Event().wait(0.05)
+        finished.set()
 
-            with (
-                mock.patch("chroot_distro.helpers.docker.layers._probe_blob", return_value=probe_result),
-                mock.patch("chroot_distro.helpers.docker.layers.opener", return_value=mock_opener_first),
-                mock.patch("chroot_distro.helpers.download._interruptible_sleep"),
-                pytest.raises(Exception),
-            ):
-                download_blob(
-                    repo="library/nextcloud",
-                    digest=digest,
-                    auth="Bearer test_token",
-                    connections=2,
-                )
+    monkeypatch.setattr(pull, "download_blob", fetch)
+    monkeypatch.setattr(pull, "layer_download_workers", lambda: 2)
+    with pytest.raises(RuntimeError, match="stop the pull"):
+        pull._download_layers_parallel(
+            "library/demo", [{"digest": first}, {"digest": second}],
+            {first: 1, second: 1}, "", "https://example.invalid", "demo",
+        )
+    assert finished.is_set()
 
-            # Ensure temp files and chunks.json exist
-            chunks_json = f"{path}.chunks.json"
-            assert os.path.isfile(chunks_json)
-            assert os.path.isfile(f"{path}.chunk0.tmp")
-            assert os.path.isfile(f"{path}.chunk1.tmp")
-            assert os.path.getsize(f"{path}.chunk0.tmp") == 4 * 1024 * 1024
-            assert os.path.getsize(f"{path}.chunk1.tmp") == 1024 * 1024
 
-            # Second run: resumes. Check that segment 1 is requested with correct range.
-            captured_ranges = []
+def test_concurrent_destination_replacement_must_match_digest(blob_cache, monkeypatch):
+    import os
 
-            def mock_open_second(req, *args, **kwargs):
-                range_header = req.headers.get("Range", "")
-                captured_ranges.append(range_header)
-                if range_header == "bytes=5242880-8388607":
-                    return _FakeResp(status=206, body=b"A" * (3 * 1024 * 1024))
-                return _FakeResp(status=200)
+    body = b"verified bytes"
+    digest = _digest(body)
+    dest = Path(cache.layer_cache_path(digest))
+    replace = os.replace
 
-            mock_opener_second = mock.MagicMock()
-            mock_opener_second.open.side_effect = mock_open_second
+    def replace_with_wrong_bytes(source, target, **kwargs):
+        replace(source, target, **kwargs)
+        if target == dest.name:
+            impostor = blob_cache / "replacement"
+            impostor.write_bytes(b"x" * len(body))
+            replace(impostor, dest)
 
-            with (
-                mock.patch("chroot_distro.helpers.docker.layers._probe_blob", return_value=probe_result),
-                mock.patch("chroot_distro.helpers.docker.layers.opener", return_value=mock_opener_second),
-                mock.patch("chroot_distro.helpers.download._interruptible_sleep"),
-            ):
-                result_path = download_blob(
-                    repo="library/nextcloud",
-                    digest=digest,
-                    auth="Bearer test_token",
-                    connections=2,
-                )
-
-            assert result_path == path
-            assert os.path.isfile(path)
-            with open(path, "rb") as f:
-                assert f.read() == content
-
-            # Check ranges requested during second run: only segment 1 should have been requested.
-            assert len(captured_ranges) == 1
-            assert captured_ranges[0] == "bytes=5242880-8388607"
-
-            # Check that temp files and chunks.json are cleaned up on success
-            assert not os.path.isfile(chunks_json)
-            assert not os.path.isfile(f"{path}.chunk0.tmp")
-            assert not os.path.isfile(f"{path}.chunk1.tmp")
-
-    def test_segmented_download_with_local_progress(self, mock_cache_path, tmp_path):
-        digest, path = mock_cache_path
-        content = b"A" * (8 * 1024 * 1024)
-        import hashlib
-
-        expected_hex = hashlib.sha256(content).hexdigest()
-        digest = f"sha256:{expected_hex}"
-        path = str(tmp_path / f"layer_{expected_hex}")
-
-        with mock.patch("chroot_distro.helpers.docker.layers.layer_cache_path", return_value=path):
-            probe_result = _ProbeResult(
-                content_length=len(content),
-                final_url="https://cdn.example.com/final.blob",
-                range_ok=True,
-            )
-
-            # Mock _download_segment to write part of the content
-            def mock_download_segment(seg, url, headers, progress, abort, bucket=None, live_responses=None, **kwargs):
-                assert progress is not None
-                with open(seg.tmp_path, "wb") as f:
-                    f.write(content[seg.start : seg.end + 1])
-
-            # Spy on AggregateByteProgress class
-            from chroot_distro.progress import AggregateByteProgress
-
-            mock_progress = mock.MagicMock(spec=AggregateByteProgress)
-
-            with (
-                mock.patch("chroot_distro.helpers.docker.layers._probe_blob", return_value=probe_result),
-                mock.patch("chroot_distro.helpers.docker.layers._download_segment", side_effect=mock_download_segment),
-                mock.patch(
-                    "chroot_distro.helpers.docker.layers.AggregateByteProgress", return_value=mock_progress
-                ) as mock_class,
-            ):
-                result_path = download_blob(
-                    repo="library/nextcloud",
-                    digest=digest,
-                    auth="Bearer test_token",
-                    connections=2,
-                    byte_progress=None,
-                )
-
-                mock_class.assert_called_once_with(len(content), label=expected_hex[:12])
-                mock_progress.clear.assert_called_once()
-
-        assert result_path == path
-
-    def test_segmented_download_keyboard_interrupt_propagation(self, mock_cache_path, tmp_path):
-        digest, path = mock_cache_path
-        content = b"A" * (8 * 1024 * 1024)
-        import hashlib
-
-        expected_hex = hashlib.sha256(content).hexdigest()
-        digest = f"sha256:{expected_hex}"
-        path = str(tmp_path / f"layer_{expected_hex}")
-
-        with mock.patch("chroot_distro.helpers.docker.layers.layer_cache_path", return_value=path):
-            probe_result = _ProbeResult(
-                content_length=len(content),
-                final_url="https://cdn.example.com/final.blob",
-                range_ok=True,
-            )
-
-            def mock_download_segment_ki(
-                seg, url, headers, progress, abort, bucket=None, live_responses=None, **kwargs
-            ):
-                raise KeyboardInterrupt
-
-            from concurrent.futures import ThreadPoolExecutor
-
-            real_pool = ThreadPoolExecutor(max_workers=2)
-            spy_shutdown = mock.MagicMock(wraps=real_pool.shutdown)
-            real_pool.shutdown = spy_shutdown
-
-            with (
-                mock.patch("chroot_distro.helpers.docker.layers._probe_blob", return_value=probe_result),
-                mock.patch(
-                    "chroot_distro.helpers.docker.layers._download_segment", side_effect=mock_download_segment_ki
-                ),
-                mock.patch("chroot_distro.helpers.docker.layers.ThreadPoolExecutor", return_value=real_pool),
-            ):
-                with pytest.raises(KeyboardInterrupt):
-                    download_blob(
-                        repo="library/nextcloud",
-                        digest=digest,
-                        auth="Bearer test_token",
-                        connections=2,
-                    )
-
-                spy_shutdown.assert_called_with(wait=False, cancel_futures=True)
+    monkeypatch.setattr(os, "replace", replace_with_wrong_bytes)
+    transport = mock.Mock(open=mock.Mock(return_value=_response(body)))
+    monkeypatch.setattr(layers, "auth_opener", lambda: transport)
+    with pytest.raises(OSError, match="atomic destination was replaced"):
+        download_blob("library/demo", digest, "")

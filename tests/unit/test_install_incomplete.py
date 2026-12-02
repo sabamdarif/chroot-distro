@@ -150,8 +150,8 @@ def test_install_url_diagnostics_keep_request_credentials_private(containers, mo
     url = "https://user:password@example.com/archive.tar?token=secret#fragment"
     monkeypatch.setattr(install, "BASE_CACHE_DIR", str(containers / "cache"))
     monkeypatch.setattr("chroot_distro.constants.layer_download_workers", lambda: 1)
-    monkeypatch.setattr(download, "_get_max_retries", lambda: 1)
-    monkeypatch.setattr(download, "_get_retry_delays", lambda _: (0,))
+    monkeypatch.setenv("CD_DOWNLOAD_MAX_RETRIES", "1")
+    monkeypatch.setattr(download.time, "sleep", lambda _: None)
 
     def open_response(req, **_):
         assert req.full_url == url
@@ -163,7 +163,7 @@ def test_install_url_diagnostics_keep_request_credentials_private(containers, mo
         _run_install("box", url, None, url, "x86_64")
 
     error = capsys.readouterr().err
-    assert "Retry 1/1 in 0s (HTTP 503)" in error
+    assert "attempt 1/2 failed (HTTP 503)" in error
     assert "Failed to install: Cannot download from 'https://example.com': HTTP 503" in error
     assert all(value not in error for value in ("user:", "password", "archive.tar", "secret", "fragment"))
 
@@ -202,7 +202,6 @@ def test_reset_uses_registry_path_for_archive_suffixed_tag(containers, monkeypat
     monkeypatch.setattr(reset, "ContainerLock", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(reset.session, "get_active_chroot_pids", lambda _: [])
     monkeypatch.setattr(reset.mount_manager, "ensure_no_mounts", lambda _: None)
-    monkeypatch.setattr(install, "BASE_CACHE_DIR", str(containers / "cache"))
     monkeypatch.setattr(install, "IS_TERMUX", False)
     with patch.object(install, "pull_image", return_value=None) as pull:
         reset.command_reset(SimpleNamespace(container_name="box"))

@@ -3,6 +3,7 @@ abort-aware retry_http, and _download_segment abort checks."""
 
 from __future__ import annotations
 
+import io
 import socket
 import threading
 import time
@@ -14,6 +15,7 @@ import pytest
 from chroot_distro.helpers.download import (
     _download_segment,
     _LiveResponses,
+    _ProbeResult,
     _response_socket,
     _Segment,
     retry_http,
@@ -84,16 +86,20 @@ class TestLiveResponsesShutdown:
         elapsed = time.monotonic() - start
 
         assert elapsed < 1.0, f"close_all() blocked for {elapsed:.1f}s"
-        assert reader_done.wait(2.0), "reader thread never unblocked"
-        srv.close()
-        cli.close()
+        try:
+            assert reader_done.wait(2.0), "reader thread never unblocked"
+        finally:
+            srv.close()
+            t.join()
+            resp.close()
+            cli.close()
 
-    def test_close_all_without_socket_falls_back_to_close(self):
+    def test_close_all_without_socket_leaves_closing_to_owner(self):
         resp = mock.MagicMock()
         resp.fp = None  # already-closed response: no socket to shut down
         live = _LiveResponses(lock=threading.Lock(), responses={resp})
         live.close_all()
-        resp.close.assert_called_once()
+        resp.close.assert_not_called()
         assert not live.responses
 
 
@@ -167,7 +173,7 @@ class TestRetryHttpAbort:
 class TestDownloadSegmentAbort:
     def test_no_connection_opened_after_abort(self, tmp_path):
         """A pre-set abort must raise before opener.open() is ever called."""
-        seg = _Segment(index=0, start=0, end=99, tmp_path=str(tmp_path / "chunk0.tmp"))
+        seg = _Segment(0, 99)
         abort = threading.Event()
         abort.set()
         opener = mock.MagicMock()
@@ -175,13 +181,16 @@ class TestDownloadSegmentAbort:
             mock.patch("chroot_distro.helpers.download.http_opener", return_value=opener),
             pytest.raises(KeyboardInterrupt),
         ):
-            _download_segment(seg, "http://example.com/f", {}, None, abort)
+            _download_segment(
+                seg, io.BytesIO(), _ProbeResult(100, "http://example.com/f", True), {},
+                lambda: opener, abort, _LiveResponses(), None, None, 3, 0, lambda _: None,
+            )
         opener.open.assert_not_called()
 
     def test_oserror_with_abort_set_becomes_keyboard_interrupt(self, tmp_path):
         """When the SIGINT handler force-closes the socket, the resulting
         OSError must not trigger the retry/reconnect ladder."""
-        seg = _Segment(index=0, start=0, end=99, tmp_path=str(tmp_path / "chunk0.tmp"))
+        seg = _Segment(0, 99)
         abort = threading.Event()
 
         def _open(*_a, **_k):
@@ -195,6 +204,9 @@ class TestDownloadSegmentAbort:
             mock.patch("chroot_distro.helpers.download.http_opener", return_value=opener),
             pytest.raises(KeyboardInterrupt),
         ):
-            _download_segment(seg, "http://example.com/f", {}, None, abort)
+            _download_segment(
+                seg, io.BytesIO(), _ProbeResult(100, "http://example.com/f", True), {},
+                lambda: opener, abort, _LiveResponses(), None, None, 3, 0, lambda _: None,
+            )
         assert time.monotonic() - start < 1.0, "segment retried/reconnected past the abort"
         assert opener.open.call_count == 1

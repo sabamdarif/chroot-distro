@@ -32,11 +32,8 @@ that then fails to reach the network says how many layers were missing, so a use
 tell an offline problem from a wrong reference. A failed config fetch stops the pull.
 """
 
-import contextlib
 import hashlib
 import json
-import os
-import signal
 import threading
 import typing
 import urllib.error
@@ -44,8 +41,10 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from chroot_distro.arch import Platform
-from chroot_distro.constants import layer_download_workers
+from chroot_distro.constants import download_rate_limit, layer_download_workers
 from chroot_distro.helpers.docker.cache import (
+    CachedBlobError,
+    has_blob_file,
     layer_cache_path,
     load_manifest_cache,
     save_manifest_cache,
@@ -69,7 +68,6 @@ from chroot_distro.helpers.docker.transport import (
     insecure_for,
     opener,
     rate_limited_msg,
-    registry_base_url,
     registry_failure,
 )
 from chroot_distro.helpers.download import (
@@ -83,6 +81,7 @@ from chroot_distro.helpers.download import (
 )
 from chroot_distro.message import log_error, log_info, quote_path
 from chroot_distro.progress import AggregateByteProgress, fmt_size
+from chroot_distro.rate_limit import TokenBucket
 
 _MANIFEST_LIST_TYPES = (DOCKER_MANIFEST_LIST_MEDIA, OCI_INDEX_MEDIA)
 _INDEX_ENTRY_TYPES = (*_MANIFEST_LIST_TYPES, OCI_MANIFEST_MEDIA, DOCKER_MANIFEST_MEDIA)
@@ -124,8 +123,8 @@ def _download_layers_parallel(
             continue
         seen.add(digest)
         short_id = _layer_short_id(digest)
-        if os.path.isfile(layer_cache_path(digest)):
-            log_info(f"{short_id}: Layer {i + 1}/{n_layers} already cached, skipping download.")
+        if has_blob_file(layer_cache_path(digest)):
+            log_info(f"{short_id}: Layer {i + 1}/{n_layers} found in the cache.")
         else:
             pending.append((i, digest))
 
@@ -139,7 +138,9 @@ def _download_layers_parallel(
     # Shared registry of in-flight HTTP responses. On SIGINT we force-close
     # every live socket so worker threads blocked in resp.read() unblock
     # immediately, rather than hanging until the socket timeout expires.
-    live_responses = _LiveResponses(lock=threading.Lock(), responses=set())
+    live_responses = _LiveResponses()
+    rate = download_rate_limit()
+    bucket = TokenBucket(rate) if rate > 0 else None
 
     workers_limit = layer_download_workers()
     # When a single layer is pending, give it every worker as segment
@@ -168,6 +169,7 @@ def _download_layers_parallel(
                 connections=connections_per_layer,
                 insecure=insecure,
                 expected_size=size,
+                bucket=bucket,
             )
         except urllib.error.HTTPError as dl_err:
             if dl_err.code in (401, 403):
@@ -179,15 +181,6 @@ def _download_layers_parallel(
             failure = registry_failure(dl_err)
             raise RuntimeError(f"Network error downloading layer {i + 1}/{n_layers} ({short_id}): {failure}") from dl_err
 
-    def _on_sigint(_signum, _frame):
-        abort_event.set()
-        live_responses.close_all()
-        raise KeyboardInterrupt
-
-    prev_sigint = signal.getsignal(signal.SIGINT)
-    # signal.signal only works on the main thread; suppress if we're not on it.
-    with contextlib.suppress(ValueError):
-        signal.signal(signal.SIGINT, _on_sigint)
     try:
         if len(pending) == 1:
             _download_one(pending[0])
@@ -197,24 +190,17 @@ def _download_layers_parallel(
         log_info(f"Downloading {len(pending)} layer(s) with {workers} workers...")
         executor = ThreadPoolExecutor(max_workers=workers)
         try:
-            futures = {executor.submit(_download_one, item): item for item in pending}
+            futures = [executor.submit(_download_one, item) for item in pending]
             for future in as_completed(futures):
                 future.result()
-        except KeyboardInterrupt:
+        except BaseException:
             abort_event.set()
             live_responses.close_all()
-            executor.shutdown(wait=False, cancel_futures=True)
-            raise
-        except Exception:
-            abort_event.set()
-            live_responses.close_all()
-            executor.shutdown(wait=False, cancel_futures=True)
+            executor.shutdown(wait=True, cancel_futures=True)
             raise
         else:
             executor.shutdown(wait=True)
     finally:
-        with contextlib.suppress(ValueError):
-            signal.signal(signal.SIGINT, prev_sigint)
         if aggregate is not None:
             aggregate.clear()
 
@@ -459,30 +445,29 @@ def pull_image(image_ref: str, rootfs_fd: int, platform: Platform, insecure: boo
     # here, once, so no request below can use the insecure opener for it.
     insecure = insecure_for(registry, insecure)
 
+    def authenticate_cached(missing: int) -> tuple[str, str]:
+        try:
+            log_info(f"Authenticating with registry{auth_note()}...")
+            return get_auth_token(repo, registry, insecure=insecure)
+        except NETWORK_ERRORS as net_err:
+            if isinstance(net_err, urllib.error.HTTPError):
+                if net_err.code in (401, 403):
+                    raise RuntimeError(auth_denied_msg(image_ref, net_err.code)) from net_err
+                if net_err.code == 429:
+                    raise RuntimeError(rate_limited_msg(image_ref, ref, net_err)) from net_err
+                if net_err.code == 404:
+                    raise RuntimeError(
+                        f"Image not found: '{image_ref}' does not exist on the registry."
+                    ) from net_err
+            log_error(f"{missing} of {len(sizes)} cached layer blob(s) for '{image_ref}' ({platform}) need a download.")
+            raise RuntimeError(f"Network error: {registry_failure(net_err)}") from net_err
+
     if manifest is not None:
         layers, sizes = manifest_layers(manifest, size_optional=True)
-        missing = sum(not os.path.isfile(layer_cache_path(digest)) for digest in sizes)
-        if not missing:
-            log_info(f"Image '{image_ref}' ({platform}) is cached.")
-        else:
+        missing = sum(not has_blob_file(layer_cache_path(digest)) for digest in sizes)
+        if missing:
             log_info(f"Downloading {missing} missing layer(s) for '{image_ref}' ({platform})...")
-            try:
-                log_info(f"Authenticating with registry{auth_note()}...")
-                auth, base = get_auth_token(repo, registry, insecure=insecure)
-            except NETWORK_ERRORS as net_err:
-                if isinstance(net_err, urllib.error.HTTPError):
-                    if net_err.code in (401, 403):
-                        raise RuntimeError(auth_denied_msg(image_ref, net_err.code)) from net_err
-                    if net_err.code == 429:
-                        raise RuntimeError(rate_limited_msg(image_ref, ref, net_err)) from net_err
-                    if net_err.code == 404:
-                        raise RuntimeError(
-                            f"Image not found: '{image_ref}' does not exist on the registry."
-                        ) from net_err
-                log_error(
-                    f"{missing} of {len(sizes)} layer blob(s) for '{image_ref}' ({platform}) are not in the local cache."
-                )
-                raise RuntimeError(f"Network error: {registry_failure(net_err)}") from net_err
+            auth, base = authenticate_cached(missing)
     else:
         try:
             image, auth, base = _resolve_image(image_ref, platform, insecure=insecure)
@@ -499,18 +484,29 @@ def pull_image(image_ref: str, rootfs_fd: int, platform: Platform, insecure: boo
             raise RuntimeError(f"Network error: {registry_failure(net_err)}") from net_err
         save_manifest_cache(image_ref, platform, manifest, repo, image_config)
 
-    if base is None:
-        base = registry_base_url(registry, insecure=insecure)
-
     n_layers = len(layers)
-    _download_layers_parallel(repo, layers, sizes, auth, base, image_ref, insecure=insecure)
+    if base is not None:
+        _download_layers_parallel(repo, layers, sizes, auth, base, image_ref, insecure=insecure)
 
     for i, layer in enumerate(layers):
         digest = layer["digest"]
         short_id = _layer_short_id(digest)
         layer_path = layer_cache_path(digest)
         log_info(f"{short_id}: Applying layer {i + 1}/{n_layers}...")
-        apply_layer(layer_path, rootfs_fd, digest=digest, size=sizes[digest])
+        try:
+            apply_layer(layer_path, rootfs_fd, digest=digest, size=sizes[digest])
+        except CachedBlobError:
+            log_info(f"{short_id}: Replacing an unavailable or invalid cached layer.")
+            if base is None:
+                auth, base = authenticate_cached(1)
+            try:
+                download_blob(
+                    repo, digest, auth, base=base,
+                    connections=layer_download_workers(), insecure=insecure, expected_size=sizes[digest],
+                )
+            except NETWORK_ERRORS as exc:
+                raise RuntimeError(f"Could not recover layer {short_id}: {registry_failure(exc)}") from exc
+            apply_layer(layer_path, rootfs_fd, digest=digest, size=sizes[digest])
 
     return {
         "manifest": manifest,

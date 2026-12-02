@@ -35,7 +35,6 @@ instead of yielding a truncated archive.
 """
 
 import hashlib
-import json
 import os
 import sys
 
@@ -49,8 +48,8 @@ from chroot_distro.arch import Platform
 from chroot_distro.atomic import atomic_write
 from chroot_distro.helpers.docker import (
     layer_cache_path,
-    manifest_cache_path,
     parse_image_ref,
+    save_manifest_cache,
 )
 from chroot_distro.helpers.docker.cache import verified_blob
 from chroot_distro.helpers.docker.media import (
@@ -142,16 +141,7 @@ def store_in_cache(
     `build` followed by an `install` of the same reference needs no network.
     """
     _, repo, _ = parse_image_ref(image_ref)
-    path = manifest_cache_path(image_ref, platform)
-    payload = {
-        "manifest": manifest,
-        "repo": repo,
-        "image_config": image_config,
-        "platform": platform.format(),
-    }
-    with atomic_write(path) as fh:
-        json.dump(payload, fh, indent=2, sort_keys=True)
-    return path
+    return save_manifest_cache(image_ref, platform, manifest, repo, image_config)
 
 
 _TAR_MODES = {

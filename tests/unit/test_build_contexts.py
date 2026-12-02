@@ -104,7 +104,7 @@ def packed(monkeypatch):
     """
     blobs = {}
 
-    def capture(src, dest, *, src_dir_fd=None):
+    def capture(src, dest, *, src_dir_fd=None, digest=None):
         # layer_cache_path names a blob `sha256_<hex>`; the stage records
         # `sha256:<hex>`, so the key a test looks one up by is the digest.
         blobs["sha256:" + os.path.basename(dest).removeprefix("sha256_")] = open(src, "rb").read()

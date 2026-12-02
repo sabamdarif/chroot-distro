@@ -135,3 +135,37 @@ def test_a_save_only_writes_the_platform_key(cache_dir):
 
     written = sorted(p.name for p in cache_dir.iterdir())
     assert written == [cache_mod.manifest_cache_path("myapp:1.0", ARM64).rsplit("/", 1)[-1]]
+
+
+@pytest.mark.parametrize("change", [
+    {"manifest": {"layers": [None]}},
+    {"manifest": {"layers": [{"digest": "sha256:short"}]}},
+    {"platform": ["linux/arm64"]},
+    {"repo": []},
+    {"image_config": {"config": []}},
+])
+def test_manifest_cache_malformed_records_are_misses(cache_dir, change):
+    path = cache_dir / cache_mod.manifest_cache_path("alpine", ARM64).rsplit("/", 1)[-1]
+    path.write_text(json.dumps({"manifest": MANIFEST, "repo": "library/alpine", **change}))
+
+    assert cache_mod.load_manifest_cache("alpine", ARM64) == (None, None, {})
+
+
+def test_manifest_cache_does_not_follow_entry_symlink(cache_dir, tmp_path):
+    image_ref = "alpine"
+    outside = tmp_path / "outside.json"
+    outside.write_text(json.dumps({"manifest": MANIFEST, "repo": "library/alpine"}))
+    path = cache_dir / cache_mod.manifest_cache_path(image_ref, ARM64).rsplit("/", 1)[-1]
+    path.symlink_to(outside)
+
+    assert cache_mod.load_manifest_cache(image_ref, ARM64) == (None, None, {})
+    _save(image_ref, ARM64)
+    assert not path.is_symlink()
+    assert cache_mod.load_manifest_cache(image_ref, ARM64)[0] == MANIFEST
+    assert json.loads(outside.read_text()) == {"manifest": MANIFEST, "repo": "library/alpine"}
+
+
+def test_manifest_cache_invalid_encoding_is_a_miss(cache_dir):
+    path = cache_dir / cache_mod.manifest_cache_path("alpine", ARM64).rsplit("/", 1)[-1]
+    path.write_bytes(b"\xffbroken")
+    assert cache_mod.load_manifest_cache("alpine", ARM64) == (None, None, {})

@@ -10,21 +10,23 @@ than shown a diff against nothing.
 
 `_EXCLUDED_TOP` drops the top-level directories that are mounts at login time and
 never image content, so the output is the user's own changes, as `docker diff`
-reads. Only a shared `ContainerLock` is taken: this reads, and the snapshot is of
-whatever the rootfs holds while it runs.
+reads. A shared container lock pins the installed image while the command runs. The CLI
+also takes the cache activity lock before it starts.
 
 Every failure raises a `ChrootDistroError` rather than exiting here, so `cli.main`
 turns it into both the stderr line and, under `--json`, the error document.
 Human output escapes paths from the guest. JSON preserves the original paths.
 """
 
-import json
+import contextlib
 import os
 
+from chroot_distro import dirfd
 from chroot_distro.exceptions import ChrootDistroError, ContainerNotFoundError
 from chroot_distro.helpers.docker import layer_cache_path
+from chroot_distro.helpers.docker.cache import CachedBlobError, _read_manifest_record
+from chroot_distro.helpers.docker.media import manifest_layers
 from chroot_distro.helpers.layer_diff import (
-    baseline_cache_is_valid,
     cached_baseline_from_layers,
     diff_against_baseline,
     snapshot,
@@ -32,7 +34,7 @@ from chroot_distro.helpers.layer_diff import (
 from chroot_distro.locking import ContainerLock
 from chroot_distro.message import C, emit_json, msg, quote_path
 from chroot_distro.names import require_valid_name
-from chroot_distro.paths import container_dir, container_is_installed, container_manifest, container_rootfs
+from chroot_distro.paths import container_is_installed, container_manifest, container_rootfs, open_container_dir
 from chroot_distro.progress import loading_line
 
 # Top-level directories that are bind/pseudo mounts at login time and never
@@ -46,12 +48,14 @@ def _is_excluded(rel: str) -> bool:
     return top in _EXCLUDED_TOP
 
 
-def _load_layer_digests(manifest_path: str) -> list[str]:
-    with open(manifest_path, encoding="utf-8") as fh:
-        data = json.load(fh)
-    manifest = data.get("manifest") or {}
-    layers = manifest.get("layers") or []
-    return [layer.get("digest", "") for layer in layers if layer.get("digest")]
+def _load_layer_digests(directory: int, name: str) -> tuple[list[str], dict[str, int | None]]:
+    data = _read_manifest_record(directory, name)
+    if not isinstance(data, dict) or "manifest" not in data:
+        raise ValueError("Invalid image manifest record.")
+    if data["manifest"] == {}:
+        return [], {}
+    layers, sizes = manifest_layers(data["manifest"], size_optional=True)
+    return [layer["digest"] for layer in layers], sizes
 
 
 def _json_paths(paths: list[str]) -> list[str]:
@@ -67,41 +71,41 @@ def command_diff(args) -> None:
     rootfs = container_rootfs(container_name)
     manifest_path = container_manifest(container_name)
 
-    with ContainerLock(container_name, exclusive=False, command="diff"):
+    with ContainerLock(container_name, exclusive=False, command="diff"), contextlib.ExitStack() as pins:
         if not container_is_installed(container_name):
             raise ContainerNotFoundError(f"container '{container_name}' is not installed.")
-        if not os.path.isfile(manifest_path):
-            raise ChrootDistroError(
-                f"container '{container_name}' has no image manifest; "
-                f"diff is only available for containers installed from an OCI/Docker image."
-            )
         try:
-            digests = _load_layer_digests(manifest_path)
-        except (OSError, ValueError) as exc:
+            directory = open_container_dir(container_name)
+            pins.callback(os.close, directory)
+            rootfs_fd = dirfd.opendir_at(directory, os.path.basename(rootfs))
+            pins.callback(os.close, rootfs_fd)
+            digests, sizes = _load_layer_digests(directory, os.path.basename(manifest_path))
+        except FileNotFoundError as exc:
+            raise ChrootDistroError(
+                f"container '{container_name}' has no image manifest. "
+                "Diff is available for containers installed from an OCI/Docker image."
+            ) from exc
+        except (OSError, ValueError, RuntimeError, RecursionError) as exc:
             raise ChrootDistroError(f"failed to read manifest for '{container_name}': {exc}") from exc
 
         if not digests:
             raise ChrootDistroError(f"container '{container_name}' manifest lists no image layers.")
 
-        baseline_cache = os.path.join(container_dir(container_name), "diff_baseline.json")
-
-        # The cached baseline (kept under the container dir, which survives
-        # 'clear-cache') lets us reconstruct the image without the raw layer
-        # tars. The layer blobs are only required when no valid baseline
-        # exists, or 'clear-cache' would needlessly break 'diff'.
-        layer_paths = [layer_cache_path(d) for d in digests]
-        if not baseline_cache_is_valid(baseline_cache, digests):
-            missing = [d for d, p in zip(digests, layer_paths, strict=False) if not os.path.isfile(p)]
-            if missing:
-                raise ChrootDistroError(
-                    f"cannot diff '{container_name}': {len(missing)} image layer(s) are no longer "
-                    f"in the cache and no baseline has been recorded yet. "
-                    f"Run 'chroot-distro diff' before 'clear-cache', or reinstall to rebuild the cache."
+        try:
+            with loading_line("Reconstructing image baseline..."):
+                baseline = cached_baseline_from_layers(
+                    [layer_cache_path(digest) for digest in digests], digests, "diff_baseline.json",
+                    directory=directory, sizes=sizes,
                 )
-        with loading_line("Reconstructing image baseline..."):
-            baseline = cached_baseline_from_layers(layer_paths, digests, baseline_cache)
+        except CachedBlobError as exc:
+            raise ChrootDistroError(
+                f"cannot diff '{container_name}': {exc} The original image layers are needed "
+                "to reconstruct its baseline. Restore the original layers or reinstall to rebuild the cache."
+            ) from exc
+        except (OSError, RuntimeError) as exc:
+            raise ChrootDistroError(f"cannot reconstruct the image baseline for '{container_name}': {exc}") from exc
         with loading_line("Scanning container filesystem..."):
-            live = snapshot(rootfs)
+            live = snapshot(rootfs, rootfs_fd=rootfs_fd)
 
     added, modified, deleted = diff_against_baseline(baseline, live)
 

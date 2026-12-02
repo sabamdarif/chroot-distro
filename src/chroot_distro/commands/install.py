@@ -17,9 +17,8 @@ only children of the pinned rootfs. Completion verifies storage identities and s
 removal, attempting restoration if finalization fails. These checks do not
 prevent an active writer from changing names after the final check.
 
-Ctrl+C ends in `os._exit` on purpose: `sys.exit` would run the `concurrent.futures`
-atexit hook, which joins download workers that may each be blocked in a socket read for
-the full timeout, long after the user asked to stop.
+An archive downloaded from a URL stays on one anonymous file descriptor from
+download through extraction.
 
 `build` calls `command_install` with a single reference string, while the CLI parser
 hands it a list. `reset` calls `_run_install` with an already validated registry reference.
@@ -41,7 +40,7 @@ import tempfile
 from chroot_distro import dirfd
 from chroot_distro.arch import get_device_cpu_arch, normalize_arch, platform_from_arch
 from chroot_distro.atomic import atomic_write
-from chroot_distro.commands.install_local import install_from_local_file
+from chroot_distro.commands.install_local import install_from_archive, install_from_local_file
 from chroot_distro.commands.login import find_login_shell
 from chroot_distro.commands.login.env import read_manifest_has_command
 from chroot_distro.commands.login.passwd import read_passwd_field
@@ -61,6 +60,7 @@ from chroot_distro.helpers.docker import (
     parse_tag_reference,
     pull_image,
 )
+from chroot_distro.helpers.docker.cache import open_cache_directory
 from chroot_distro.helpers.download import download_file
 from chroot_distro.helpers.install_state import (
     clear_incomplete_rootfs,
@@ -84,6 +84,7 @@ from chroot_distro.paths import (
     open_container_dir,
 )
 from chroot_distro.progress import clear_bar
+from chroot_distro.syscalls.mount import fd_path
 
 # Compound OCI extensions must precede their plain tar suffixes.
 _ARCHIVE_EXTS = (
@@ -302,7 +303,6 @@ def _run_install(
     manifest_leaf = os.path.basename(container_manifest(install_name))
     container_fd = None
     rootfs_fd = None
-    tmp_archive = None
     interrupted = False
     try:
         container_fd = open_container_dir(install_name, create=True)
@@ -350,19 +350,16 @@ def _run_install(
             log_info("Extracting rootfs from archive...")
             metadata = install_from_local_file(local_path, rootfs_fd, dist_arch, require_platform=require_platform)
         elif url is not None:
-            os.makedirs(BASE_CACHE_DIR, exist_ok=True)
-            fd, tmp_archive = tempfile.mkstemp(
-                prefix=f"dl_install_{install_name}.",
-                suffix=".tmp",
-                dir=BASE_CACHE_DIR,
-            )
-            os.close(fd)
-            log_info("Downloading archive...")
-            download_file(url, tmp_archive, insecure=insecure)
-            log_info("Extracting rootfs from archive...")
-            metadata = install_from_local_file(tmp_archive, rootfs_fd, dist_arch, require_platform=require_platform)
+            with contextlib.ExitStack() as pins:
+                cache_fd = open_cache_directory(BASE_CACHE_DIR, BASE_CACHE_DIR, create=True)
+                pins.callback(os.close, cache_fd)
+                scratch = fd_path(cache_fd)
+                archive = pins.enter_context(tempfile.TemporaryFile(dir=scratch))
+                log_info("Downloading archive...")
+                download_file(url, archive, insecure=insecure, scratch_dir=scratch)
+                log_info("Extracting rootfs from archive...")
+                metadata = install_from_archive(archive, rootfs_fd, dist_arch, require_platform=require_platform)
         else:
-            os.makedirs(BASE_CACHE_DIR, exist_ok=True)
             metadata = pull_image(image_ref, rootfs_fd, platform_from_arch(dist_arch), insecure=insecure)
 
         if metadata is not None:
@@ -418,9 +415,6 @@ def _run_install(
             os.close(rootfs_fd)
         if container_fd is not None:
             os.close(container_fd)
-        if tmp_archive is not None:
-            with contextlib.suppress(OSError):
-                os.remove(tmp_archive)
 
     if interrupted:
         for stream in (sys.stdout, sys.stderr):

@@ -32,9 +32,9 @@ compressed bytes and the diff_id over the uncompressed tar, and stages through
 therefore guessable. Entries are written with uid/gid 0 and gzip mtime 0 so the same tree
 packs to the same bytes.
 
-The baseline cache is keyed by the ordered layer digests and is entirely best-effort: a
-valid entry means the layer blobs need not be present at all, which is what makes a diff
-still work after `clear-cache`.
+The baseline cache is keyed by the ordered layer digests. A new baseline is recorded
+only after every verified layer has been read. Once recorded it can be used after
+`clear-cache` removes the layer blobs.
 """
 
 import contextlib
@@ -59,7 +59,10 @@ else:
 
 from chroot_distro import dirfd
 from chroot_distro.atomic import atomic_write
+from chroot_distro.helpers.docker.cache import verified_blob
+from chroot_distro.helpers.tar_stream import open_tar
 from chroot_distro.progress import (
+    ByteCounter,
     clear_bar,
     draw_bytes_bar,
     progress_active,
@@ -341,7 +344,9 @@ def snapshot(
     return state
 
 
-def baseline_from_layers(layer_paths: list[str]) -> dict[str, tuple[typing.Any, ...]]:
+def baseline_from_layers(
+    layer_paths: list[str], digests: list[str], sizes: dict[str, int | None],
+) -> dict[str, tuple[typing.Any, ...]]:
     """Reconstruct the image's path set by replaying cached layer tars.
 
     Reads each gzipped/zstd layer tar in order (oldest first) and applies its
@@ -359,125 +364,101 @@ def baseline_from_layers(layer_paths: list[str]) -> dict[str, tuple[typing.Any, 
     differs) to avoid false positives on mtime/crc that tars do not preserve.
     """
     state: dict[str, tuple[typing.Any, ...]] = {}
-    for layer_path in layer_paths:
+    for path, digest in zip(layer_paths, digests, strict=True):
         try:
-            tf = tarfile.open(layer_path, mode="r:*")
-        except (OSError, tarfile.TarError):
-            continue
-        try:
-            for member in tf:
-                name = member.name.lstrip("./")
-                if not name:
-                    continue
-                base = os.path.basename(name)
-                parent = os.path.dirname(name)
-                if base == ".wh..wh..opq":
-                    prefix = (parent + "/") if parent else ""
-                    for key in [k for k in state if parent and (k == parent or k.startswith(prefix))]:
-                        if key != parent:
+            with verified_blob(path, digest, sizes.get(digest)) as layer, open_tar(ByteCounter(layer)) as tf:
+                for member in tf:
+                    name = member.name.lstrip("./")
+                    if not name:
+                        continue
+                    base = os.path.basename(name)
+                    parent = os.path.dirname(name)
+                    if base == ".wh..wh..opq":
+                        prefix = (parent + "/") if parent else ""
+                        for key in [k for k in state if parent and (k == parent or k.startswith(prefix))]:
+                            if key != parent:
+                                state.pop(key, None)
+                        continue
+                    if base.startswith(".wh."):
+                        target = base[len(".wh.") :]
+                        deleted = (parent + "/" + target) if parent else target
+                        prefix = deleted + "/"
+                        for key in [k for k in state if k == deleted or k.startswith(prefix)]:
                             state.pop(key, None)
-                    continue
-                if base.startswith(".wh."):
-                    target = base[len(".wh.") :]
-                    deleted = (parent + "/" + target) if parent else target
-                    prefix = deleted + "/"
-                    for key in [k for k in state if k == deleted or k.startswith(prefix)]:
-                        state.pop(key, None)
-                    continue
-                if member.isdir():
-                    state[name] = ("dir",)
-                elif member.issym() or member.islnk():
-                    state[name] = ("symlink", member.linkname)
-                elif member.isreg():
-                    state[name] = ("file", member.size)
-        finally:
-            tf.close()
+                        continue
+                    if member.isdir():
+                        state[name] = ("dir",)
+                    elif member.issym() or member.islnk():
+                        state[name] = ("symlink", member.linkname)
+                    elif member.isreg():
+                        state[name] = ("file", member.size)
+        except (tarfile.TarError, EOFError, OSError) as exc:
+            raise RuntimeError(f"Cannot read image layer {digest}: {exc}") from exc
     return state
 
 
-_BASELINE_CACHE_VERSION = 1
-
-
-def _baseline_to_jsonable(baseline: dict[str, tuple[typing.Any, ...]]) -> dict[str, list]:
-    """Convert baseline fingerprint tuples to JSON-serialisable lists."""
-    return {path: list(fp) for path, fp in baseline.items()}
-
-
-def _baseline_from_jsonable(data: dict[str, list]) -> dict[str, tuple[typing.Any, ...]]:
-    """Convert loaded JSON lists back into fingerprint tuples."""
-    return {path: tuple(fp) for path, fp in data.items()}
-
-
-def baseline_cache_is_valid(cache_path: str, digests: list[str]) -> bool:
-    """Return True if *cache_path* holds a baseline matching *digests*.
-
-    When valid, :func:`cached_baseline_from_layers` can return the baseline
-    without reading the layer tars at all, so the raw layer blobs are not
-    required (e.g. after ``clear-cache`` wiped them).
-    """
-    cached = _read_baseline_cache(cache_path)
-    return (
-        cached is not None
-        and cached.get("version") == _BASELINE_CACHE_VERSION
-        and cached.get("digests") == digests
-        and isinstance(cached.get("baseline"), dict)
-    )
+_BASELINE_CACHE_VERSION = 2
 
 
 def cached_baseline_from_layers(
     layer_paths: list[str],
     digests: list[str],
     cache_path: str,
+    *,
+    directory: int | None = None,
+    sizes: dict[str, int | None] | None = None,
 ) -> dict[str, tuple[typing.Any, ...]]:
-    """Return the image baseline, using *cache_path* to avoid re-reading layers.
+    """Use a matching baseline or verify all layers before recording one."""
+    with contextlib.ExitStack() as stack:
+        if directory is None:
+            with contextlib.suppress(OSError):
+                directory = dirfd.opendir(os.path.dirname(cache_path) or ".")
+                stack.callback(os.close, directory)
+        name = os.path.basename(cache_path)
+        if directory is not None:
+            cached = _read_baseline_cache(directory, name, digests)
+            if cached is not None:
+                return cached
 
-    The cache is a JSON document keyed by the ordered list of layer
-    *digests*. When the cached digest list matches, the stored baseline is
-    returned directly; otherwise the baseline is rebuilt from the layer
-    tars via :func:`baseline_from_layers` and the cache is refreshed.
-
-    All cache I/O is best-effort: any error falls back to a full rebuild.
-    """
-    cached = _read_baseline_cache(cache_path)
-    if cached is not None and cached.get("version") == _BASELINE_CACHE_VERSION and cached.get("digests") == digests:
-        with contextlib.suppress(Exception):
-            return _baseline_from_jsonable(cached["baseline"])
-
-    baseline = baseline_from_layers(layer_paths)
-    _write_baseline_cache(cache_path, digests, baseline)
-    return baseline
+        baseline = baseline_from_layers(layer_paths, digests, sizes or {})
+        if directory is not None:
+            with contextlib.suppress(OSError), atomic_write(name, dir_fd=directory) as out:
+                json.dump({"version": _BASELINE_CACHE_VERSION, "digests": digests, "baseline": baseline}, out)
+        return baseline
 
 
-def _read_baseline_cache(cache_path: str) -> dict | None:
+def _read_baseline_cache(
+    directory: int, name: str, digests: list[str]
+) -> dict[str, tuple[typing.Any, ...]] | None:
     try:
-        with open(cache_path, encoding="utf-8") as fh:
-            data = json.load(fh)
-    except (OSError, ValueError):
+        fd, _ = dirfd.open_regular_at(directory, name, os.O_RDONLY)
+        with os.fdopen(fd, "rb") as stream:
+            data = json.load(stream)
+    except (OSError, ValueError, RecursionError):
         return None
-    if not isinstance(data, dict):
+    if (
+        not isinstance(data, dict)
+        or data.get("version") != _BASELINE_CACHE_VERSION
+        or data.get("digests") != digests
+        or not isinstance(data.get("baseline"), dict)
+    ):
         return None
-    return data
 
-
-def _write_baseline_cache(
-    cache_path: str,
-    digests: list[str],
-    baseline: dict[str, tuple[typing.Any, ...]],
-) -> None:
-    payload = {
-        "version": _BASELINE_CACHE_VERSION,
-        "digests": digests,
-        "baseline": _baseline_to_jsonable(baseline),
-    }
-    tmp = cache_path + ".tmp"
-    try:
-        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh)
-        os.replace(tmp, cache_path)
-    except OSError:
-        with contextlib.suppress(OSError):
-            os.remove(tmp)
+    result: dict[str, tuple[typing.Any, ...]] = {}
+    for path, fingerprint in data["baseline"].items():
+        if not isinstance(fingerprint, list):
+            return None
+        match fingerprint:
+            case ["dir"]:
+                pass
+            case ["symlink", str()]:
+                pass
+            case ["file", size] if type(size) is int and size >= 0:
+                pass
+            case _:
+                return None
+        result[path] = tuple(fingerprint)
+    return result
 
 
 def diff_against_baseline(

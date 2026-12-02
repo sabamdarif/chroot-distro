@@ -1,57 +1,39 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2025-2026 Md Arif
-"""Fetch one layer blob into the content-addressed cache, and apply one into a rootfs.
+"""Fetch a verified layer into the content-addressed cache and apply it.
 
-`download_blob` is the only writer of the layer cache, and the digest is what makes
-that safe: the file at `layer_cache_path(digest)` is either the verified bytes for that
-digest or absent. The bytes are hashed as they land and compared *inside* the
-`atomic_replace` block, so a mismatch raises before the rename publishes anything, and
-an existing cache file is returned untouched. Only sha256 is accepted, and a digest
-naming any other algorithm is refused rather than trusted unverified.
+Cache hits are checked by digest and size, and corrupt files are replaced only
+after a complete, verified transfer. Publication and validation use a pinned
+cache directory. Range workers are scoped to one blob so a recoverable failure
+can switch to a single connection while sibling layers continue.
 
-Two download shapes. With `connections > 1` the blob is probed for Range support and
-split into segments downloaded in parallel, each into its own `.chunkN.tmp`, with a
-`.chunks.json` recording the split so an interrupted download resumes instead of
-restarting; a segment file already on disk counts toward the progress bar. Anything
-that makes that impossible (no Range support, one segment, a failed worker) raises
-`_FallbackToSingleError` and the single-connection path runs, which is a fallback in
-speed only: it verifies the same way.
-
-Segment requests use the registry's credential policy for both the probe URL
-and any redirects the segment encounters.
-
-SIGINT is handled rather than left to unwind. The signal handler sets the shared abort
-event and closes every live response, because a worker blocked in `read()` on a socket
-does not notice a cancelled future, and the pool would otherwise be joined at exit
-while the download continued.
-
-`apply_layer` extracts into a rootfs *descriptor*, never a path, so no name between the
-caller's validation of the tree and the last byte written is resolved twice; whiteout
-handling is on, because a layer's deletions are as much of its content as its files.
-The segmented machinery is shared with `helpers/download.py` rather than duplicated,
-which is why several of its private names are imported here.
+Layer consumers extract a private verified copy into a pinned rootfs. Whiteouts
+are applied with the rest of the layer.
 """
 
 import contextlib
 import functools
 import hashlib
-import json
-import logging
 import os
-import shutil
-import signal
 import sys
 import threading
 import typing
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from collections.abc import Callable
 
 if sys.version_info >= (3, 14):
     import tarfile
 else:
     from backports.zstd import tarfile
 
-from chroot_distro.atomic import atomic_replace
-from chroot_distro.helpers.docker.cache import layer_cache_path, verified_blob
+from chroot_distro.atomic import atomic_write
+from chroot_distro.constants import download_max_retries, download_rate_limit
+from chroot_distro.helpers.docker.cache import (
+    CachedBlobError,
+    layer_cache_path,
+    open_blob_parent,
+    snapshot_blob,
+    verified_blob,
+)
 from chroot_distro.helpers.docker.transport import (
     _ua,
     auth_opener,
@@ -61,39 +43,48 @@ from chroot_distro.helpers.docker.transport import (
 )
 from chroot_distro.helpers.download import (
     _SOCKET_TIMEOUT,
-    _compute_segments,
-    _download_segment,
+    InvalidBody,
+    _check_abort,
+    _download_ranges,
+    _download_whole,
     _FallbackToSingleError,
     _LiveResponses,
     _probe_url,
     _ProbeResult,
-    _Segment,
     new_request,
     retry_http,
 )
 from chroot_distro.helpers.tar_extract import extract_tar_stream, extract_tar_to_rootfs
 from chroot_distro.message import log_info
-from chroot_distro.progress import REDRAW_THRESHOLD_BYTES, AggregateByteProgress, clear_bar, draw_bytes_bar
-
-log = logging.getLogger(__name__)
-
-# 256 KiB per I/O call balances syscall overhead against memory use and gives
-# threads more time between lock acquisitions on the shared progress counter.
-_READ_CHUNK = 262144
+from chroot_distro.progress import AggregateByteProgress
+from chroot_distro.rate_limit import TokenBucket
+from chroot_distro.syscalls.mount import fd_path
 
 
-# Transient network and SSL issues, all worth retrying.
-def _probe_blob(url: str, headers: dict[str, str], insecure: bool = False) -> _ProbeResult | None:
-    """Send HEAD (or fallback GET Range:0-0) to discover size + Range support.
+def _probe_blob(
+    url: str,
+    headers: dict[str, str],
+    insecure: bool = False,
+    *,
+    abort_event: threading.Event | None = None,
+    live_responses: _LiveResponses | None = None,
+) -> _ProbeResult | None:
+    transport = opener(insecure)
 
-    Uses ``auth_opener()`` (or ``opener(insecure)``) so that registry auth tokens
-    and cross-host redirect stripping are handled correctly.
+    @contextlib.contextmanager
+    def open_probe(request):
+        _check_abort(abort_event)
+        with transport.open(request, timeout=_SOCKET_TIMEOUT) as resp, (
+            live_responses.track(resp) if live_responses is not None else contextlib.nullcontext()
+        ):
+            _check_abort(abort_event)
+            yield resp
 
-    Returns *None* on any network error so the caller can fall back silently.
-    """
-    op = auth_opener() if not insecure else opener(insecure)
-    open_fn = functools.partial(op.open, timeout=_SOCKET_TIMEOUT)
-    return _probe_url(url, headers, open_fn=open_fn)
+    return _probe_url(url, headers, open_probe)
+
+
+class _LayerIntegrityError(RuntimeError):
+    """The downloaded bytes disagreed with the layer descriptor."""
 
 
 def download_blob(
@@ -104,275 +95,141 @@ def download_blob(
     *,
     byte_progress: AggregateByteProgress | None = None,
     abort_event: threading.Event | None = None,
-    live_responses: "_LiveResponses | None" = None,
+    live_responses: _LiveResponses | None = None,
     connections: int = 1,
     insecure: bool = False,
     expected_size: int | None = None,
+    bucket: TokenBucket | None = None,
 ) -> str:
-    """Download a blob to the layer cache; return the local file path.
-
-    *auth* is the Authorization value transport.get_auth_token() resolved,
-    or '' for none.
-
-    Checks the SHA-256 digest and any declared size before publishing the file.
-
-    Retries up to the configured retry limit times on transient network / SSL
-    failures with exponential backoff.
-    """
-    from chroot_distro.constants import download_max_retries, download_rate_limit
-    from chroot_distro.rate_limit import TokenBucket
-
-    max_retries = download_max_retries()
-    rate = download_rate_limit()
-    bucket = TokenBucket(rate) if rate > 0 else None
-
+    """Return a verified cache hit or download and publish a fresh blob."""
     dest = layer_cache_path(digest)
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    if os.path.isfile(dest):
-        return dest
-
-    if ":" not in digest:
+    algorithm, expected_hex = digest.split(":", 1)
+    if algorithm.lower() != "sha256":
+        raise RuntimeError(f"Unsupported layer digest algorithm '{algorithm}' (only sha256 is supported).")
+    if len(expected_hex) != 64:
         raise RuntimeError(f"Malformed layer digest '{digest}'.")
-    algo, expected_hex = digest.split(":", 1)
-    if algo.lower() != "sha256":
-        raise RuntimeError(f"Unsupported layer digest algorithm '{algo}' (only sha256 is supported).")
 
-    if base and base.startswith(("http://", "https://")):
-        url_base = base
-    else:
-        url_base = registry_base_url(base or "", insecure=insecure)
-    url = f"{url_base}/v2/{repo}/blobs/{digest}"
-
-    if connections > 1:
-        chunks_meta_path = f"{dest}.chunks.json"
-        segments = None
+    _check_abort(abort_event)
+    parent = open_blob_parent(dest, create=True)
+    name = os.path.basename(dest)
+    try:
         try:
-            probe_headers = {**_ua()}
-            if auth:
-                probe_headers["Authorization"] = auth
-            probe = _probe_blob(url, probe_headers, insecure=insecure)
+            snapshot_blob(parent, name, digest, expected_size, None)
+        except CachedBlobError:
+            pass
+        else:
+            if byte_progress is not None:
+                byte_progress.add(expected_size or 0)
+            return dest
 
-            if probe is not None and probe.range_ok and probe.content_length > 0:
-                if os.path.isfile(chunks_meta_path):
-                    try:
-                        with open(chunks_meta_path, encoding="utf-8") as f:
-                            meta = json.load(f)
-                        if meta.get("total") == probe.content_length:
-                            segments = [
-                                _Segment(
-                                    index=s["index"],
-                                    start=s["start"],
-                                    end=s["end"],
-                                    tmp_path=s["tmp_path"],
-                                )
-                                for s in meta.get("segments", [])
-                            ]
-                    except Exception as exc:
-                        log.debug("Failed to load docker layer download metadata: %s", exc)
+        url_base = base if base.startswith(("http://", "https://")) else registry_base_url(base, insecure=insecure)
+        url = f"{url_base}/v2/{repo}/blobs/{digest}"
+        _fetch_blob(
+            parent, name, url, digest, expected_size, auth, connections, insecure,
+            byte_progress, abort_event, live_responses, bucket,
+        )
+        return dest
+    finally:
+        os.close(parent)
 
-                if not segments:
-                    for i in range(connections + 5):
-                        with contextlib.suppress(OSError):
-                            os.remove(f"{dest}.chunk{i}.tmp")
-                    with contextlib.suppress(OSError):
-                        os.remove(chunks_meta_path)
 
-                    segments = _compute_segments(probe.content_length, connections, dest)
-                    if len(segments) == 1:
-                        raise _FallbackToSingleError
-
-                    try:
-                        meta = {
-                            "total": probe.content_length,
-                            "segments": [
-                                {
-                                    "index": s.index,
-                                    "start": s.start,
-                                    "end": s.end,
-                                    "tmp_path": s.tmp_path,
-                                }
-                                for s in segments
-                            ],
-                        }
-                        with open(chunks_meta_path, "w", encoding="utf-8") as f:
-                            json.dump(meta, f)
-                    except Exception as exc:
-                        log.warning("Failed to save docker layer download metadata: %s", exc)
-
-                if len(segments) == 1:
-                    raise _FallbackToSingleError
-
-                progress = byte_progress or AggregateByteProgress(probe.content_length, label=expected_hex[:12])
-                prev_sigint = signal.getsignal(signal.SIGINT)
-                try:
-                    already_downloaded = 0
-                    for seg in segments:
-                        if os.path.isfile(seg.tmp_path):
-                            already_downloaded += os.path.getsize(seg.tmp_path)
-                    if already_downloaded:
-                        progress.add(already_downloaded)
-
-                    seg_headers = {**_ua()}
-                    if auth and same_auth_origin(url, probe.final_url):
-                        seg_headers["Authorization"] = auth
-
-                    local_abort = abort_event or threading.Event()
-                    live = live_responses or _LiveResponses(lock=threading.Lock(), responses=set())
-
-                    def _on_sigint(_signum, _frame):
-                        local_abort.set()
-                        live.close_all()
-                        raise KeyboardInterrupt
-
-                    with contextlib.suppress(ValueError):
-                        signal.signal(signal.SIGINT, _on_sigint)
-                    pool = ThreadPoolExecutor(max_workers=len(segments))
-                    try:
-                        futures = {
-                            pool.submit(
-                                _download_segment,
-                                seg,
-                                probe.final_url,
-                                seg_headers,
-                                progress,
-                                local_abort,
-                                bucket,
-                                live,
-                                opener_factory=functools.partial(opener, insecure),
-                            ): seg
-                            for seg in segments
-                        }
-                        for future in as_completed(futures):
-                            future.result()
-                    except KeyboardInterrupt:
-                        local_abort.set()
-                        live.close_all()
-                        pool.shutdown(wait=False, cancel_futures=True)
-                        raise
-                    except Exception as exc:
-                        local_abort.set()
-                        live.close_all()
-                        pool.shutdown(wait=False, cancel_futures=True)
-                        raise _FallbackToSingleError from exc
-                    else:
-                        pool.shutdown(wait=True)
-
-                    success = False
-                    try:
-                        with atomic_replace(dest) as tmp:
-                            with open(tmp, "wb") as out:
-                                for seg in sorted(segments, key=lambda s: s.index):
-                                    with open(seg.tmp_path, "rb") as inp:
-                                        shutil.copyfileobj(inp, out, length=1 << 20)
-                                out.flush()
-                                os.fsync(out.fileno())
-                                downloaded = out.tell()
-
-                            if expected_size is not None and downloaded != expected_size:
-                                raise RuntimeError(f"Layer size mismatch for {digest}: expected {expected_size} bytes.")
-
-                            # Still inside the atomic_replace block, so a digest
-                            # mismatch raises before the rename publishes it.
-                            hasher = hashlib.sha256()
-                            with open(tmp, "rb") as fh_verify:
-                                for chunk in iter(lambda: fh_verify.read(262144), b""):
-                                    hasher.update(chunk)
-                            actual_hex = hasher.hexdigest()
-                            if actual_hex != expected_hex.lower():
-                                raise RuntimeError(
-                                    f"Layer integrity check failed for digest '{digest}': "
-                                    f"expected {expected_hex}, got {actual_hex}."
-                                )
-                        success = True
-                        return dest
-                    finally:
-                        if success:
-                            for seg in segments:
-                                with contextlib.suppress(OSError):
-                                    os.remove(seg.tmp_path)
-                            with contextlib.suppress(OSError):
-                                os.remove(chunks_meta_path)
-                finally:
-                    with contextlib.suppress(NameError, ValueError):
-                        signal.signal(signal.SIGINT, prev_sigint)
-                    if byte_progress is None:
-                        progress.clear()
-        except _FallbackToSingleError as exc:
-            log.debug("Multi-connection download not supported or failed, falling back to single connection: %s", exc)
-            if connections > 1:
-                log_info(
-                    f"{expected_hex[:12]}: registry does not support ranged requests; "
-                    f"downloading this layer over a single connection."
-                )
-        except Exception:
-            raise
-
-    headers = {**_ua()}
+def _fetch_blob(
+    parent: int,
+    name: str,
+    url: str,
+    digest: str,
+    expected_size: int | None,
+    auth: str,
+    connections: int,
+    insecure: bool,
+    byte_progress: AggregateByteProgress | None,
+    abort_event: threading.Event | None,
+    live_responses: _LiveResponses | None,
+    bucket: TokenBucket | None,
+) -> None:
+    max_retries = download_max_retries()
+    if bucket is None and (rate := download_rate_limit()) > 0:
+        bucket = TokenBucket(rate)
+    headers = {**_ua(), "Accept-Encoding": "identity"}
     if auth:
         headers["Authorization"] = auth
-    req = new_request(url, headers=headers)
+    label = digest.split(":", 1)[1][:12]
+    progress = byte_progress or AggregateByteProgress(expected_size or 0, label=label)
+    received = 0
 
-    def _attempt():
-        if abort_event is not None and abort_event.is_set():
-            raise KeyboardInterrupt
+    def publish(transfer: Callable[[Callable[[bytes], None]], object]) -> None:
+        nonlocal received
+        received = 0
         hasher = hashlib.sha256()
-        with atomic_replace(dest) as tmp:
-            op = auth_opener() if not insecure else opener(insecure)
-            with op.open(req, timeout=_SOCKET_TIMEOUT) as resp, open(tmp, "wb") as fh:
-                if live_responses is not None:
-                    live_responses.add(resp)
-                total = int(resp.headers.get("Content-Length", 0))
-                downloaded = 0
-                unsent = 0  # bytes not yet reported to aggregate
-                if byte_progress is None:
-                    draw_bytes_bar(0, total, noun="downloaded")
+        with atomic_write(name, binary_mode=True, dir_fd=parent, replacement_digest=digest.lower()) as out:
+            def write(chunk: bytes) -> None:
+                nonlocal received
+                out.write(chunk)
+                hasher.update(chunk)
+                received += len(chunk)
+
+            transfer(write)
+            _check_abort(abort_event)
+            if expected_size is not None and received != expected_size:
+                raise _LayerIntegrityError(f"Layer size mismatch for {digest}: expected {expected_size} bytes.")
+            if "sha256:" + hasher.hexdigest() != digest.lower():
+                raise _LayerIntegrityError(f"Layer integrity check failed for digest '{digest}'.")
+
+    try:
+        if connections > 1:
+            _check_abort(abort_event)
+            probe = _probe_blob(
+                url, headers, insecure=insecure, abort_event=abort_event, live_responses=live_responses,
+            )
+            if probe is not None and probe.range_ok and probe.content_length > 0 and (
+                expected_size is None or expected_size == probe.content_length
+            ):
+                segment_headers = headers.copy()
+                if not same_auth_origin(url, probe.final_url):
+                    segment_headers.pop("Authorization", None)
                 try:
-                    while True:
-                        if abort_event is not None and abort_event.is_set():
-                            raise KeyboardInterrupt
-                        chunk = resp.read(_READ_CHUNK)
-                        if not chunk:
-                            break
-                        if expected_size is not None and downloaded + len(chunk) > expected_size:
-                            raise RuntimeError(f"Layer size mismatch for {digest}: expected {expected_size} bytes.")
-                        fh.write(chunk)
-                        hasher.update(chunk)
-                        chunk_len = len(chunk)
-                        downloaded += chunk_len
-                        if bucket:
-                            bucket.consume(chunk_len)
-                        if byte_progress is not None:
-                            unsent += chunk_len
-                            if unsent >= REDRAW_THRESHOLD_BYTES:
-                                byte_progress.add(unsent)
-                                unsent = 0
-                        else:
-                            draw_bytes_bar(downloaded, total, noun="downloaded")
-                    if byte_progress is not None and unsent:
-                        byte_progress.add(unsent)
-                    if expected_size is not None and downloaded != expected_size:
-                        raise RuntimeError(f"Layer size mismatch for {digest}: expected {expected_size} bytes.")
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                finally:
-                    if live_responses is not None:
-                        live_responses.discard(resp)
-                    if byte_progress is None:
-                        clear_bar()
-            actual_hex = hasher.hexdigest()
-            if actual_hex != expected_hex.lower():
-                raise RuntimeError(
-                    f"Layer integrity check failed for digest '{digest}': expected {expected_hex}, got {actual_hex}."
+                    publish(lambda write: _download_ranges(
+                        probe, connections, segment_headers, write,
+                        opener_factory=functools.partial(opener, insecure),
+                        bucket=bucket, max_retries=max_retries, retry_delay=1, progress=progress,
+                        abort_event=abort_event, live_responses=live_responses, scratch_dir=fd_path(parent),
+                    ))
+                    return
+                except _FallbackToSingleError:
+                    log_info(f"{label}: falling back to a single connection.")
+                except _LayerIntegrityError:
+                    progress.add(-probe.content_length)
+                    log_info(f"{label}: ranged download failed verification. Retrying over a single connection.")
+
+        request = new_request(url, headers=headers)
+        transport = auth_opener() if not insecure else opener(insecure)
+
+        def attempt() -> None:
+            def stream(write: Callable[[bytes], None]) -> None:
+                def report(chunk: bytes) -> None:
+                    write(chunk)
+                    progress.add(len(chunk))
+                _download_whole(
+                    request, transport.open, report, bucket=bucket, abort_event=abort_event,
+                    live_responses=live_responses, expected_size=expected_size,
                 )
 
-    retry_http(
-        _attempt,
-        what=f"Downloading layer {expected_hex[:12]}",
-        max_retries=max_retries,
-        retry_delay=5,
-        abort_event=abort_event,
-    )
-    return dest
+            try:
+                publish(stream)
+            except BaseException:
+                progress.add(-received)
+                raise
+
+        try:
+            retry_http(
+                attempt, what=f"Downloading layer {label}", max_retries=max_retries + 1,
+                retry_delay=1, abort_event=abort_event,
+            )
+        except InvalidBody as exc:
+            raise RuntimeError(str(exc)) from exc
+    finally:
+        if byte_progress is None:
+            progress.clear()
 
 
 def apply_layer(
@@ -416,6 +273,4 @@ def materialize_rootfs(layers: list[dict[str, typing.Any]], rootfs_fd: int) -> N
     for layer in layers:
         digest = layer["digest"]
         layer_path = layer_cache_path(digest)
-        if not os.path.isfile(layer_path):
-            raise RuntimeError(f"Layer blob {digest} is missing from the cache; cannot rebuild the rootfs.")
         apply_cached_layer(layer_path, digest, layer.get("size"), rootfs_fd)

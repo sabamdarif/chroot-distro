@@ -212,7 +212,7 @@ def test_download_cache_failure_to_remove_exits_1(tmp_path, monkeypatch, capsys)
     def _deny_remove(path, *args, **kwargs):
         raise OSError(13, "Permission denied")
 
-    monkeypatch.setattr("chroot_distro.commands.clear_cache.os.remove", _deny_remove)
+    monkeypatch.setattr("chroot_distro.dirfd.os.unlink", _deny_remove)
 
     args = SimpleNamespace(build_cache=False, verbose=False, quiet=False)
     with pytest.raises(SystemExit) as exc:
@@ -267,3 +267,67 @@ def test_cache_sweep_lock_excludes_real_shared_users(tmp_path, monkeypatch):
         with pytest.raises(LockConflictError):
             with locking.cache_activity(exclusive=False):
                 pytest.fail("acquired a shared cache lock with an exclusive holder")
+
+
+def test_default_clear_accounts_only_for_unlinked_cache_files(tmp_path, monkeypatch, capsys):
+    from chroot_distro.progress import fmt_size
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    saved = tmp_path / "retained"
+    saved.write_bytes(b"outside" * 2048)
+    saved.chmod(0o400)
+    os.link(saved, cache / "hardlink")
+    (cache / "symlink").symlink_to(saved)
+    removable = cache / "payload"
+    removable.write_bytes(b"download")
+    removable.chmod(0)
+    blocks = (cache / "symlink").lstat().st_blocks + removable.stat().st_blocks
+    monkeypatch.setattr("chroot_distro.commands.clear_cache.BASE_CACHE_DIR", str(cache))
+
+    command_clear_cache(SimpleNamespace(build_cache=False, verbose=True))
+
+    assert not list(cache.iterdir())
+    assert saved.stat().st_mode & 0o777 == 0o400
+    assert saved.read_bytes() == b"outside" * 2048
+    assert f"Reclaimed {fmt_size(blocks * 512)}" in capsys.readouterr().err
+
+
+def test_default_clear_refuses_a_symlinked_cache_root(tmp_path, monkeypatch):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    saved = outside / "saved"
+    saved.touch()
+    cache = tmp_path / "cache"
+    cache.symlink_to(outside, target_is_directory=True)
+    monkeypatch.setattr("chroot_distro.commands.clear_cache.BASE_CACHE_DIR", str(cache))
+
+    with pytest.raises(SystemExit, match="1"):
+        command_clear_cache(SimpleNamespace(build_cache=False))
+    assert saved.is_file()
+
+
+def test_default_clear_checks_mountinfo_when_fdinfo_has_no_mount_id(tmp_path, monkeypatch, capsys):
+    import errno
+
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    mounted = cache / "mount"
+    mounted.mkdir()
+    (mounted / "kept").touch()
+    (cache / "ordinary").touch()
+    monkeypatch.setattr("chroot_distro.commands.clear_cache.BASE_CACHE_DIR", str(cache))
+    monkeypatch.setattr("chroot_distro.commands.clear_cache.read_mountinfo", lambda: {
+        1: SimpleNamespace(target="/"),
+        2: SimpleNamespace(target=str(mounted)),
+    })
+
+    def no_mount_id(_):
+        raise OSError(errno.ENOTSUP, "no mount ID")
+
+    monkeypatch.setattr("chroot_distro.dirfd._mount_id", no_mount_id)
+    with pytest.raises(SystemExit, match="1"):
+        command_clear_cache(SimpleNamespace(build_cache=False))
+    assert (mounted / "kept").is_file()
+    assert not (cache / "ordinary").exists()
+    assert "mount point" in capsys.readouterr().err

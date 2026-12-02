@@ -346,7 +346,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
     "clear-cache": {
         "usage": "clear-cache [OPTIONS]",
         "aliases": ("clear", "cl"),
-        "summary": ("Remove all files from downloads cache (e.g. Docker image layers)."),
+        "summary": ("Remove cached downloads and build data. Refuses while another command is using the cache."),
         "options": [
             ("-h, --help", "Show this help."),
             (
@@ -903,8 +903,8 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
             "  D  a file or directory was deleted"
             "\n\n"
             "Pseudo-filesystem mount points (/dev, /proc, /sys, /run, /tmp) "
-            "are excluded. Available only for containers installed from an "
-            "image whose layers are still present in the cache."
+            "are excluded. The first comparison needs the image layers "
+            "in the cache and records a baseline for later comparisons."
         ),
         "options": [
             ("-h, --help", "Show this help."),

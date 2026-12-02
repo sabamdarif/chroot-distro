@@ -87,6 +87,12 @@ LOCKS_DIR = os.path.join(RUNTIME_DIR, "locks")
 LAYER_CACHE_DIR = os.path.join(BASE_CACHE_DIR, "oci_layers")
 MANIFEST_CACHE_DIR = os.path.join(BASE_CACHE_DIR, "oci_manifests")
 
+
+def cache_anchor(cache_dir: str) -> str:
+    """Return the platform directory above the fixed cache components."""
+    return TERMUX_PREFIX if IS_TERMUX else (os.path.dirname(cache_dir) or ".")
+
+
 DEFAULT_PRIMARY_NS = "8.8.8.8"
 DEFAULT_SECONDARY_NS = "8.8.4.4"
 

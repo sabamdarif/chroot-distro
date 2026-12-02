@@ -124,6 +124,7 @@ def test_url_response_is_spooled(spool, monkeypatch):
 
     class _Resp(io.BytesIO):
         headers = {"Content-Length": str(len(body))}
+        status = 200
 
         def __enter__(self):
             return self
@@ -133,10 +134,11 @@ def test_url_response_is_spooled(spool, monkeypatch):
             return False
 
     class _Opener:
-        def open(self, _url):
+        def open(self, _url, *, timeout):
             return _Resp(body)
 
-    monkeypatch.setattr(copy_step, "http_opener", lambda *_a, **_k: _Opener())
+    monkeypatch.setattr("chroot_distro.helpers.download.http_opener", lambda *_a, **_k: _Opener())
+    monkeypatch.setenv("CD_DOWNLOAD_MAX_RETRIES", "0")
 
     file_map = {}
     copy_step._copy_url("https://example.invalid/blob.bin", "/opt/blob.bin", file_map, 0, 0, None, spool)
@@ -202,10 +204,11 @@ def _add_url(spool, monkeypatch, resp_factory):
     """Run one ADD <url> against a response *resp_factory* makes."""
 
     class _Opener:
-        def open(self, _url):
+        def open(self, _url, *, timeout):
             return resp_factory()
 
-    monkeypatch.setattr(copy_step, "http_opener", lambda *_a, **_k: _Opener())
+    monkeypatch.setattr("chroot_distro.helpers.download.http_opener", lambda *_a, **_k: _Opener())
+    monkeypatch.setenv("CD_DOWNLOAD_MAX_RETRIES", "0")
     file_map = {}
     copy_step._copy_url("https://example.invalid/blob.bin", "/opt/blob.bin", file_map, 0, 0, None, spool)
     return file_map
@@ -215,6 +218,7 @@ class _Resp(io.BytesIO):
     """A response body with headers, entered and exited like urllib's."""
 
     headers: dict = {}
+    status = 200
 
     def __enter__(self):
         return self
@@ -240,32 +244,21 @@ def test_a_body_cut_mid_chunk_is_a_build_error(spool, monkeypatch):
         def read(self, *_a):
             raise http.client.IncompleteRead(b"partial", 900)
 
-    with pytest.raises(BuildError, match="IncompleteRead"):
+    with pytest.raises(BuildError, match="invalid or incomplete HTTP response"):
         _add_url(spool, monkeypatch, lambda: _Cut(b""))
 
 
-def test_a_length_the_remote_wrote_by_hand_is_treated_as_absent(spool, monkeypatch):
-    # int() on a header the remote chose is a ValueError nothing here catches,
-    # and http.client's own answer to one it cannot parse is to read on.
-    class _Nonsense(_Resp):
-        headers = {"Content-Length": "not a number"}
+@pytest.mark.parametrize(("declared", "message"), [
+    ("not a number", "invalid Content-Length"),
+    ("4", "exceeded its expected length"),
+])
+def test_invalid_body_framing_is_rejected(spool, monkeypatch, declared, message):
+    class _Invalid(_Resp):
+        headers = {"Content-Length": declared}
 
-    file_map = _add_url(spool, monkeypatch, lambda: _Nonsense(b"payload"))
-
-    with open(file_map["opt/blob.bin"]["src"], "rb") as fh:
-        assert fh.read() == b"payload"
-
-
-def test_a_body_past_its_declared_length_is_kept_whole(spool, monkeypatch):
-    # The check is short-of-declared only: more bytes than announced is the
-    # remote disagreeing with itself, not a download this program cut off.
-    class _Long(_Resp):
-        headers = {"Content-Length": "4"}
-
-    file_map = _add_url(spool, monkeypatch, lambda: _Long(b"payload"))
-
-    with open(file_map["opt/blob.bin"]["src"], "rb") as fh:
-        assert fh.read() == b"payload"
+    with pytest.raises(BuildError, match=message):
+        _add_url(spool, monkeypatch, lambda: _Invalid(b"payload"))
+    assert not list(os.scandir(spool.path))
 
 
 # ── a source ADD would have to clone ──────────────────────────────────────────

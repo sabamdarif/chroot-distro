@@ -1231,9 +1231,13 @@ def _unlink_reporting(
     force: bool,
     on_error: _OnError | None,
     on_remove: _OnEntry | None,
+    info: os.stat_result,
+    on_unlink: Callable[[str, os.stat_result], None] | None,
 ) -> bool:
     """Unlink one non-directory, reporting through the walk's callbacks."""
     try:
+        if on_unlink is not None and not _same_entry_at(dir_fd, name, info):
+            raise OSError(errno.ESTALE, "entry changed during removal", name)
         _unlink_at(dir_fd, name, False, force)
     except FileNotFoundError:
         return True
@@ -1242,6 +1246,8 @@ def _unlink_reporting(
         return False
     if on_remove is not None:
         on_remove(rel)
+    if on_unlink is not None:
+        on_unlink(rel, info)
     return True
 
 
@@ -1254,6 +1260,7 @@ def rmtree_at(
     check_mount: Callable[[int], None] | None = None,
     on_error: _OnError | None = None,
     on_remove: _OnEntry | None = None,
+    on_unlink: Callable[[str, os.stat_result], None] | None = None,
 ) -> bool:
     """Remove *name* under dir_fd, descending without following symlinks.
 
@@ -1275,6 +1282,7 @@ def rmtree_at(
     not all go is not rmdir'ed: the ENOTEMPTY that would follow says nothing the
     failure below it has not already said.
 
+    on_unlink receives the stat of each successfully unlinked non-directory.
     A caller with its own mount guard can supply check_mount to check each pinned
     entry before unlinking it or descending into it.
 
@@ -1334,7 +1342,7 @@ def rmtree_at(
         return False
 
     if not stat.S_ISDIR(st.st_mode):
-        return _unlink_reporting(dir_fd, name, "", force, on_error, on_remove)
+        return _unlink_reporting(dir_fd, name, "", force, on_error, on_remove, st, on_unlink)
 
     try:
         root_fd = checked_open(dir_fd, name, st)
@@ -1400,7 +1408,7 @@ def rmtree_at(
                 continue
 
             if not stat.S_ISDIR(child_st.st_mode):
-                if not _unlink_reporting(fd, child, child_rel, force, on_error, on_remove):
+                if not _unlink_reporting(fd, child, child_rel, force, on_error, on_remove, child_st, on_unlink):
                     frame[5] = False
                 continue
 

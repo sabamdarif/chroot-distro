@@ -31,25 +31,31 @@ half a file by definition.
 """
 
 import contextlib
+import errno
 import gzip
 import hashlib
 import json
 import logging
 import os
 import re
+import stat
 import tempfile
 import typing
 import zlib
 
 from chroot_distro import dirfd
 from chroot_distro.arch import Platform
-from chroot_distro.atomic import _state_location, atomic_write
-from chroot_distro.constants import LAYER_CACHE_DIR, MANIFEST_CACHE_DIR
-from chroot_distro.helpers.docker.media import normalized_variant
+from chroot_distro.atomic import _open_dest_dir, _state_location, atomic_write
+from chroot_distro.constants import BASE_CACHE_DIR, LAYER_CACHE_DIR, MANIFEST_CACHE_DIR, cache_anchor
+from chroot_distro.helpers.docker.media import manifest_layers, normalized_variant, read_descriptor
 from chroot_distro.helpers.docker.refs import canonical_ref
+from chroot_distro.helpers.download import MAX_METADATA_BYTES
+from chroot_distro.paths import _open_storage_dir
+from chroot_distro.syscalls.mount import fd_path
 
 log = logging.getLogger(__name__)
 
+_MANIFEST_RECORD_LIMIT = 7 * MAX_METADATA_BYTES
 _DIGEST_RE = re.compile(r"^[A-Za-z0-9]+(?:[+_.\-][A-Za-z0-9]+)*:[A-Fa-f0-9]+$")
 
 
@@ -60,7 +66,7 @@ def is_valid_digest(digest: object) -> bool:
     document wants: the build cache index refuses an entry whose layer digest is
     not one, rather than letting it reach a filename.
     """
-    return isinstance(digest, str) and bool(_DIGEST_RE.match(digest))
+    return isinstance(digest, str) and bool(_DIGEST_RE.fullmatch(digest))
 
 
 def validate_digest(digest: str) -> str:
@@ -76,8 +82,21 @@ def layer_cache_path(digest: str) -> str:
     return os.path.join(LAYER_CACHE_DIR, digest.replace(":", "_"))
 
 
-def open_blob_parent(path: str) -> int:
+def open_cache_directory(path: str, cache_dir: str, *, create: bool = False) -> int:
+    """Pin cache components below the configured platform anchor."""
+    anchor = cache_anchor(cache_dir)
+    real_anchor = os.path.realpath(anchor)
+    return _open_storage_dir(os.path.join(real_anchor, os.path.relpath(path, anchor)), real_anchor, create=create)
+
+
+def open_blob_parent(path: str, *, create: bool = False) -> int:
     """Open the cache blob's parent without following fixed state-directory names."""
+    if path.startswith(BASE_CACHE_DIR.rstrip(os.sep) + os.sep):
+        return open_cache_directory(os.path.dirname(path), BASE_CACHE_DIR, create=create)
+    if create:
+        opened = _open_dest_dir(path)
+        if opened is not None:
+            return opened
     root, parts = _state_location(path)
     if root is None:
         return dirfd.opendir(os.path.dirname(path) or ".")
@@ -88,34 +107,56 @@ def open_blob_parent(path: str) -> int:
         os.close(fd)
 
 
+def has_blob_file(path: str) -> bool:
+    """Check for a candidate without reading it or following cache symlinks."""
+    try:
+        parent = open_blob_parent(path)
+        try:
+            return stat.S_ISREG(dirfd.lstat_at(parent, os.path.basename(path)).st_mode)
+        finally:
+            os.close(parent)
+    except OSError:
+        return False
+
+
+class CachedBlobError(RuntimeError):
+    """A cached blob is missing or cannot be verified."""
+
+
 def snapshot_blob(
     parent_fd: int,
     name: str,
     digest: str,
     size: int | None,
-    out: typing.BinaryIO,
+    out: typing.BinaryIO | None,
     *,
     diff_id: str | None = None,
 ) -> None:
     """Copy and verify the same private bytes a caller will consume."""
-    fd, info = dirfd.open_regular_at(parent_fd, name, os.O_RDONLY)
+    try:
+        fd, info = dirfd.open_regular_at(parent_fd, name, os.O_RDONLY)
+    except OSError as exc:
+        raise CachedBlobError(f"Cannot open cached blob {digest}: {exc.strerror or exc}") from exc
     copied = 0
     expected_size = info.st_size if size is None else size
     compressed = hashlib.sha256()
     with os.fdopen(fd, "rb") as source:
         if info.st_size != expected_size:
-            raise RuntimeError(f"Cached blob size mismatch for {digest}.")
+            raise CachedBlobError(f"Cached blob size mismatch for {digest}.")
         while chunk := source.read(min(1 << 18, expected_size - copied + 1)):
             copied += len(chunk)
             if copied > expected_size:
                 break
             compressed.update(chunk)
-            out.write(chunk)
+            if out is not None:
+                out.write(chunk)
     if copied != expected_size:
-        raise RuntimeError(f"Cached blob size mismatch for {digest}.")
+        raise CachedBlobError(f"Cached blob size mismatch for {digest}.")
     if "sha256:" + compressed.hexdigest() != digest.lower():
-        raise RuntimeError(f"Cached blob digest mismatch for {digest}.")
+        raise CachedBlobError(f"Cached blob digest mismatch for {digest}.")
 
+    if out is None:
+        return
     out.seek(0)
     if diff_id is not None:
         if out.read(2) != b"\x1f\x8b":
@@ -138,12 +179,19 @@ def verified_blob(
     path: str, digest: str, size: int | None, *, diff_id: str | None = None
 ) -> typing.Iterator[typing.BinaryIO]:
     """Read a verified blob from a private snapshot rather than its mutable cache inode."""
-    with tempfile.TemporaryFile() as blob:
+    try:
         parent_fd = open_blob_parent(path)
+    except OSError as exc:
+        raise CachedBlobError(f"Cannot open layer cache for {digest}: {exc.strerror or exc}") from exc
+    with contextlib.ExitStack() as resources:
+        resources.callback(os.close, parent_fd)
         try:
-            snapshot_blob(parent_fd, os.path.basename(path), digest, size, blob, diff_id=diff_id)
-        finally:
-            os.close(parent_fd)
+            blob = resources.enter_context(tempfile.TemporaryFile(dir=fd_path(parent_fd)))
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.ENOENT, errno.EPERM, errno.EROFS):
+                raise
+            blob = resources.enter_context(tempfile.TemporaryFile())
+        snapshot_blob(parent_fd, os.path.basename(path), digest, size, blob, diff_id=diff_id)
         yield blob
 
 
@@ -175,7 +223,7 @@ def save_manifest_cache(
     manifest: dict,
     repo: str,
     image_config: dict,
-) -> None:
+) -> str:
     """Persist a manifest + image-config pair under the canonical cache key."""
     payload = {
         "manifest": manifest,
@@ -183,8 +231,16 @@ def save_manifest_cache(
         "image_config": image_config,
         "platform": platform.format(),
     }
-    with atomic_write(manifest_cache_path(image_ref, platform)) as fh:
-        json.dump(payload, fh)
+    path = manifest_cache_path(image_ref, platform)
+    data = json.dumps(payload, separators=(",", ":")).encode("ascii")
+    digest = "sha256:" + hashlib.sha256(data).hexdigest()
+    parent = open_blob_parent(path, create=True)
+    try:
+        with atomic_write(os.path.basename(path), binary_mode=True, dir_fd=parent, replacement_digest=digest) as fh:
+            fh.write(data)
+    finally:
+        os.close(parent)
+    return path
 
 
 def load_manifest_cache(
@@ -205,16 +261,26 @@ def load_manifest_cache(
     )
     for path, check_recorded in candidates:
         try:
-            with open(path) as fh:
-                data = json.load(fh)
+            parent = open_blob_parent(path)
+            try:
+                data = _read_manifest_record(parent, os.path.basename(path))
+            finally:
+                os.close(parent)
+            if not isinstance(data, dict):
+                continue
             manifest, repo = data["manifest"], data["repo"]
+            if not isinstance(repo, str) or not repo:
+                continue
+            manifest_layers(manifest, size_optional=True)
+            if "config" in manifest:
+                read_descriptor(manifest["config"], "Cached image config")
             image_config = data.get("image_config")
             if image_config is None:
                 image_config = {}
-        except (OSError, json.JSONDecodeError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, RuntimeError, RecursionError):
             continue
         recorded = data.get("platform")
-        if check_recorded and isinstance(recorded, str) and recorded != platform.format():
+        if check_recorded and "platform" in data and recorded != platform.format():
             log.debug("Ignoring %s: it records platform %s, not %s", path, recorded, platform)
             continue
         if not _config_is_for(image_config, platform):
@@ -231,7 +297,9 @@ def _config_is_for(image_config: typing.Any, platform: Platform) -> bool:
     `architecture` and rarely a `variant`. Older pulls could cache an empty
     config after a failed fetch. Only a conflicting declared field is a mismatch.
     """
-    if not isinstance(image_config, dict):
+    if not isinstance(image_config, dict) or (
+        image_config.get("config") is not None and not isinstance(image_config["config"], dict)
+    ):
         return False
     declared = {
         "os": platform.os,
@@ -290,14 +358,18 @@ def referenced_blob_digests() -> tuple[set[str], list[str]]:
     return digests, unreadable
 
 
-def read_blob_references(parent_fd: int, name: str, *, allow_empty: bool = False) -> set[str]:
-    """Read all OCI blob references from a pinned manifest record."""
+def _read_manifest_record(parent_fd: int, name: str) -> object:
     fd, _ = dirfd.open_regular_at(parent_fd, name, os.O_RDONLY)
     with os.fdopen(fd, "rb") as stream:
-        raw = stream.read((1 << 24) + 1)
-    if len(raw) > 1 << 24:
+        raw = stream.read(_MANIFEST_RECORD_LIMIT + 1)
+    if len(raw) > _MANIFEST_RECORD_LIMIT:
         raise ValueError("Image manifest record is too large.")
-    data = json.loads(raw)
+    return json.loads(raw)
+
+
+def read_blob_references(parent_fd: int, name: str, *, allow_empty: bool = False) -> set[str]:
+    """Read all OCI blob references from a pinned manifest record."""
+    data = _read_manifest_record(parent_fd, name)
     manifest = data.get("manifest") if isinstance(data, dict) else None
     if allow_empty and manifest == {}:
         return set()
@@ -316,5 +388,16 @@ def read_blob_references(parent_fd: int, name: str, *, allow_empty: bool = False
 
 
 def all_layers_cached(layers: list) -> bool:
-    """Return True iff every layer's blob file is already on disk."""
-    return all(os.path.isfile(layer_cache_path(layer["digest"])) for layer in layers)
+    """Return True iff every layer's bytes match its descriptor."""
+    for layer in layers:
+        digest = layer["digest"]
+        path = layer_cache_path(digest)
+        try:
+            parent = open_blob_parent(path)
+            try:
+                snapshot_blob(parent, os.path.basename(path), digest, layer.get("size"), None)
+            finally:
+                os.close(parent)
+        except (OSError, CachedBlobError):
+            return False
+    return True

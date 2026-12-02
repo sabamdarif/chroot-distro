@@ -23,24 +23,11 @@ digest, so a plaintext hop would let whoever sits on it choose what is installed
 Archive download diagnostics use the original endpoint and structured failure
 details. URLs sent in requests and text supplied by servers can contain credentials.
 
-Segmentation is earned, never assumed: HEAD first, a `Range: bytes=0-0` GET when HEAD
-is silent about ranges or answers 405, and segments only when Range works *and* the
-length is known. `MIN_SEGMENT_BYTES` keeps a small file whole, and a split that yields
-one segment raises `_FallbackToSingleError`. Every incompatibility falls back to a
-single connection rather than failing the download. Range requests always send
-`Accept-Encoding: identity`, because a compressed body makes byte offsets meaningless.
-
-An interrupted download resumes: `.chunkN.tmp` files plus a `.chunks.json` split that
-is only reused when it matches the probed length, each segment restarting at its own
-file size and reconnecting on its own up to `_MAX_RECONNECTIONS`. Both paths publish
-through `atomic_replace`, so a partial body never appears under the destination name.
-
-Ctrl+C is the subtle part. `_LiveResponses.close_all` shuts the socket down instead of
-closing the response, because `HTTPResponse.close()` from a signal handler deadlocks
-against the buffer lock a worker blocked in `read()` holds at the C level. Every retry
-loop also re-checks the abort event before opening a connection: a force-closed socket
-surfaces as a retryable OSError, and the loop would otherwise reconnect straight past
-the interrupt.
+Ranges require exact response framing. URL ranges also require a strong
+validator for the same resource. Verified registry blobs can use their expected
+digest instead. Segments resume within one attempt on anonymous files. On fallback
+or cancellation every worker exits before its files and cache locks are released.
+Socket shutdown wakes blocked readers without taking the buffer lock held by read().
 """
 
 import contextlib
@@ -49,15 +36,13 @@ import email.utils
 import functools
 import hashlib
 import http.client
-import json
 import logging
 import math
 import os
 import re
-import shutil
-import signal
 import socket
 import ssl
+import tempfile
 import threading
 import time
 import typing
@@ -66,25 +51,23 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.client import HTTPResponse
 
-from chroot_distro.atomic import atomic_replace
+from chroot_distro.atomic import atomic_write
 from chroot_distro.constants import (
     MIN_SEGMENT_BYTES,
     PROGRAM_NAME,
     PROGRAM_VERSION,
 )
-from chroot_distro.message import log_info, quote_path, warn
+from chroot_distro.message import log_info, quote_path
 from chroot_distro.progress import (
-    REDRAW_THRESHOLD_BYTES,
     AggregateByteProgress,
     clear_bar,
     draw_bytes_bar,
-    fmt_size,
     loading_line,
 )
-from chroot_distro.rate_limit import TokenBucket
+from chroot_distro.rate_limit import TokenBucket, _Abort
 
 log = logging.getLogger(__name__)
 
@@ -537,8 +520,7 @@ def is_retryable_http_error(exc: BaseException) -> bool:
     if isinstance(exc, RedirectRefused):
         # The server's answer, and it will be the same one next time.
         return False
-    if isinstance(exc, InvalidRequest):
-        # The request never left: nothing about it changes on a repeat.
+    if isinstance(exc, (InvalidRequest, InvalidBody)):
         return False
     return isinstance(exc, (OSError, ssl.SSLError, http.client.HTTPException))
 
@@ -549,7 +531,7 @@ def retry_http(
     what: str,
     max_retries: int = 5,
     retry_delay: float = 5,
-    abort_event: "threading.Event | None" = None,
+    abort_event: "_Abort | None" = None,
 ) -> typing.Any:
     """Run *operation* (a zero-arg callable performing one HTTP request),
     retrying transient failures with a delay and a logged notice.
@@ -599,243 +581,176 @@ def retry_http(
     return None
 
 
-_READ_CHUNK = 262144  # 256 KiB
-_SOCKET_TIMEOUT = 30  # seconds, so a stalled read() cannot pin a thread forever
+_READ_CHUNK = 262144
+_SOCKET_TIMEOUT = 30
+_MAX_BODY_LENGTH = (1 << 63) - 1
+_CONTENT_RANGE = re.compile(r"bytes ([0-9]+)-([0-9]+)/([0-9]+)", re.IGNORECASE)
+_STRONG_ETAG = re.compile(r'"[!#-~\x80-\xff]*"')
 
-# Outer reconnection cap for one chunk; each reconnection attempt itself
-# retries up to _max_retries times internally.
-_MAX_RECONNECTIONS = 10
+
+class InvalidBody(http.client.HTTPException):
+    """An HTTP response with unsupported or contradictory body framing."""
 
 
 def _ua_headers() -> dict[str, str]:
     return {"User-Agent": f"{PROGRAM_NAME}/{PROGRAM_VERSION}"}
 
 
-def _is_retryable(exc: BaseException) -> bool:
-    """Return True for transient server or connection failures."""
-    return is_retryable_http_error(exc)
+@dataclass
+class _SegmentAbort:
+    local: threading.Event
+    parent: _Abort | None
 
-
-def _get_max_retries() -> int:
-    """Return the configured max retry count (reads once per call)."""
-    from chroot_distro.constants import download_max_retries
-
-    return download_max_retries()
-
-
-def _get_retry_delays(max_retries: int) -> tuple[float, ...]:
-    """Generate exponential backoff delays for *max_retries* attempts."""
-    return tuple(min(2**i, 30) for i in range(max_retries))
+    def is_set(self) -> bool:
+        return self.local.is_set() or (self.parent is not None and self.parent.is_set())
 
 
 @dataclass(frozen=True)
 class _ProbeResult:
-    """Result of probing a URL for Range support.
-
-    *content_length* is 0 when the server did not report one, *final_url* is
-    the URL after redirects.
-    """
-
     content_length: int
     final_url: str
     range_ok: bool
+    etag: str | None = None
 
 
 @dataclass(frozen=True)
 class _Segment:
-    """One byte-range slice of a segmented download, *start* and *end* inclusive."""
-
-    index: int
     start: int
     end: int
-    tmp_path: str
 
 
 class _RangeNotSupportedError(Exception):
-    """Server responded 200 instead of 206 to a Range request."""
+    """The server did not honor the requested range or representation."""
 
 
 class _FallbackToSingleError(Exception):
-    """Signal to retry the whole download as a single connection."""
+    """A ranged transfer could not be completed."""
 
 
-def _range_probe(
-    url: str,
-    headers: dict[str, str],
-    open_fn: "Callable[..., HTTPResponse] | None" = None,
-) -> "_ProbeResult | None":
-    """Lightweight GET Range:bytes=0-0 probe to test actual Range support.
-
-    Returns a ``_ProbeResult`` or *None* on network error.
-    """
-    if open_fn is None:
-        open_fn = functools.partial(urllib.request.urlopen, timeout=_SOCKET_TIMEOUT)
+def _header_length(value: str) -> int:
     try:
-        range_headers = {**headers, "Range": "bytes=0-0", "Accept-Encoding": "identity"}
-        range_req = new_request(url, headers=range_headers)
-        with open_fn(range_req) as resp:
-            resp.read(1)
-            if resp.status == 206:
-                cr = resp.headers.get("Content-Range", "")
-                total = 0
-                if "/" in cr:
-                    with contextlib.suppress(ValueError, IndexError):
-                        total = int(cr.rsplit("/", 1)[1])
-                return _ProbeResult(
-                    content_length=total,
-                    final_url=resp.url,
-                    range_ok=True,
-                )
-            return _ProbeResult(
-                content_length=declared_length(resp),
-                final_url=resp.url,
-                range_ok=False,
-            )
-    except (OSError, urllib.error.URLError):
+        if not value.isascii() or not value.isdecimal():
+            raise ValueError
+        length = int(value)
+        if length <= _MAX_BODY_LENGTH:
+            return length
+    except ValueError:
+        pass
+    raise InvalidBody("invalid Content-Length.")
+
+
+def _body_length(resp) -> int | None:
+    get_all = getattr(resp.headers, "get_all", None)
+    lengths = get_all("Content-Length", []) if get_all is not None else []
+    encodings = get_all("Transfer-Encoding", []) if get_all is not None else []
+    length = resp.headers.get("Content-Length", None)
+    transfer = resp.headers.get("Transfer-Encoding", None)
+    if len(lengths) > 1 or len(encodings) > 1 or (
+        transfer is not None and (length is not None or transfer.strip().lower() != "chunked")
+    ):
+        raise InvalidBody("ambiguous HTTP body length.")
+    return _header_length(length.strip()) if length is not None else None
+
+
+def _strong_etag(resp) -> str | None:
+    value = _single_header(resp, "ETag").strip()
+    return value if _STRONG_ETAG.fullmatch(value) else None
+
+
+def _content_range(resp) -> tuple[int, int, int] | None:
+    match = _CONTENT_RANGE.fullmatch(_single_header(resp, "Content-Range").strip())
+    if match is None:
         return None
+    try:
+        first, last, total = (_header_length(value) for value in match.groups())
+    except InvalidBody:
+        return None
+    return (first, last, total) if first <= last < total else None
+
+
+def _range_probe(url: str, headers: dict[str, str], open_fn) -> _ProbeResult | None:
+    request = new_request(url, headers={**headers, "Range": "bytes=0-0", "Accept-Encoding": "identity"})
+    with open_fn(request) as resp:
+        if resp.status != 206:
+            return _ProbeResult(declared_length(resp), resp.url, False)
+        interval = _content_range(resp)
+        if interval is None or interval[:2] != (0, 0) or not _identity_encoding(resp):
+            return None
+        if _body_length(resp) not in (None, 1) or len(resp.read(2)) != 1:
+            return None
+        return _ProbeResult(interval[2], resp.url, True, _strong_etag(resp))
 
 
 def _probe_url(
     url: str,
     headers: dict[str, str],
-    open_fn: "Callable[..., HTTPResponse] | None" = None,
-) -> "_ProbeResult | None":
-    """Discover file size and Range support for *url*.
-
-    Strategy (two-stage):
-
-    1. **HEAD**, fast and with no body. If the response contains
-       ``Accept-Ranges: bytes`` we're done.
-    2. **GET Range: bytes=0-0**, sent when HEAD succeeds but omits
-       ``Accept-Ranges`` (common on CDNs), *or* when HEAD returns 405.
-       A 206 reply proves Range support; a 200 reply means no support.
-
-    *open_fn* defaults to ``urllib.request.urlopen`` but can be replaced
-    (e.g. with ``auth_opener().open``) for authenticated registries.
-
-    Returns *None* on any network error so the caller can fall back.
-    """
+    open_fn: Callable[..., contextlib.AbstractContextManager[HTTPResponse]] | None = None,
+) -> _ProbeResult | None:
+    """Use HEAD or a one-byte GET to discover the size, range support and validator."""
     if open_fn is None:
         open_fn = functools.partial(urllib.request.urlopen, timeout=_SOCKET_TIMEOUT)
-
-    need_range_probe = False
     try:
-        head_req = new_request(url, headers=headers, method="HEAD")
-        with open_fn(head_req) as resp:
-            content_length = declared_length(resp)
-            accept_ranges = (resp.headers.get("Accept-Ranges", "")).lower()
-            final_url = resp.url
-            if accept_ranges == "bytes":
-                return _ProbeResult(
-                    content_length=content_length,
-                    final_url=final_url,
-                    range_ok=True,
-                )
-            if accept_ranges == "none":
-                return _ProbeResult(
-                    content_length=content_length,
-                    final_url=final_url,
-                    range_ok=False,
-                )
-            need_range_probe = content_length > 0
-            if not need_range_probe:
-                return _ProbeResult(
-                    content_length=content_length,
-                    final_url=final_url,
-                    range_ok=False,
-                )
+        request = new_request(url, headers={**headers, "Accept-Encoding": "identity"}, method="HEAD")
+        with open_fn(request) as resp:
+            size = declared_length(resp)
+            ranges = resp.headers.get("Accept-Ranges", "").strip().lower()
+            if not size or ranges in ("bytes", "none"):
+                return _ProbeResult(size, resp.url, ranges == "bytes" and _identity_encoding(resp), _strong_etag(resp))
     except urllib.error.HTTPError as exc:
+        exc.close()
         if exc.code != 405:
             return None
-        need_range_probe = True
-    except (OSError, urllib.error.URLError):
+    except (RedirectRefused, InvalidRequest):
+        raise
+    except NETWORK_ERRORS:
         return None
-
-    if need_range_probe:
-        return _range_probe(url, headers, open_fn)
-
-    return None  # pragma: no cover
-
-
-def _probe_server(url: str, headers: dict[str, str], insecure: bool = False) -> "_ProbeResult | None":
-    """Send HEAD (or fallback GET Range:0-0) to discover size + Range support.
-
-    Returns *None* on any network error so the caller can fall back silently.
-    """
-    op = http_opener(insecure=insecure)
-    open_fn = functools.partial(op.open, timeout=_SOCKET_TIMEOUT)
-    return _probe_url(url, headers, open_fn=open_fn)
-
-
-def _compute_segments(total: int, n: int, dest: str) -> list[_Segment]:
-    """Split *total* bytes into up to *n* non-overlapping segments.
-
-    Enforces ``MIN_SEGMENT_BYTES``, so the actual segment count may be less
-    than *n* for small files.
-    """
-    n = min(n, max(1, total // MIN_SEGMENT_BYTES))
-    n = max(1, n)
-    chunk_size = total // n
-    segments: list[_Segment] = []
-    for i in range(n):
-        start = i * chunk_size
-        end = total - 1 if i == n - 1 else (i + 1) * chunk_size - 1
-        segments.append(
-            _Segment(
-                index=i,
-                start=start,
-                end=end,
-                tmp_path=f"{dest}.chunk{i}.tmp",
-            )
-        )
-    return segments
-
-
-def _interruptible_sleep(seconds: float, abort_event: threading.Event) -> None:
-    """Sleep for *seconds* but wake up early if *abort_event* is set."""
-    remaining = seconds
-    while remaining > 0:
-        if abort_event.is_set():
-            raise KeyboardInterrupt
-        step = min(remaining, 0.5)
-        time.sleep(step)
-        remaining -= step
-
-
-def _response_socket(resp) -> "socket.socket | None":
-    """Return the underlying socket of an ``http.client.HTTPResponse``.
-
-    ``resp.fp`` is a BufferedReader over ``socket.SocketIO``; the SocketIO
-    keeps the real socket in ``_sock``. Returns None when the response is
-    already closed or the private layout is unavailable.
-    """
     try:
-        fp = resp.fp
-        if fp is None:
-            return None
-        raw = getattr(fp, "raw", None)
-        sock = getattr(raw, "_sock", None)
-        return sock if isinstance(sock, socket.socket) else None
-    except (AttributeError, ValueError):
+        return _range_probe(url, headers, open_fn)
+    except (RedirectRefused, InvalidRequest):
+        raise
+    except NETWORK_ERRORS as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
         return None
+
+
+def _probe_server(url: str, headers: dict[str, str], insecure: bool = False) -> _ProbeResult | None:
+    return _probe_url(url, headers, functools.partial(http_opener(insecure=insecure).open, timeout=_SOCKET_TIMEOUT))
+
+
+def _compute_segments(total: int, connections: int) -> list[_Segment]:
+    count = min(connections, max(1, total // MIN_SEGMENT_BYTES))
+    width = total // count
+    return [_Segment(i * width, (i + 1) * width - 1 if i + 1 < count else total - 1) for i in range(count)]
+
+
+def _interruptible_sleep(seconds: float, abort_event: _Abort) -> None:
+    end = time.monotonic() + seconds
+    while (remaining := end - time.monotonic()) > 0:
+        _check_abort(abort_event)
+        time.sleep(min(remaining, 0.1))
+    _check_abort(abort_event)
+
+
+def _check_abort(abort_event: _Abort | None) -> None:
+    if abort_event is not None and abort_event.is_set():
+        raise KeyboardInterrupt
+
+
+def _response_socket(resp) -> socket.socket | None:
+    """Find urllib's socket without taking the buffered reader's lock."""
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    return sock if isinstance(sock, socket.socket) else None
 
 
 @dataclass
 class _LiveResponses:
-    """Lock-guarded registry of in-flight responses so an aborting thread can
-    force-close a socket that a worker is blocked reading from.
+    """Track responses whose owning worker may be blocked in a read."""
 
-    ``close_all()`` must be safe to call from a SIGINT handler on the main
-    thread while worker threads sit inside ``resp.read()``. Calling
-    ``resp.close()`` there deadlocks: HTTPResponse.close() closes its
-    BufferedReader, which needs the same internal buffer lock the blocked
-    reader thread is holding, uninterruptibly, at the C level. Instead we
-    ``shutdown(2)`` the underlying socket, which takes no Python-level lock
-    and makes the blocked ``recv()`` return immediately.
-    """
-
-    lock: threading.Lock
-    responses: set
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    responses: set = field(default_factory=set)
 
     def add(self, resp) -> None:
         with self.lock:
@@ -845,403 +760,266 @@ class _LiveResponses:
         with self.lock:
             self.responses.discard(resp)
 
+    @contextlib.contextmanager
+    def track(self, resp):
+        self.add(resp)
+        try:
+            yield resp
+        finally:
+            self.discard(resp)
+
     def close_all(self) -> None:
         with self.lock:
-            for resp in list(self.responses):
-                sock = _response_socket(resp)
-                if sock is not None:
-                    with contextlib.suppress(Exception):
-                        sock.shutdown(socket.SHUT_RDWR)
-                else:
-                    # No live socket to shut down: close() cannot block.
-                    with contextlib.suppress(Exception):
-                        resp.close()
+            responses = tuple(self.responses)
             self.responses.clear()
+        for resp in responses:
+            sock = _response_socket(resp)
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+
+
+def _identity_encoding(resp: HTTPResponse) -> bool:
+    return _single_header(resp, "Content-Encoding", "identity").strip().lower() == "identity"
+
+
+def _single_header(resp: HTTPResponse, name: str, default: str = "") -> str:
+    get_all = getattr(resp.headers, "get_all", None)
+    if get_all is not None and len(get_all(name, [])) > 1:
+        return ""
+    return resp.headers.get(name, default)
+
+
+def _copy_body(
+    resp,
+    write: Callable[[bytes], object],
+    length: int | None,
+    *,
+    bucket: TokenBucket | None,
+    abort_event: _Abort | None,
+) -> int:
+    received = 0
+    chunk_size = _READ_CHUNK if bucket is None else min(_READ_CHUNK, max(1, bucket.rate))
+    while True:
+        _check_abort(abort_event)
+        limit = chunk_size if length is None else min(chunk_size, length - received + 1)
+        chunk = resp.read(limit)
+        _check_abort(abort_event)
+        if not chunk:
+            break
+        received += len(chunk)
+        if length is not None and received > length:
+            raise InvalidBody("the response exceeded its expected length.")
+        if bucket is not None:
+            bucket.consume(len(chunk), abort_event=abort_event)
+        write(chunk)
+    if length is not None:
+        require_complete_body(received, length)
+    return received
 
 
 def _download_segment(
-    seg: _Segment,
-    url: str,
-    ua_headers: dict[str, str],
-    aggregate: "AggregateByteProgress | None",
-    abort_event: threading.Event,
-    bucket: "TokenBucket | None" = None,
-    live_responses: "_LiveResponses | None" = None,
-    insecure: bool = False,
-    opener_factory: typing.Callable[[], urllib.request.OpenerDirector] | None = None,
+    segment: _Segment,
+    scratch: typing.BinaryIO,
+    probe: _ProbeResult,
+    headers: dict[str, str],
+    opener_factory: Callable[[], urllib.request.OpenerDirector],
+    abort_event: _Abort,
+    live: _LiveResponses,
+    parent_live: _LiveResponses | None,
+    bucket: TokenBucket | None,
+    max_retries: int,
+    retry_delay: float,
+    progress: Callable[[int], None],
 ) -> None:
-    """Download one byte-range segment to *seg.tmp_path*.
+    opener = opener_factory()
 
-    Implements PyLoad §6 per-chunk reconnection: if the connection drops
-    mid-stream, the segment resumes from where it left off (adjusting the
-    ``Range`` header) rather than failing the entire multi-segment download.
-
-    Falls back via ``_RangeNotSupportedError`` if the server responds 200
-    instead of 206, or ``416 Range Not Satisfiable``.
-
-    Raises ``KeyboardInterrupt`` if *abort_event* is set.
-    """
-    max_retries = _get_max_retries()
-    retry_delays = _get_retry_delays(max_retries)
-
-    downloaded = 0
-    if os.path.isfile(seg.tmp_path):
-        downloaded = os.path.getsize(seg.tmp_path)
-
-    expected = seg.end - seg.start + 1
-    if downloaded >= expected:
-        return
-
-    # Each thread gets its own opener to avoid urllib's internal
-    # connection serialisation when sharing the default global opener.
-    make_opener = opener_factory or functools.partial(http_opener, insecure=insecure)
-    opener = make_opener()
-
-    reconnections = 0
-    while reconnections <= _MAX_RECONNECTIONS:
-        for attempt in range(max_retries + 1):
+    def attempt() -> None:
+        start = segment.start + scratch.tell()
+        request = new_request(probe.final_url, headers={**headers, "Range": f"bytes={start}-{segment.end}"})
+        try:
+            response = opener.open(request, timeout=_SOCKET_TIMEOUT)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416:
+                exc.close()
+                raise _RangeNotSupportedError from exc
+            raise
+        with response, live.track(response), (
+            parent_live.track(response) if parent_live is not None else contextlib.nullcontext()
+        ):
+            _check_abort(abort_event)
+            if (
+                response.status != 206
+                or _content_range(response) != (start, segment.end, probe.content_length)
+                or not _identity_encoding(response)
+                or (probe.etag is not None and (response.url != probe.final_url or _strong_etag(response) != probe.etag))
+            ):
+                raise _RangeNotSupportedError
+            length = segment.end - start + 1
             try:
-                # Never open a new connection after the user aborted: a
-                # force-closed socket surfaces as a retryable OSError, and
-                # this loop would otherwise reconnect right past the Ctrl+C.
-                if abort_event.is_set():
-                    raise KeyboardInterrupt
-                start_pos = seg.start + downloaded
-                headers = {
-                    **ua_headers,
-                    "Range": f"bytes={start_pos}-{seg.end}",
-                    "Accept-Encoding": "identity",  # critical: no gzip, breaks range math
-                }
-                req = new_request(url, headers=headers)
-                mode = "ab" if downloaded > 0 else "wb"
-                with opener.open(req, timeout=_SOCKET_TIMEOUT) as resp, open(seg.tmp_path, mode) as fh:
-                    if live_responses is not None:
-                        live_responses.add(resp)
-                    # If an abort raced the connection open, stop immediately.
-                    if abort_event.is_set():
-                        raise KeyboardInterrupt
-                    # 416 Range Not Satisfiable → server lost range support mid-download
-                    if resp.status == 416:
-                        raise _RangeNotSupportedError(
-                            f"Server returned 416 Range Not Satisfiable for segment {seg.index}"
-                        )
-                    if resp.status != 206:
-                        raise _RangeNotSupportedError(f"Expected 206, got {resp.status}")
-                    unsent = 0  # bytes not yet reported to aggregate
-                    while True:
-                        if abort_event.is_set():
-                            raise KeyboardInterrupt
-                        chunk = resp.read(_READ_CHUNK)
-                        if not chunk:
-                            break
-                        fh.write(chunk)
-                        downloaded += len(chunk)
-                        if bucket:
-                            bucket.consume(len(chunk))
-                        if aggregate:
-                            unsent += len(chunk)
-                            if unsent >= REDRAW_THRESHOLD_BYTES:
-                                aggregate.add(unsent)
-                                unsent = 0
-                    if aggregate and unsent:
-                        aggregate.add(unsent)
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                if live_responses is not None:
-                    live_responses.discard(resp)
-                actual = os.path.getsize(seg.tmp_path)
-                if actual != expected:
-                    raise RuntimeError(f"Segment {seg.index}: expected {expected} bytes, got {actual}")
-                return
-            except _RangeNotSupportedError:
-                raise  # not retriable; bubble up immediately
-            except urllib.error.HTTPError as exc:
-                if exc.code == 416:
-                    raise _RangeNotSupportedError(
-                        f"Server returned 416 Range Not Satisfiable for segment {seg.index}"
-                    ) from exc
-                if _is_retryable(exc) and attempt < max_retries:
-                    _interruptible_sleep(retry_delays[attempt], abort_event)
-                    if os.path.isfile(seg.tmp_path):
-                        downloaded = os.path.getsize(seg.tmp_path)
-                    continue
+                if _body_length(response) not in (None, length):
+                    raise InvalidBody("range length disagrees with Content-Length.")
+                def write(chunk: bytes) -> None:
+                    scratch.write(chunk)
+                    progress(len(chunk))
+                _copy_body(response, write, length, bucket=bucket, abort_event=abort_event)
+            except InvalidBody as exc:
+                raise _RangeNotSupportedError from exc
+            except NETWORK_ERRORS:
+                if scratch.tell() == segment.end - segment.start + 1:
+                    scratch.seek(start - segment.start)
+                    scratch.truncate()
+                    progress(-length)
                 raise
-            except KeyboardInterrupt:
-                raise
-            except BaseException as exc:
-                if abort_event.is_set():
-                    raise KeyboardInterrupt from exc
-                if _is_retryable(exc) and attempt < max_retries:
-                    _interruptible_sleep(retry_delays[attempt], abort_event)
-                    if os.path.isfile(seg.tmp_path):
-                        downloaded = os.path.getsize(seg.tmp_path)
-                    continue
-                # Retries exhausted: reconnect and resume from what is on
-                # disk rather than failing the whole segment.
-                if os.path.isfile(seg.tmp_path):
-                    downloaded = os.path.getsize(seg.tmp_path)
-                if downloaded >= expected:
-                    return
-                reconnections += 1
-                if reconnections > _MAX_RECONNECTIONS:
-                    raise
-                opener = make_opener()
-                break  # re-enter the reconnection loop
 
-    raise RuntimeError(
-        f"Segment {seg.index}: exhausted {_MAX_RECONNECTIONS} reconnection attempts "
-        f"(downloaded {downloaded}/{expected} bytes)"
+    retry_http(
+        attempt, what="Downloading range", max_retries=max_retries + 1,
+        retry_delay=retry_delay, abort_event=abort_event,
     )
 
 
-def _concat_chunks(segments: list[_Segment], dest: str) -> None:
-    """Concatenate segment temp files in order into *dest* atomically."""
-    with atomic_replace(dest) as tmp, open(tmp, "wb") as out:
-        for seg in sorted(segments, key=lambda s: s.index):
-            with open(seg.tmp_path, "rb") as inp:
-                shutil.copyfileobj(inp, out, length=1 << 20)
-        out.flush()
-        os.fsync(out.fileno())
-
-
-def _download_multi(
-    url: str,
-    dest: str,
+def _download_ranges(
     probe: _ProbeResult,
     connections: int,
-    bucket: "TokenBucket | None" = None,
-    insecure: bool = False,
+    headers: dict[str, str],
+    write: Callable[[bytes], object],
+    *,
+    opener_factory: Callable[[], urllib.request.OpenerDirector],
+    bucket: TokenBucket | None,
+    max_retries: int,
+    retry_delay: float,
+    progress: AggregateByteProgress,
+    abort_event: _Abort | None = None,
+    live_responses: _LiveResponses | None = None,
+    scratch_dir: str | None = None,
 ) -> None:
-    """Download *url* to *dest* using multiple parallel Range connections."""
-    chunks_meta_path = f"{dest}.chunks.json"
-    segments = None
-
-    if os.path.isfile(chunks_meta_path):
-        try:
-            with open(chunks_meta_path, encoding="utf-8") as f:
-                meta = json.load(f)
-            if meta.get("total") == probe.content_length:
-                segments = [
-                    _Segment(
-                        index=s["index"],
-                        start=s["start"],
-                        end=s["end"],
-                        tmp_path=s["tmp_path"],
-                    )
-                    for s in meta.get("segments", [])
-                ]
-        except (OSError, ValueError, KeyError, json.JSONDecodeError) as exc:
-            log.debug("Failed to load chunks metadata from %s: %s", chunks_meta_path, exc)
-
-    if not segments:
-        # A previous run may have split into more segments than this one, so
-        # sweep a few indices past the current count.
-        for i in range(connections + 5):
-            with contextlib.suppress(OSError):
-                os.remove(f"{dest}.chunk{i}.tmp")
-        with contextlib.suppress(OSError):
-            os.remove(chunks_meta_path)
-
-        segments = _compute_segments(probe.content_length, connections, dest)
-        if len(segments) == 1:
-            raise _FallbackToSingleError
-
-        try:
-            meta = {
-                "total": probe.content_length,
-                "segments": [
-                    {
-                        "index": s.index,
-                        "start": s.start,
-                        "end": s.end,
-                        "tmp_path": s.tmp_path,
-                    }
-                    for s in segments
-                ],
-            }
-            with open(chunks_meta_path, "w", encoding="utf-8") as f:
-                json.dump(meta, f)
-        except (OSError, ValueError) as exc:
-            log.warning("Failed to save chunk download metadata to %s: %s", chunks_meta_path, exc)
-
-    if len(segments) == 1:
+    segments = _compute_segments(probe.content_length, connections)
+    if len(segments) < 2:
         raise _FallbackToSingleError
+    headers = {**headers, "Accept-Encoding": "identity"}
+    if probe.etag is not None:
+        headers["If-Range"] = probe.etag
+    abort = _SegmentAbort(threading.Event(), abort_event)
+    live = _LiveResponses()
 
-    total = probe.content_length
-    aggregate = AggregateByteProgress(total, label="download")
-
-    already_downloaded = 0
-    for seg in segments:
-        if os.path.isfile(seg.tmp_path):
-            already_downloaded += os.path.getsize(seg.tmp_path)
-    if already_downloaded:
-        aggregate.add(already_downloaded)
-
-    abort_event = threading.Event()
-    live_responses = _LiveResponses(lock=threading.Lock(), responses=set())
-    ua = _ua_headers()
-
-    def _on_sigint(_signum, _frame):
-        abort_event.set()
-        live_responses.close_all()
-        raise KeyboardInterrupt
-
-    prev_sigint = signal.getsignal(signal.SIGINT)
-
-    if already_downloaded:
-        log_info(
-            f"Resuming download of {fmt_size(total)} (already downloaded {fmt_size(already_downloaded)}) in {len(segments)} segments..."
+    def fetch(segment: _Segment, scratch: typing.BinaryIO) -> None:
+        _download_segment(
+            segment, scratch, probe, headers, opener_factory, abort, live, live_responses,
+            bucket, max_retries, retry_delay, progress.add,
         )
-    else:
-        log_info(f"Downloading {fmt_size(total)} in {len(segments)} segments ({len(segments)} connections)...")
 
-    success = False
-    with contextlib.suppress(ValueError):
-        # signal.signal only works on the main thread; suppress if not.
-        signal.signal(signal.SIGINT, _on_sigint)
-    try:
+    with contextlib.ExitStack() as stack:
+        files = [stack.enter_context(tempfile.TemporaryFile(dir=scratch_dir)) for _ in segments]
         pool = ThreadPoolExecutor(max_workers=len(segments))
         try:
-            futures = {
-                pool.submit(
-                    _download_segment,
-                    seg,
-                    probe.final_url,
-                    ua,
-                    aggregate,
-                    abort_event,
-                    bucket,
-                    live_responses,
-                    insecure=insecure,
-                ): seg
-                for seg in segments
-            }
+            futures = [pool.submit(fetch, segment, scratch) for segment, scratch in zip(segments, files, strict=True)]
             for future in as_completed(futures):
                 future.result()
-        except _RangeNotSupportedError as exc:
-            abort_event.set()
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise _FallbackToSingleError from exc
-        except KeyboardInterrupt:
-            abort_event.set()
-            live_responses.close_all()
-            pool.shutdown(wait=False, cancel_futures=True)
-            raise
-        except Exception:
-            abort_event.set()
-            live_responses.close_all()
-            pool.shutdown(wait=False, cancel_futures=True)
+        except BaseException as exc:
+            abort.local.set()
+            live.close_all()
+            pool.shutdown(wait=True, cancel_futures=True)
+            progress.add(-sum(scratch.tell() for scratch in files))
+            if isinstance(exc, _RangeNotSupportedError) or (
+                isinstance(exc, NETWORK_ERRORS) and is_retryable_http_error(exc)
+            ):
+                if isinstance(exc, urllib.error.HTTPError):
+                    exc.close()
+                raise _FallbackToSingleError from exc
             raise
         else:
             pool.shutdown(wait=True)
-
-        clear_bar()
-        log_info("Assembling segments...")
-        _concat_chunks(segments, dest)
-        log_info(f"Finished downloading ({fmt_size(total)}).")
-        success = True
-
-    finally:
-        with contextlib.suppress(ValueError):
-            signal.signal(signal.SIGINT, prev_sigint)
-        aggregate.clear()
-        if success:
-            for seg in segments:
-                with contextlib.suppress(OSError):
-                    os.remove(seg.tmp_path)
-            with contextlib.suppress(OSError):
-                os.remove(chunks_meta_path)
+        for scratch in files:
+            scratch.seek(0)
+            while chunk := scratch.read(_READ_CHUNK):
+                _check_abort(abort)
+                write(chunk)
 
 
-def _download_single(
-    url: str,
-    dest: str,
-    bucket: "TokenBucket | None" = None,
-    insecure: bool = False,
-) -> None:
-    """Download *url* to *dest* with a single connection (original path)."""
-    max_retries = _get_max_retries()
-    retry_delays = _get_retry_delays(max_retries)
-
-    req = new_request(url, headers=_ua_headers())
-    last_exc: BaseException | None = None
-    abort_event = threading.Event()
-
-    def _on_sigint(_signum, _frame):
-        abort_event.set()
-        raise KeyboardInterrupt
-
-    prev_sigint = signal.getsignal(signal.SIGINT)
-    with contextlib.suppress(ValueError):
-        signal.signal(signal.SIGINT, _on_sigint)
-    try:
-        return _download_single_loop(
-            req, dest, bucket, max_retries, retry_delays, abort_event, last_exc, insecure=insecure
-        )
-    finally:
-        with contextlib.suppress(ValueError):
-            signal.signal(signal.SIGINT, prev_sigint)
-
-
-def _download_single_loop(
+def _download_whole(
     req: urllib.request.Request,
-    dest: str,
-    bucket: "TokenBucket | None",
+    open_fn,
+    write: Callable[[bytes], object],
+    *,
+    bucket: TokenBucket | None,
+    abort_event: _Abort | None = None,
+    live_responses: _LiveResponses | None = None,
+    expected_size: int | None = None,
+    on_length: Callable[[int | None], None] | None = None,
+) -> int:
+    _check_abort(abort_event)
+    with open_fn(req, timeout=_SOCKET_TIMEOUT) as resp, (
+        live_responses.track(resp) if live_responses is not None else contextlib.nullcontext()
+    ):
+        if resp.status != 200 or resp.headers.get("Content-Range", ""):
+            raise InvalidBody("expected a complete HTTP response.")
+        length = _body_length(resp)
+        if expected_size is not None:
+            if length is not None and length != expected_size:
+                raise InvalidBody(f"Layer size mismatch: expected {expected_size} bytes.")
+            length = expected_size
+        if on_length is not None:
+            on_length(length)
+        return _copy_body(resp, write, length, bucket=bucket, abort_event=abort_event)
+
+
+def _download_stream(
+    url: str,
+    out: typing.IO[bytes],
+    connections: int,
     max_retries: int,
-    retry_delays: tuple[float, ...],
-    abort_event: threading.Event,
-    last_exc: BaseException | None,
-    insecure: bool = False,
+    retry_delay: float,
+    *,
+    insecure: bool,
+    scratch_dir: str | None,
 ) -> None:
-    opener = http_opener(insecure=insecure)
-    for attempt in range(max_retries + 1):
-        if attempt > 0:
-            delay = retry_delays[attempt - 1]
-            warn(f"Retry {attempt}/{max_retries} in {delay}s ({_download_failure(last_exc)})...")
-            _interruptible_sleep(delay, abort_event)
+    from chroot_distro.constants import download_rate_limit
+
+    rate = download_rate_limit()
+    bucket = TokenBucket(rate) if rate > 0 else None
+    headers = {**_ua_headers(), "Accept-Encoding": "identity"}
+    if connections > 1:
+        with loading_line("Connecting..."):
+            probe = _probe_server(url, headers, insecure=insecure)
+        if probe is not None and probe.range_ok and probe.etag is not None and probe.content_length > 0:
+            progress = AggregateByteProgress(probe.content_length, label="download")
+            try:
+                _download_ranges(
+                    probe, connections, headers, out.write,
+                    opener_factory=functools.partial(http_opener, insecure=insecure),
+                    bucket=bucket, max_retries=max_retries, retry_delay=retry_delay, progress=progress,
+                    scratch_dir=scratch_dir,
+                )
+                return
+            except _FallbackToSingleError:
+                log_info("Falling back to a single connection.")
+            finally:
+                progress.clear()
+
+    request = new_request(url, headers=headers)
+    transport = http_opener(insecure=insecure)
+
+    def attempt() -> None:
+        progress: AggregateByteProgress | None = None
+        out.seek(0)
+        out.truncate()
+
+        def set_length(length: int | None) -> None:
+            nonlocal progress
+            progress = AggregateByteProgress(length or 0, label="download")
+
+        def write(chunk: bytes) -> None:
+            out.write(chunk)
+            if progress is not None:
+                progress.add(len(chunk))
 
         try:
-            with (
-                atomic_replace(dest) as tmp,
-                opener.open(req, timeout=_SOCKET_TIMEOUT) as resp,
-                open(tmp, "wb") as fh,
-            ):
-                total = int(resp.headers.get("Content-Length", 0))
-                downloaded = 0
-                draw_bytes_bar(0, total, noun="downloaded")
-                last_speed_time = time.monotonic()
-                last_speed_bytes = 0
-                speed = 0.0
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    fh.write(chunk)
-                    downloaded += len(chunk)
-                    if bucket:
-                        bucket.consume(len(chunk))
-                    now = time.monotonic()
-                    dt = now - last_speed_time
-                    if dt >= 0.5:
-                        speed = (downloaded - last_speed_bytes) / dt
-                        last_speed_bytes = downloaded
-                        last_speed_time = now
-                    draw_bytes_bar(downloaded, total, noun="downloaded", speed=speed)
-                require_complete_body(downloaded, total)
-                fh.flush()
-                os.fsync(fh.fileno())
-            clear_bar()
-            log_info(f"Finished downloading ({fmt_size(downloaded)}).")
-            return
-        except KeyboardInterrupt:
-            clear_bar()
-            raise
-        except Exception as exc:
-            clear_bar()
-            if _is_retryable(exc) and attempt < max_retries:
-                last_exc = exc
-                continue
-            raise
+            _download_whole(request, transport.open, write, bucket=bucket, on_length=set_length)
+        finally:
+            if progress is not None:
+                progress.clear()
+
+    retry_http(attempt, what="Downloading file", max_retries=max_retries + 1, retry_delay=retry_delay)
 
 
 def _download_failure(exc: BaseException | None) -> str:
@@ -1252,7 +1030,7 @@ def _download_failure(exc: BaseException | None) -> str:
         return "archive URL is not a valid URL or HTTP request"
     if isinstance(exc, RedirectRefused):
         return "refused a redirect without a valid HTTP or HTTPS destination"
-    if isinstance(exc, IncompleteResponse):
+    if isinstance(exc, (IncompleteResponse, InvalidBody)):
         return str(exc)
     if isinstance(exc, urllib.error.URLError):
         exc = exc.reason if isinstance(exc.reason, OSError) else None
@@ -1297,58 +1075,34 @@ def _download_error(url: str, exc: Exception, *, insecure: bool) -> RuntimeError
 
 def download_file(
     url: str,
-    dest: str,
+    dest: str | os.PathLike[str] | typing.BinaryIO,
     max_retries: int | None = None,
     retry_delay: float | None = None,
     insecure: bool = False,
+    *,
+    connections: int | None = None,
+    scratch_dir: str | None = None,
 ) -> None:
-    """Download *url* to *dest* with progress output, redirects, and retries.
+    """Download to a seekable stream or atomically replace a destination path."""
+    from chroot_distro.constants import download_max_retries, layer_download_workers
 
-    Uses multiple parallel Range connections when ``CD_DOWNLOAD_WORKERS > 1``
-    and the server advertises ``Accept-Ranges`` support.  Falls back to a
-    single connection automatically on any incompatibility.
-
-    Bandwidth can be limited via ``CD_DOWNLOAD_RATE_LIMIT`` (e.g. ``"5M"``
-    for 5 MiB/s).  Retry count is configurable via ``CD_DOWNLOAD_MAX_RETRIES``
-    (default 3).
-    """
-    from chroot_distro.constants import download_rate_limit, layer_download_workers
-
-    connections = layer_download_workers()
-
-    rate = download_rate_limit()
-    bucket = TokenBucket(rate) if rate > 0 else None
-
+    workers = layer_download_workers() if connections is None else connections
+    retries = download_max_retries() if max_retries is None else max(0, max_retries)
+    delay = 1 if retry_delay is None else max(0, retry_delay)
     try:
-        if connections > 1:
-            try:
-                with loading_line("Connecting..."):
-                    probe = _probe_server(url, _ua_headers(), insecure=insecure)
-            except (RedirectRefused, InvalidRequest):
-                raise
-            except NETWORK_ERRORS:
-                probe = None
-
-            if probe is None:
-                log_info("Server probe failed, falling back to single connection.")
-            elif not probe.range_ok:
-                log_info("Server does not support Range requests, using single connection.")
-            elif probe.content_length <= 0:
-                log_info("Unknown content length, using single connection.")
-            else:
-                log_info(f"Range supported, content length {fmt_size(probe.content_length)}. Using segmented download.")
-                try:
-                    _download_multi(url, dest, probe, connections, bucket, insecure=insecure)
-                    return
-                except _FallbackToSingleError:
-                    log_info("Segments too small for splitting, falling back to single connection.")
-        _download_single(url, dest, bucket, insecure=insecure)
-    except KeyboardInterrupt:
-        clear_bar()
-        raise
+        if isinstance(dest, (str, os.PathLike)):
+            with atomic_write(os.fspath(dest), binary_mode=True) as out:
+                _download_stream(url, out, workers, retries, delay, insecure=insecure, scratch_dir=scratch_dir)
+        else:
+            dest.seek(0)
+            dest.truncate()
+            _download_stream(url, dest, workers, retries, delay, insecure=insecure, scratch_dir=scratch_dir)
+            dest.seek(0)
     except Exception as exc:
-        clear_bar()
-        raise _download_error(url, exc, insecure=insecure) from exc
+        error = _download_error(url, exc, insecure=insecure)
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
+        raise error from exc
 
 
 def sha256_file(path: str) -> str:

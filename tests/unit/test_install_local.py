@@ -3,7 +3,6 @@ import hashlib
 import io
 import json
 import os
-import shutil
 import sys
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -71,9 +70,6 @@ def _layer_bytes(payload):
 def oci(tmp_path, monkeypatch):
     runtime = tmp_path / "runtime"
     base_cache = runtime / "cache"
-    monkeypatch.setattr(install_local, "RUNTIME_DIR", str(runtime))
-    monkeypatch.setattr(install_local, "BASE_CACHE_DIR", str(base_cache))
-    monkeypatch.setattr(install_local, "IS_TERMUX", True)
     monkeypatch.setattr(cache, "LAYER_CACHE_DIR", str(base_cache / "oci_layers"))
     monkeypatch.setattr(atomic, "_STATE_ROOTS", (str(runtime),))
     archive = tmp_path / "image.oci.tar"
@@ -233,9 +229,10 @@ def test_url_oci_install_saves_registry_tag_without_download_url(oci, tmp_path, 
     monkeypatch.setattr(install, "write_hosts", MagicMock())
     monkeypatch.setattr(install, "write_resolv_conf", MagicMock())
 
-    def download(request_url, destination, *, insecure):
+    def download(request_url, destination, *, insecure, scratch_dir):
         assert request_url == url
-        shutil.copyfile(archive, destination)
+        destination.write(archive.read_bytes())
+        destination.seek(0)
 
     monkeypatch.setattr(install, "download_file", download)
     install._run_install("box", url, None, url, "x86_64")
