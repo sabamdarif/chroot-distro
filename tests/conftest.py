@@ -70,6 +70,16 @@ def protected_runtime(tmp_path, monkeypatch):
 
 
 @pytest.fixture
+def make_hardlink():
+    from chroot_distro.syscalls._libc import link_at
+
+    def create(source, destination):
+        link_at(None, os.fspath(source), None, os.fspath(destination))
+
+    return create
+
+
+@pytest.fixture
 def mock_build_ownership(monkeypatch):
     from chroot_distro.helpers.build_engine import copy_step
 

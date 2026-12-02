@@ -593,7 +593,7 @@ def test_a_scratch_directory_the_step_sealed_still_goes(env):
         assert not os.path.exists(mounted_src)
 
 
-def test_the_scratch_removal_follows_the_pinned_root_not_the_name(env, tmp_path):
+def test_the_scratch_removal_follows_the_pinned_root_not_the_name(env, tmp_path, make_hardlink):
     # `tmp_root` is a name a process a previous step left behind can re-point;
     # the removal is made off the descriptor the build opened on it.
     engine, stage = env
@@ -614,7 +614,7 @@ def test_the_scratch_removal_follows_the_pinned_root_not_the_name(env, tmp_path)
                 os.mkdir(engine.tmp_root)
                 os.mkdir(os.path.join(engine.tmp_root, scratch))
                 decoy.write_text("kept")
-                os.link(str(decoy), os.path.join(engine.tmp_root, scratch, "kept"))
+                make_hardlink(decoy, os.path.join(engine.tmp_root, scratch, "kept"))
     finally:
         os.close(engine.tmp_root_fd)
 

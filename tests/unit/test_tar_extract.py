@@ -241,7 +241,7 @@ def test_parent_repointed_after_the_resolve_is_refused(tmp_path):
     assert list(outside.iterdir()) == []
 
 
-def test_regular_member_never_written_through_a_hardlink(tmp_path):
+def test_regular_member_never_written_through_a_hardlink(tmp_path, make_hardlink):
     """A hardlink standing under a member's name gets a fresh inode instead.
 
     O_NOFOLLOW cannot tell a hardlink from an ordinary file, so the only thing
@@ -252,7 +252,7 @@ def test_regular_member_never_written_through_a_hardlink(tmp_path):
     rootfs_dir.mkdir()
     kept = rootfs_dir / "kept"
     kept.write_text("host content")
-    os.link(kept, rootfs_dir / "planted")
+    make_hardlink(kept, rootfs_dir / "planted")
 
     tar_path = str(tmp_path / "link.tar")
     member = tarfile.TarInfo("planted")

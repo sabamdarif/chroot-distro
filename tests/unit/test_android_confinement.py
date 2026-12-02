@@ -49,7 +49,7 @@ def snapshot(path):
 
 @pytest.mark.parametrize("name", ["passwd", "group", "shadow", "gshadow", "adduser.conf"])
 @pytest.mark.parametrize("kind", ["symlink", "hardlink"])
-def test_account_and_config_links_leave_host_unchanged(guest, tmp_path, name, kind):
+def test_account_and_config_links_leave_host_unchanged(guest, tmp_path, name, kind, make_hardlink):
     root, owners = guest
     outside = tmp_path / "host-file"
     outside.write_text("KEEP\n")
@@ -59,7 +59,7 @@ def test_account_and_config_links_leave_host_unchanged(guest, tmp_path, name, ki
     if kind == "symlink":
         leaf.symlink_to(outside)
     else:
-        leaf.hardlink_to(outside)
+        make_hardlink(outside, leaf)
     before = snapshot(outside)
 
     prepare(root)
@@ -214,7 +214,7 @@ def test_atomic_failure_preserves_original_account(guest, tmp_path, monkeypatch,
     assert host_before[-1] not in [inode for inode, _, _ in owners]
 
 
-def test_apt_walk_skips_external_links_and_special_files(guest, tmp_path):
+def test_apt_walk_skips_external_links_and_special_files(guest, tmp_path, make_hardlink):
     root, owners = guest
     apt = root / "var" / "lib" / "apt"
     (apt / "lists").mkdir(parents=True)
@@ -226,7 +226,7 @@ def test_apt_walk_skips_external_links_and_special_files(guest, tmp_path):
     sentinel.write_text("KEEP")
     (apt / "link").symlink_to(sentinel)
     (apt / "directory-link").symlink_to(outside)
-    (apt / "hardlink").hardlink_to(sentinel)
+    make_hardlink(sentinel, apt / "hardlink")
     os.mkfifo(apt / "pipe")
     before = snapshot(sentinel)
 

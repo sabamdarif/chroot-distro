@@ -80,12 +80,12 @@ def test_materialise_refuses_a_file_standing_in_for_a_parent(tree):
         copy_step._materialise_files(str(rootfs), {"etc/passwd": _file_entry(payload)})
 
 
-def test_materialise_does_not_write_through_a_hardlink(tree):
+def test_materialise_does_not_write_through_a_hardlink(tree, make_hardlink):
     # O_NOFOLLOW cannot tell a hardlink from an ordinary entry: it *is* the file,
     # under a second name. Writing has to create a new inode.
     rootfs, outside = tree
     victim = outside / "secret"
-    os.link(str(victim), str(rootfs / "x"))
+    make_hardlink(victim, rootfs / "x")
     payload = rootfs.parent / "payload"
     payload.write_bytes(b"pwned\n")
 

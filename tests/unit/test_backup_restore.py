@@ -538,7 +538,7 @@ def test_backup_publishes_without_hardlinks(backup_source, monkeypatch, tmp_path
     def no_hardlinks(*args, **kwargs):
         raise OSError(errno.EOPNOTSUPP, "hardlinks are unsupported")
 
-    monkeypatch.setattr(atomic.os, "link", no_hardlinks)
+    monkeypatch.setattr(atomic, "link_at", no_hardlinks)
     output = tmp_path / "saved.tar"
     command_backup(SimpleNamespace(container_name="box", output=str(output)))
     with tarfile.open(output) as tf:
@@ -755,7 +755,7 @@ def test_restore_reads_tar_across_gzip_members(restore_store, monkeypatch):
 
 
 @pytest.mark.parametrize("sidecar", ["file", "absent", "symlink"])
-def test_backup_restore_round_trip_for_installed_rootfs(restore_store, tmp_path, monkeypatch, sidecar):
+def test_backup_restore_round_trip_for_installed_rootfs(restore_store, tmp_path, monkeypatch, sidecar, make_hardlink):
     name = "installed-rootfs"
     source_store = tmp_path / "source"
     source = _make_container(source_store, name)
@@ -766,7 +766,7 @@ def test_backup_restore_round_trip_for_installed_rootfs(restore_store, tmp_path,
     elif sidecar == "symlink":
         source_manifest.rename(source / "metadata")
         source_manifest.symlink_to("metadata")
-    os.link(source / "rootfs/hello", source / "rootfs/hello-copy")
+    make_hardlink(source / "rootfs/hello", source / "rootfs/hello-copy")
 
     archive = tmp_path / "backup.tar.gz"
     parser = build_parser()

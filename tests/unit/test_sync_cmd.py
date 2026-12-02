@@ -98,7 +98,7 @@ def test_a_mode_change_alone_is_applied_without_rewriting_the_file(rootfs, tmp_p
     assert os.stat(dest).st_ino == before
 
 
-def test_a_hardlinked_destination_is_rewritten_rather_than_chmodded(rootfs, tmp_path):
+def test_a_hardlinked_destination_is_rewritten_rather_than_chmodded(rootfs, tmp_path, make_hardlink):
     """The one case where fixing metadata in place would touch a foreign inode.
 
     A guest can hardlink a host file into its rootfs under the name a mirror is
@@ -111,7 +111,7 @@ def test_a_hardlinked_destination_is_rewritten_rather_than_chmodded(rootfs, tmp_
     assert sync(src, "distro:/mirror") == 0
     dest = rootfs / "mirror" / "a.txt"
     victim = tmp_path / "host-secret"
-    os.link(dest, victim)
+    make_hardlink(dest, victim)
     os.chmod(victim, 0o600)
     before = os.stat(dest).st_ino
 
@@ -413,13 +413,13 @@ def test_a_destination_that_cannot_hold_an_owner_is_not_reported_every_run(tmp_p
         assert _refresh_file_metadata(src_st, fd, "a.txt") == _META_OK
 
 
-def test_a_hardlinked_destination_is_not_chowned_either(tmp_path, monkeypatch):
+def test_a_hardlinked_destination_is_not_chowned_either(tmp_path, monkeypatch, make_hardlink):
     # The nlink rule outranks the owner fix for the same reason it outranks the
     # mode fix: the inode may be a host file the guest linked in.
     dest = tmp_path / "dest"
     dest.mkdir()
     (dest / "a.txt").write_text("alpha")
-    os.link(dest / "a.txt", tmp_path / "host-secret")
+    make_hardlink(dest / "a.txt", tmp_path / "host-secret")
     src_st = _with_owner(os.stat(dest / "a.txt"), 4242, 4243)
     calls = []
     monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: calls.append((uid, gid)))
@@ -592,13 +592,13 @@ def test_same_target_symlink_gets_requested_owner(rootfs, tmp_path, monkeypatch)
 
 
 @pytest.mark.parametrize("hardlink", [False, True])
-def test_group_only_content_or_hardlink_rewrite_preserves_destination_uid(tmp_path, monkeypatch, hardlink):
+def test_group_only_content_or_hardlink_rewrite_preserves_destination_uid(tmp_path, monkeypatch, hardlink, make_hardlink):
     src, dst = tmp_path / "src", tmp_path / "dst"
     src.write_text("new")
     dst.write_text("new" if hardlink else "old differently sized")
     os.utime(dst, ns=(src.stat().st_atime_ns, src.stat().st_mtime_ns))
     if hardlink:
-        os.link(dst, tmp_path / "other")
+        make_hardlink(dst, tmp_path / "other")
     seen = []
     monkeypatch.setattr(os, "fchown", lambda fd, uid, gid: seen.append((uid, gid)))
 

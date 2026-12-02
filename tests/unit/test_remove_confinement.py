@@ -132,12 +132,12 @@ def test_remove_retains_parents_after_replacement(store, tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("where", ["data", "rootfs"])
-def test_remove_unlinks_hardlinks_and_special_entries_without_host_changes(store, tmp_path, where):
+def test_remove_unlinks_hardlinks_and_special_entries_without_host_changes(store, tmp_path, where, make_hardlink):
     victim = tmp_path / "host"
     victim.write_text("KEEP")
     victim.chmod(0o400)
     tree = getattr(store, where)
-    os.link(victim, tree / "hardlink")
+    make_hardlink(victim, tree / "hardlink")
     (tree / "symlink").symlink_to(victim)
     (tree / "directory-link").symlink_to(tmp_path, target_is_directory=True)
     os.mkfifo(tree / "fifo")

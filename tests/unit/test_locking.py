@@ -158,7 +158,7 @@ def test_lock_info_stopped_pid(lock_tree):
 
 
 @pytest.mark.parametrize("kind", ["symlink", "hardlink"])
-def test_lock_info_neither_reads_nor_overwrites_planted_link_targets(lock_tree, tmp_path, kind):
+def test_lock_info_neither_reads_nor_overwrites_planted_link_targets(lock_tree, tmp_path, kind, make_hardlink):
     outside = tmp_path / "outside.txt"
     original = _record(os.getpid(), "remove")
     outside.write_text(original)
@@ -167,7 +167,7 @@ def test_lock_info_neither_reads_nor_overwrites_planted_link_targets(lock_tree, 
     if kind == "symlink":
         info.symlink_to(outside)
     else:
-        info.hardlink_to(outside)
+        make_hardlink(outside, info)
 
     assert _hint("linked.lock") == ""
     with ContainerLock("linked", exclusive=True, command="install") as lock:
@@ -285,12 +285,12 @@ def test_locking_oserror_warnings(lock_tree):
 
 
 @pytest.mark.parametrize("unlink_after_open", [False, True])
-def test_lock_acquisition_keeps_hard_link_target_intact(lock_tree, tmp_path, monkeypatch, unlink_after_open):
+def test_lock_acquisition_keeps_hard_link_target_intact(lock_tree, tmp_path, monkeypatch, unlink_after_open, make_hardlink):
     victim = tmp_path / "host-file"
     victim.write_text("KEEP")
     lock_tree.mkdir()
     planted = lock_tree / "box.lock"
-    planted.hardlink_to(victim)
+    make_hardlink(victim, planted)
     open_file = dirfd.open_file_at
 
     def open_then_unlink(dir_fd, name, flags, mode=0o644):

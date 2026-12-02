@@ -269,7 +269,7 @@ def test_cache_sweep_lock_excludes_real_shared_users(tmp_path, monkeypatch):
                 pytest.fail("acquired a shared cache lock with an exclusive holder")
 
 
-def test_default_clear_accounts_only_for_unlinked_cache_files(tmp_path, monkeypatch, capsys):
+def test_default_clear_accounts_only_for_unlinked_cache_files(tmp_path, monkeypatch, capsys, make_hardlink):
     from chroot_distro.progress import fmt_size
 
     cache = tmp_path / "cache"
@@ -277,7 +277,7 @@ def test_default_clear_accounts_only_for_unlinked_cache_files(tmp_path, monkeypa
     saved = tmp_path / "retained"
     saved.write_bytes(b"outside" * 2048)
     saved.chmod(0o400)
-    os.link(saved, cache / "hardlink")
+    make_hardlink(saved, cache / "hardlink")
     (cache / "symlink").symlink_to(saved)
     removable = cache / "payload"
     removable.write_bytes(b"download")

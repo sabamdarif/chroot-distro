@@ -86,7 +86,7 @@ def test_a_live_foreground_owner_keeps_the_reservation_while_exiting(data_store,
 
 
 @pytest.mark.parametrize("entry", ["symlink", "hardlink", "fifo", "directory"])
-def test_unsafe_protected_records_are_rejected(data_store, protected_runtime, tmp_path, entry):
+def test_unsafe_protected_records_are_rejected(data_store, protected_runtime, tmp_path, entry, make_hardlink):
     with session.lock("box"):
         path = protected_runtime / (registry._prefix("box") + uuid.uuid4().hex + ".json")
         victim = tmp_path / "victim"
@@ -94,7 +94,7 @@ def test_unsafe_protected_records_are_rejected(data_store, protected_runtime, tm
         if entry == "symlink":
             path.symlink_to(victim)
         elif entry == "hardlink":
-            os.link(victim, path)
+            make_hardlink(victim, path)
         elif entry == "fifo":
             os.mkfifo(path)
         else:

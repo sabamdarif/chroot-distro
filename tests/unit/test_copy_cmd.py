@@ -141,7 +141,7 @@ def test_a_symlink_out_of_the_rootfs_does_not_take_the_write_with_it(rootfs, tmp
     assert os.listdir(outside) == []
 
 
-def test_a_planted_hardlink_at_the_destination_is_not_written_through(rootfs, tmp_path):
+def test_a_planted_hardlink_at_the_destination_is_not_written_through(rootfs, tmp_path, make_hardlink):
     """The one case O_NOFOLLOW cannot refuse: nothing about the entry is wrong.
 
     A guest that hardlinks a host file into its rootfs under the name a copy is
@@ -150,7 +150,7 @@ def test_a_planted_hardlink_at_the_destination_is_not_written_through(rootfs, tm
     """
     victim = tmp_path / "host-secret"
     victim.write_text("host data")
-    os.link(victim, rootfs / "planted")
+    make_hardlink(victim, rootfs / "planted")
     src = tmp_path / "payload.txt"
     src.write_text("guest data")
 
@@ -311,10 +311,10 @@ def test_a_cross_device_move_recreates_a_symlink_rather_than_its_target(rootfs, 
     assert target.read_text() == "payload"
 
 
-def test_a_cross_device_move_of_a_single_file_clears_the_destination_name(rootfs, tmp_path, monkeypatch):
+def test_a_cross_device_move_of_a_single_file_clears_the_destination_name(rootfs, tmp_path, monkeypatch, make_hardlink):
     victim = tmp_path / "host-secret"
     victim.write_text("host data")
-    os.link(victim, rootfs / "planted")
+    make_hardlink(victim, rootfs / "planted")
     src = tmp_path / "payload.txt"
     src.write_text("guest data")
     _refuse_rename_across_devices(monkeypatch)
@@ -521,12 +521,12 @@ def test_cross_device_move_leaves_new_source_entries(rootfs, tmp_path, monkeypat
     assert (src / "new").read_text() == "uncopied"
 
 
-def test_cross_device_move_removes_copied_hardlinks(rootfs, tmp_path, monkeypatch):
+def test_cross_device_move_removes_copied_hardlinks(rootfs, tmp_path, monkeypatch, make_hardlink):
     src = tmp_path / "tree"
     sub = src / "restrictive"
     sub.mkdir(parents=True)
     (sub / "one").write_text("payload")
-    os.link(sub / "one", sub / "two")
+    make_hardlink(sub / "one", sub / "two")
     os.chmod(sub, 0o500)
     _refuse_rename_across_devices(monkeypatch)
 
@@ -538,12 +538,12 @@ def test_cross_device_move_removes_copied_hardlinks(rootfs, tmp_path, monkeypatc
     assert not os.path.samefile(dst / "one", dst / "two")
 
 
-def test_move_chown_leaves_other_hardlink_untouched(rootfs, tmp_path, monkeypatch):
+def test_move_chown_leaves_other_hardlink_untouched(rootfs, tmp_path, monkeypatch, make_hardlink):
     _guest_passwd(rootfs)
     src = rootfs / "source"
     src.write_text("payload")
     outside = tmp_path / "other-link"
-    os.link(src, outside)
+    make_hardlink(src, outside)
 
     with recorded_ownership(monkeypatch) as calls:
         assert copy("distro:/source", "distro:/dest", move=True, chown="app") == 1
