@@ -79,6 +79,33 @@ def session_setup(tmp_path, monkeypatch):
     return login, args, tmp_path / "data" / "demo"
 
 
+@pytest.mark.parametrize(("mount", "expected"), [
+    (None, "termux"),
+    ("usr/bin", "termux"),
+    ("data", "normal"),
+    ("launcher", "normal"),
+])
+def test_detect_termux_launcher_with_gpu_targets(tmp_path, monkeypatch, mount, expected):
+    from chroot_distro.commands import login
+
+    rootfs = tmp_path / "rootfs"
+    prefix = "/data/data/com.termux/files/usr"
+    monkeypatch.setattr(login, "TERMUX_PREFIX", prefix)
+    monkeypatch.setattr(login.mount_manager, "get_active_mounts", lambda _: [str(rootfs / mount)] if mount else [])
+    launcher = rootfs / prefix.lstrip("/") / "bin/login"
+    launcher.parent.mkdir(parents=True)
+    launcher.symlink_to("/launcher")
+    (rootfs / "launcher").touch()
+    gpu_target = rootfs / "usr/bin/nvidia-smi"
+    gpu_target.parent.mkdir(parents=True)
+    gpu_target.touch()
+    fd_path = tmp_path / "fd"
+    fd_path.symlink_to(rootfs, target_is_directory=True)
+    monkeypatch.setattr(login, "fd_path", lambda _: str(fd_path))
+
+    assert login._detect_dist_type(str(rootfs)) == expected
+
+
 def test_login_setup_and_teardown_pin_session_directory(session_setup, monkeypatch):
     login, args, data = session_setup
     calls = []
