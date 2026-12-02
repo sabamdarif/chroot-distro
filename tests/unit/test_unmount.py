@@ -16,6 +16,7 @@ from chroot_distro.commands import unmount
 from chroot_distro.exceptions import ChrootDistroError, MountError
 from chroot_distro.helpers import session, session_stop
 from chroot_distro.parser import build_parser
+from chroot_distro.syscalls import process
 
 
 @pytest.fixture
@@ -122,13 +123,22 @@ def test_reap_does_not_hide_descriptor_signal_failure(tmp_path, monkeypatch):
         session.reap_chroot_processes("box", None, signal.SIGTERM, 0, 0, state_fd=33)
 
 
-@pytest.mark.skipif(not hasattr(signal, "pidfd_send_signal"), reason="requires descriptor-based signals")
-def test_signal_can_stop_a_suspended_process():
+@pytest.mark.skipif(sys.platform not in ("linux", "android"), reason="requires Linux procfs")
+@pytest.mark.parametrize("python_wrapper", [True, False], ids=["native", "without-python-wrapper"])
+def test_signal_can_stop_a_suspended_process(monkeypatch, python_wrapper):
+    if not python_wrapper:
+        monkeypatch.delattr(signal, "pidfd_send_signal", raising=False)
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
         fd = session.open_process(child.pid)
         try:
             start = session.start_ticks(fd)
+            try:
+                process.send_signal(fd, 0)
+            except OSError as exc:
+                if exc.errno == errno.ENOSYS:
+                    pytest.skip("kernel lacks descriptor-based signals")
+                raise
         finally:
             os.close(fd)
         os.kill(child.pid, signal.SIGSTOP)

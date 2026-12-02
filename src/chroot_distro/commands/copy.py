@@ -221,9 +221,7 @@ def _do_copy(src: str, dest: str, verbose: bool, move_mode: bool, recursive: boo
             if not (stat.S_ISREG(src_mode) or src_is_dir or link):
                 crit_error(f"cannot copy '{quote_path(src)}': not a regular file or directory.")
                 sys.exit(1)
-            if not link and not os.access(
-                src_pin.leaf or os.curdir, os.R_OK, dir_fd=src_pin.dir_fd, follow_symlinks=False
-            ):
+            if not link and not dirfd.access_at(src_pin.dir_fd, src_pin.leaf or os.curdir, os.R_OK):
                 crit_error(f"source path '{quote_path(src_path)}' is not readable.")
                 sys.exit(1)
             if src_is_dir and not recursive and not move_mode:

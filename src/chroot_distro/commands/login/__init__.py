@@ -319,19 +319,39 @@ def _resolve_login_user(container_name: str, user_arg: str) -> dict:
     }
 
 
+# Old Android kernels omit fdinfo mount IDs. Check the pinned tree for mounts
+# before and after reading the guest home owner on those kernels.
 def _termux_guest_identity(container_name: str) -> tuple[str, str, list[str]]:
     try:
         with contextlib.ExitStack() as stack:
-            root_fd = open_container_rootfs(container_name, same_mount=True)
+            legacy_mount_check = False
+            try:
+                root_fd = open_container_rootfs(container_name, same_mount=True)
+            except OSError as exc:
+                if not IS_TERMUX or exc.errno != errno.ENOTSUP:
+                    raise
+                root_fd = open_container_rootfs(container_name)
+                legacy_mount_check = True
             stack.callback(os.close, root_fd)
+            legacy_root = os.readlink(fd_path(root_fd)) if legacy_mount_check else None
+            if legacy_root is not None:
+                mount_manager.refuse_rootfs_mounts(root_fd)
             parts = safe_resolve_parts_at(root_fd, TERMUX_HOME.split("/"))
             if not parts:
                 raise OSError("invalid Termux home path")
-            home_fd = dirfd.descend_at(root_fd, parts, same_mount=True)
+            home_fd = dirfd.descend_at(root_fd, parts, same_mount=legacy_root is None)
             stack.callback(os.close, home_fd)
             info = os.fstat(home_fd)
+            if legacy_root is not None:
+                mount_manager.refuse_rootfs_mounts(root_fd)
+                if (
+                    info.st_dev != os.fstat(root_fd).st_dev
+                    or os.readlink(fd_path(root_fd)) != legacy_root
+                    or os.readlink(fd_path(home_fd)) != os.path.join(legacy_root, *parts)
+                ):
+                    raise OSError(errno.EXDEV, "Termux home is outside the pinned rootfs")
             uid, gid = info.st_uid, info.st_gid
-    except OSError as exc:
+    except (OSError, MountError) as exc:
         try:
             uid, gid = termux_home_owner_ids() if IS_TERMUX else (0, 0)
         except OSError:

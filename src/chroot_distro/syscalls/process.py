@@ -2,11 +2,15 @@
 # Copyright (C) 2025-2026 Md Arif
 """Read and signal a process through a pinned proc directory."""
 
+import ctypes
 import errno
 import os
 import signal
 
+from chroot_distro.syscalls._libc import check_syscall, syscall_libc
+
 PID_LIMIT = 1 << 22
+_NR_PIDFD_SEND_SIGNAL = 424
 
 
 def parse_pid(value: str) -> int | None:
@@ -39,9 +43,17 @@ def start_ticks(proc_fd: int) -> int:
     return int(fields[19])
 
 
+# Android Python can omit the wrapper even when the kernel accepts a pinned proc directory.
 def send_signal(proc_fd: int, signum: int) -> None:
     """Signal the process identified by this proc directory, even if its PID was recycled."""
     send = getattr(signal, "pidfd_send_signal", None)
-    if send is None:
+    if send is not None:
+        send(proc_fd, signum)
+        return
+
+    if os.uname().machine not in {"aarch64", "armv7l", "armv8l", "i686", "x86_64", "riscv64"}:
         raise OSError(errno.ENOSYS, "descriptor-based process signaling is unavailable")
-    send(proc_fd, signum)
+    result = syscall_libc().syscall(ctypes.c_long(_NR_PIDFD_SEND_SIGNAL), proc_fd, signum, ctypes.c_void_p(), 0)
+    if result == -1 and ctypes.get_errno() == errno.ENOSYS:
+        raise OSError(errno.ENOSYS, "descriptor-based process signaling is unavailable")
+    check_syscall(result, "pidfd_send_signal")

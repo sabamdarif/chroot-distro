@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2025-2026 Md Arif
-"""Single libc handle, the errno check every wrapper uses, two backports and
+"""Single libc handle, the errno check every wrapper uses, Python backports and
 the raw syscall(2) path.
 
 One `ctypes.CDLL` is built per process with `use_errno=True`, under a lock, so
@@ -75,6 +75,24 @@ def chown_fd(fd: int, uid: int, gid: int) -> None:
     """Set ownership through an O_PATH descriptor, including for symlinks."""
     result = get_libc().fchownat(fd, b"", ctypes.c_uint(uid), ctypes.c_uint(gid), 0x1000 | 0x100)
     check_syscall(result, "fchownat")
+
+
+# Android Python can omit os.link even when Bionic provides linkat.
+def link_at(src_fd: int | None, src: str, dst_fd: int | None, dst: str) -> None:
+    """Link the source entry itself without following a final symlink."""
+    link = getattr(os, "link", None)
+    if link is not None:
+        link(src, dst, src_dir_fd=src_fd, dst_dir_fd=dst_fd, follow_symlinks=False)
+        return
+    at_fdcwd = -100
+    result = get_libc().linkat(
+        at_fdcwd if src_fd is None else src_fd,
+        os.fsencode(src),
+        at_fdcwd if dst_fd is None else dst_fd,
+        os.fsencode(dst),
+        0,
+    )
+    check_syscall(result, "linkat")
 
 
 def rename_noreplace_at(src_fd: int, src: str, dst_fd: int, dst: str) -> None:

@@ -34,6 +34,25 @@ def _outside(tmp_path):
     return out
 
 
+@pytest.mark.parametrize("descriptor", [False, True])
+def test_publish_without_os_link(tmp_path, monkeypatch, descriptor):
+    result = tmp_path / "result"
+    monkeypatch.delattr(os, "link", raising=False)
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY) if descriptor else None
+    try:
+        path = result.name if descriptor else str(result)
+        with atomic.atomic_write(path, dir_fd=fd, replace=False) as fh:
+            fh.write("first")
+        with pytest.raises(FileExistsError):
+            with atomic.atomic_write(path, dir_fd=fd, replace=False) as fh:
+                fh.write("second")
+    finally:
+        if fd is not None:
+            os.close(fd)
+    assert result.read_text() == "first"
+    assert list(tmp_path.iterdir()) == [result]
+
+
 # ── the walk ──────────────────────────────────────────────────────────────────
 def test_a_symlinked_directory_component_is_refused(state_root, tmp_path):
     outside = _outside(tmp_path)

@@ -85,7 +85,7 @@ def _check_tree(
                 pending = frame[4] = dirfd.listdir_at(fd)
                 if set(pending) != children.get(rel, set()):
                     raise _changed(leaf)
-                if remove and not os.access(os.curdir, os.W_OK | os.X_OK, dir_fd=fd):
+                if remove and not dirfd.access_at(fd, os.curdir, os.W_OK | os.X_OK):
                     dirfd.make_writable(fd)
             if pending:
                 child = pending.pop()

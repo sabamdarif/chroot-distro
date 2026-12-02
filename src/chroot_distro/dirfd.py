@@ -107,6 +107,21 @@ def open_entry_at(dir_fd: int, name: str, *, same_mount: bool = False) -> int:
     return fd
 
 
+# Android Python lacks descriptor-relative access checks. Procfs checks the pinned entry.
+def access_at(dir_fd: int, name: str, mode: int) -> bool:
+    """Check access with the real IDs without resolving a final symlink."""
+    if os.access in os.supports_dir_fd and os.access in os.supports_follow_symlinks:
+        return os.access(name, mode, dir_fd=dir_fd, follow_symlinks=False)
+    try:
+        fd = open_entry_at(dir_fd, name)
+    except OSError:
+        return False
+    try:
+        return os.access(f"/proc/self/fd/{fd}", mode)
+    finally:
+        os.close(fd)
+
+
 def descend_at(
     dir_fd: int,
     parts: Sequence[str],

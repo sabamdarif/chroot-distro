@@ -443,6 +443,7 @@ stop, the command removes the mounts, with forced unmount as a last resort.
 Container data is kept.
 
 Stopping a live guest requires descriptor-based signaling from the kernel.
+On kernels without it, let the guest exit before unmounting the container.
 If signaling or mount verification fails, the command reports the failure
 and retains the cleanup state for a retry.
 
