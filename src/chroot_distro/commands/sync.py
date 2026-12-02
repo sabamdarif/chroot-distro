@@ -678,9 +678,7 @@ def _do_sync(src: str, dest: str, verbose: bool, use_checksum: bool, delete: boo
         if not (src_is_dir or stat.S_ISREG(src_st.st_mode)):
             crit_error(f"cannot sync '{quote_path(src)}' because it is not a regular file or directory.")
             sys.exit(1)
-        if src_is_dir and not os.access(
-            src_pin.leaf or os.curdir, os.R_OK | os.X_OK, dir_fd=src_pin.dir_fd, follow_symlinks=False
-        ):
+        if src_is_dir and not dirfd.access_at(src_pin.dir_fd, src_pin.leaf or os.curdir, os.R_OK | os.X_OK):
             crit_error(f"source directory '{quote_path(src)}' is not readable.")
             sys.exit(1)
         if delete and not src_is_dir:

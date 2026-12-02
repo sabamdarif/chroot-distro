@@ -34,6 +34,25 @@ def opened(path):
         os.close(fd)
 
 
+def test_access_without_dir_fd_support_checks_pinned_entry(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    source.write_text("original")
+    original = source.stat()
+    real_access = os.access
+
+    def access(path, mode):
+        assert path.startswith("/proc/self/fd/")
+        source.rename(tmp_path / "moved")
+        source.symlink_to(tmp_path / "missing")
+        assert os.path.samestat(os.stat(path), original)
+        return real_access(path, mode)
+
+    monkeypatch.setattr(os, "access", access)
+    with opened(tmp_path) as parent:
+        assert dirfd.access_at(parent, "source", os.R_OK)
+        assert not dirfd.access_at(parent, "missing", os.R_OK)
+
+
 class _Blocked(Exception):
     """A call under deadline() did not return.
 

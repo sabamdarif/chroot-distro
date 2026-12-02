@@ -52,7 +52,7 @@ from collections.abc import Iterator
 
 from chroot_distro import dirfd
 from chroot_distro.constants import BASE_CACHE_DIR, RUNTIME_DIR
-from chroot_distro.syscalls._libc import rename_noreplace_at
+from chroot_distro.syscalls._libc import link_at, rename_noreplace_at
 
 # Shortest first: on Termux BASE_CACHE_DIR lives *under* RUNTIME_DIR, so
 # matching the outer root is what puts `cache` itself inside the walk rather
@@ -171,7 +171,7 @@ def _staged(path: str, suffix: str, mode: int | None, replace: bool = True) -> I
         if replace:
             os.replace(src, dst, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
         else:
-            os.link(src, dst, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
+            link_at(dir_fd, src, dir_fd, dst)
             os.unlink(src, dir_fd=dir_fd)
         if dir_fd is None:
             _fsync_directory(dest_dir)
@@ -261,7 +261,7 @@ def _write_at(
             tmp = None
         else:
             try:
-                os.link(tmp, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+                link_at(parent_fd, tmp, parent_fd, name)
             except OSError as exc:
                 if exc.errno not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.EPERM):
                     raise

@@ -6,6 +6,7 @@ import fcntl
 import logging
 import os
 import stat
+from types import SimpleNamespace
 
 import pytest
 
@@ -771,3 +772,25 @@ def test_termux_owner_uses_pinned_guest_home_or_host_app_owner(container_store, 
 
     monkeypatch.setattr(dirfd, "_mount_id", lambda fd: 2 if os.path.samestat(os.fstat(fd), info) else 1)
     assert login._termux_guest_identity("box") == ("1500", "1600", [])
+
+
+@pytest.mark.parametrize("mounted", [False, True])
+def test_termux_owner_without_fdinfo_mount_id(container_store, monkeypatch, mounted):
+    home = container_store / "data/guest/home"
+    home.mkdir(parents=True)
+    info = home.stat()
+    monkeypatch.setattr(login, "TERMUX_HOME", "/data/guest/home")
+    monkeypatch.setattr(login, "IS_TERMUX", True)
+    monkeypatch.setattr(login, "resolve_invoking_uid", lambda: info.st_uid + 1)
+    monkeypatch.setattr(login, "termux_home_owner_ids", lambda: (1500, 1600))
+
+    def no_mount_id(fd):
+        raise OSError(errno.ENOTSUP, "file descriptor mount ID unavailable")
+
+    monkeypatch.setattr(dirfd, "_mount_id", no_mount_id)
+    if mounted:
+        mount = SimpleNamespace(target=str(home.parent))
+        monkeypatch.setattr(login.mount_manager, "read_mountinfo", lambda: {1: mount})
+
+    expected = ("1500", "1600") if mounted else (str(info.st_uid), str(info.st_gid))
+    assert login._termux_guest_identity("box") == (*expected, [])
