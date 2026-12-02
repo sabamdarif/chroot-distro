@@ -1,17 +1,9 @@
-import os
 import threading
 import time
-import urllib.error
-from unittest import mock
 
 import pytest
 
 from chroot_distro.constants import download_max_retries, download_rate_limit
-from chroot_distro.helpers.download import (
-    _download_segment,
-    _is_retryable,
-    _Segment,
-)
 from chroot_distro.progress import AggregateByteProgress
 from chroot_distro.rate_limit import TokenBucket
 
@@ -117,86 +109,14 @@ class TestSpeedTracking:
         assert pytest.approx(progress.speed(), 0.1) == 250.0
 
 
-class TestSegmentReconnection:
-    """Test per-chunk segment level reconnection and recovery."""
 
-    def test_is_retryable(self):
-        # Transient errors should be retriable
-        assert _is_retryable(ConnectionResetError())
-        assert _is_retryable(TimeoutError())
-        assert _is_retryable(urllib.error.HTTPError("http://ex.com", 503, "Service Unavailable", {}, None))
-
-        # Non-transient errors
-        assert not _is_retryable(ValueError())
-        assert not _is_retryable(urllib.error.HTTPError("http://ex.com", 404, "Not Found", {}, None))
-
-    def test_reconnection_success_after_failure(self, tmp_path):
-        seg_path = str(tmp_path / "chunk0.tmp")
-        seg = _Segment(index=0, start=0, end=9, tmp_path=seg_path)
-
-        calls = 0
-
-        class FakeOpener:
-            def open(self, req, timeout=None):
-                nonlocal calls
-                calls += 1
-                range_header = req.headers.get("Range", "")
-
-                if calls == 1:
-                    # First connection reads 5 bytes, then drops
-                    assert range_header == "bytes=0-9"
-
-                    class BrokenStream:
-                        def __init__(self):
-                            self.called = False
-
-                        def read(self, size):
-                            if not self.called:
-                                self.called = True
-                                return b"ABCDE"
-                            raise ConnectionResetError("Connection reset by peer")
-
-                    stream = BrokenStream()
-                    m = mock.MagicMock(status=206, read=stream.read)
-                    m.__enter__.return_value = m
-                    return m
-                # Second connection resumes from byte offset 5
-                assert range_header == "bytes=5-9"
-
-                class RestStream:
-                    def __init__(self):
-                        self.called = False
-
-                    def read(self, size):
-                        if not self.called:
-                            self.called = True
-                            return b"FGHIJ"
-                        return b""
-
-                stream = RestStream()
-                m = mock.MagicMock(status=206, read=stream.read)
-                m.__enter__.return_value = m
-                return m
-
-        mock_opener = FakeOpener()
-        abort_event = threading.Event()
-
-        # Mock the build_opener and sleep
-        with (
-            mock.patch("chroot_distro.helpers.download.http_opener", return_value=mock_opener),
-            mock.patch("chroot_distro.helpers.download._interruptible_sleep"),
-            mock.patch("chroot_distro.helpers.download._get_max_retries", return_value=1),
-        ):
-            _download_segment(
-                seg=seg,
-                url="http://cdn.example.com/file",
-                ua_headers={},
-                aggregate=None,
-                abort_event=abort_event,
-                bucket=None,
-            )
-
-        # File should be completely downloaded with correct content
-        assert os.path.getsize(seg_path) == 10
-        with open(seg_path, "rb") as f:
-            assert f.read() == b"ABCDEFGHIJ"
+def test_rate_wait_checks_cancellation():
+    bucket = TokenBucket(1)
+    abort = threading.Event()
+    timer = threading.Timer(0.15, abort.set)
+    timer.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            bucket.consume(1 << 18, abort_event=abort)
+    finally:
+        timer.join()

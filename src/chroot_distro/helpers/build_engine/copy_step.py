@@ -44,7 +44,6 @@ parsing.refuse_git_message own the check and the wording, since
 import contextlib
 import fnmatch
 import hashlib
-import http.client
 import io
 import os
 import re
@@ -58,7 +57,6 @@ else:
     from backports.zstd import tarfile
 import time
 import typing
-import urllib.error
 import urllib.parse
 
 from chroot_distro import dirfd
@@ -85,7 +83,7 @@ from chroot_distro.helpers.docker import (
     pull_image,
 )
 from chroot_distro.helpers.dockerfile import expand_vars
-from chroot_distro.helpers.download import http_opener
+from chroot_distro.helpers.download import download_file
 from chroot_distro.helpers.layer_diff import MapSources, write_files_layer
 from chroot_distro.helpers.tar_extract import extract_tar_stream, safe_resolve_parts
 from chroot_distro.message import log_info
@@ -240,16 +238,14 @@ class _Spool:
         self._entries: list[str] = []
 
     def stream(self, fobj: typing.IO[bytes]) -> tuple[str, int]:
-        """Copy *fobj* into a fresh file under the spool; return (name, bytes).
+        """Copy a source into a fresh file under the pinned spool."""
+        with self.open() as (name, out):
+            shutil.copyfileobj(fobj, out, _SPOOL_CHUNK)
+            return name, out.tell()
 
-        O_EXCL on a name carrying random bytes, rather than a temporary the
-        caller could predict: what lands here is materialised into the rootfs
-        and packed into the layer `push` uploads, so a symlink planted under the
-        name would have decided where the bytes went and what was read back.
-
-        The count comes back because one caller has something to compare it
-        against: a URL response that declared a Content-Length.
-        """
+    @contextlib.contextmanager
+    def open(self) -> typing.Iterator[tuple[str, typing.BinaryIO]]:
+        """Open a new spool entry and drop it if its writer fails."""
         while True:
             self._seq += 1
             name = f"add-{self._seq}.{os.urandom(4).hex()}"
@@ -260,13 +256,11 @@ class _Spool:
             break
         try:
             with os.fdopen(fd, "wb") as out:
-                shutil.copyfileobj(fobj, out, _SPOOL_CHUNK)
-                written = out.tell()
+                yield name, out
         except BaseException:
             dirfd.unlink_quietly(self.fd, name)
             raise
         self._entries.append(name)
-        return name, written
 
     def close(self) -> None:
         """Release the spool descriptor. Idempotent."""
@@ -532,7 +526,9 @@ def _do_copy_or_add(
         # tree back through the descriptors closed below.
         digest, size, diff_id = write_files_layer(file_map, tmp_layer_path, synthesize_parents=False)
         # See run_step: the layer cache is walked down to, not named.
-        publish_file(tmp_layer_path, layer_cache_path(digest), src_dir_fd=getattr(engine, "tmp_root_fd", None))
+        publish_file(
+            tmp_layer_path, layer_cache_path(digest), src_dir_fd=getattr(engine, "tmp_root_fd", None), digest=digest,
+        )
         stage.layers.append({"digest": digest, "size": size, "diff_id": diff_id})
         stage.parent_layer_digest = digest
 
@@ -825,22 +821,6 @@ def _copy_from_rootfs(
     )
 
 
-def _declared_length(resp: typing.Any) -> int:
-    """The body length *resp* declares, or 0 when it declares none.
-
-    A header is a string the remote chose, so `int()` on one is this program's
-    own contribution to the problem: `Content-Length: abc` is a ValueError, and
-    an ADD's net is around network failures, not around that. http.client itself
-    treats a length it cannot parse as absent and reads until the connection
-    closes, so this answers the same way.
-    """
-    try:
-        value = int(resp.headers.get("Content-Length", 0))
-    except (TypeError, ValueError):
-        return 0
-    return value if value > 0 else 0
-
-
 def _copy_url(
     url: str,
     dest: str,
@@ -850,51 +830,21 @@ def _copy_url(
     mode_override: int | None,
     spool: _Spool,
 ) -> None:
-    """ADD URL: download the file to dest.
-
-    Streamed onto disk rather than read whole: how much a URL answers with is
-    the remote's choice, and the response used to be held in memory until the
-    whole instruction was packed.
-
-    A body that ends short of the length it declared is not the file the
-    Dockerfile asked for, and nothing downstream would notice: there is no
-    digest to check an ADD against, so the short bytes went into the rootfs and
-    into the layer `push` uploads under the name of the whole file. The framing
-    is why the check has to be here: a truncated *chunked* body raises
-    IncompleteRead on its own, while a truncated **Content-Length** one raises
-    nothing at all, CPython's HTTPResponse.read(amt) declining to for
-    compatibility.
-
-    That IncompleteRead is also why the net catches http.client.HTTPException:
-    urllib wraps what it can into URLError, which is an OSError, but
-    http.client's own family for a response that is malformed or cut short is
-    not one, and used to walk out of here and out of `build` as a traceback.
-
-    Fetched through download.http_opener, so a redirect from HTTPS to plain
-    HTTP is refused: the build has no --allow-insecure, and nothing pins the
-    file to a digest. A Dockerfile that means plain HTTP writes `ADD http://`.
-    """
+    """Download a remote ADD source into the instruction's pinned spool."""
+    try:
+        source = urllib.parse.urlsplit(url)
+    except ValueError:
+        raise BuildError("ADD source is not a valid URL.") from None
     if dest.endswith("/"):
-        try:
-            url_path = urllib.parse.urlsplit(url).path
-        except ValueError as exc:
-            # `ADD https://[ /dir/`: urlsplit's ValueError walked out of the
-            # build as a traceback, before the request that would have said
-            # the same thing was even made.
-            raise BuildError(f"ADD {url}: not a valid URL ({exc}).") from None
-        name = os.path.basename(url_path) or "index"
+        name = os.path.basename(source.path) or "index"
         arcname = dest.lstrip("/") + name
     else:
         arcname = dest.lstrip("/")
-    opener = http_opener()
     try:
-        with opener.open(url) as resp:
-            declared = _declared_length(resp)
-            spooled, written = spool.stream(resp)
-            if declared and written < declared:
-                raise BuildError(f"ADD {url}: the response ended after {written} of {declared} bytes.")
-    except (urllib.error.URLError, OSError, http.client.HTTPException) as exc:
-        raise BuildError(f"ADD {url}: {exc}") from exc
+        with spool.open() as (spooled, out):
+            download_file(url, out, connections=1)
+    except (OSError, RuntimeError) as exc:
+        raise BuildError(f"ADD download failed. {exc}") from exc
     _spool_entry(
         file_map,
         arcname,

@@ -10,8 +10,8 @@ known rootfs directory first), because tarballs are published both with and with
 wrapper directory. OCI indexes can nest. Selection checks the Linux platform
 claimed by the index and the image config before adopting a manifest.
 Addressed documents are checked against their descriptors before parsing, and
-layers before cache publication. Extraction uses the same open file it verified,
-so a cache entry replaced by name cannot redirect the read.
+layers before cache publication. Extraction reads a private snapshot whose bytes
+were checked against the layer descriptor.
 
 A backup begins with `<name>/manifest.json` if metadata is present, followed by the
 `<name>/rootfs` directory. A matching sidecar and rootfs tree also identify a backup
@@ -26,6 +26,7 @@ The rootfs is a descriptor throughout, for the reason `commands/install.py` expl
 A plain tarball returns None, since it carries no image metadata to record.
 """
 
+import contextlib
 import hashlib
 import json
 import os
@@ -39,11 +40,10 @@ if sys.version_info >= (3, 14):
 else:
     from backports.zstd import tarfile
 
-from chroot_distro import dirfd
 from chroot_distro.arch import Platform, platform_from_arch
 from chroot_distro.atomic import atomic_write
-from chroot_distro.constants import BASE_CACHE_DIR, IS_TERMUX, RUNTIME_DIR
 from chroot_distro.helpers.docker import layer_cache_path
+from chroot_distro.helpers.docker.cache import CachedBlobError, open_blob_parent, verified_blob
 from chroot_distro.helpers.docker.media import (
     DOCKER_MANIFEST_LIST_MEDIA,
     DOCKER_MANIFEST_MEDIA,
@@ -318,36 +318,17 @@ def _verify_layer(source: IO[bytes], blob: _Blob, output: IO[bytes] | None = Non
 
 def _oci_cache_layer(tf, member_map, blob: _Blob, cache_path: str) -> None:
     """Publish only a layer whose streamed bytes match its descriptor."""
-    with (
-        _oci_open_member(tf, member_map, blob.path, blob.size) as source,
-        atomic_write(cache_path, binary_mode=True) as out,
-    ):
-        _verify_layer(source, blob, out)
-
-
-def _open_cached_layer(cache_path: str, blob: _Blob) -> BinaryIO:
-    """Return a verified open layer at offset zero. The caller closes it."""
-    cache_root = RUNTIME_DIR if IS_TERMUX else BASE_CACHE_DIR
-    parent_parts = os.path.relpath(os.path.dirname(cache_path), cache_root).split(os.sep)
-    root_fd = dirfd.opendir(cache_root)
+    parent = open_blob_parent(cache_path, create=True)
     try:
-        parent_fd = dirfd.descend_at(root_fd, parent_parts)
-        try:
-            fd, st = dirfd.open_regular_at(parent_fd, os.path.basename(cache_path), os.O_RDONLY)
-        finally:
-            os.close(parent_fd)
+        with (
+            _oci_open_member(tf, member_map, blob.path, blob.size) as source,
+            atomic_write(
+                os.path.basename(cache_path), binary_mode=True, dir_fd=parent, replacement_digest=blob.digest,
+            ) as out,
+        ):
+            _verify_layer(source, blob, out)
     finally:
-        os.close(root_fd)
-    source = os.fdopen(fd, "rb")
-    try:
-        if st.st_size != blob.size:
-            raise RuntimeError(f"Cached OCI layer size mismatch: {blob.digest}")
-        _verify_layer(source, blob)
-        source.seek(0)
-        return source
-    except BaseException:
-        source.close()
-        raise
+        os.close(parent)
 
 
 def _extract_oci(tf, member_map, rootfs_fd, dist_arch, require_platform) -> dict[str, object]:
@@ -368,13 +349,13 @@ def _extract_oci(tf, member_map, rootfs_fd, dist_arch, require_platform) -> dict
         short_id = blob.digest[:19]
         size_str = f" ({fmt_size(blob.size)})" if blob.size else ""
         cache_path = layer_cache_path(blob.digest)
-        try:
-            source = _open_cached_layer(cache_path, blob)
-        except (OSError, RuntimeError):
-            log_info(f"{short_id}: Caching layer {i + 1}/{n_layers}{size_str}...")
-            _oci_cache_layer(tf, member_map, blob, cache_path)
-            source = _open_cached_layer(cache_path, blob)
-        with source:
+        with contextlib.ExitStack() as stack:
+            try:
+                source = stack.enter_context(verified_blob(cache_path, blob.digest, blob.size))
+            except CachedBlobError:
+                log_info(f"{short_id}: Caching layer {i + 1}/{n_layers}{size_str}...")
+                _oci_cache_layer(tf, member_map, blob, cache_path)
+                source = stack.enter_context(verified_blob(cache_path, blob.digest, blob.size))
             log_info(f"{short_id}: Applying layer {i + 1}/{n_layers}...")
             extract_tar_stream(source, blob.size, rootfs_fd, handle_whiteouts=True)
 
@@ -427,38 +408,45 @@ def install_from_local_file(
 ) -> dict | None:
     """Detect an archive format and extract from the same open file throughout."""
     with open(archive_path, "rb") as archive:
-        total_size = os.fstat(archive.fileno()).st_size
-        probe: list[tarfile.TarInfo] = []
-        member_map: dict[str, tarfile.TarInfo] = {}
-        duplicates = False
-        with open_tar(ByteCounter(archive), seekable=True) as tf:
-            for member in tf:
-                if len(probe) < 500:
-                    probe.append(member)
-                if member.name.startswith("/"):
-                    continue
-                path = "/".join(tar_path_parts(member.name))
-                if path in ("oci-layout", "index.json") or re.fullmatch(r"blobs/sha256/[0-9a-f]{64}", path):
-                    duplicates |= path in member_map
-                    member_map[path] = member
+        return install_from_archive(archive, rootfs_fd, dist_arch, require_platform=require_platform)
 
-            if "oci-layout" in member_map:
-                if duplicates:
-                    raise RuntimeError("OCI archive contains duplicate layout entries.")
-                return _extract_oci(tf, member_map, rootfs_fd, dist_arch, require_platform)
 
-            backup = _detect_backup(probe)
-            metadata = None
-            if backup is not None:
-                wrapper, has_manifest = backup
-                if has_manifest:
-                    manifest = next(member for member in probe if tar_path_parts(member.name) == (wrapper, "manifest.json"))
-                    metadata = _read_backup_manifest(tf, manifest)
+def install_from_archive(
+    archive: BinaryIO, rootfs_fd: int, dist_arch: str, *, require_platform: bool = False
+) -> dict | None:
+    """Read a seekable archive without resolving its pathname."""
+    total_size = os.fstat(archive.fileno()).st_size
+    probe: list[tarfile.TarInfo] = []
+    member_map: dict[str, tarfile.TarInfo] = {}
+    duplicates = False
+    with open_tar(ByteCounter(archive), seekable=True) as tf:
+        for member in tf:
+            if len(probe) < 500:
+                probe.append(member)
+            if member.name.startswith("/"):
+                continue
+            path = "/".join(tar_path_parts(member.name))
+            if path in ("oci-layout", "index.json") or re.fullmatch(r"blobs/sha256/[0-9a-f]{64}", path):
+                duplicates |= path in member_map
+                member_map[path] = member
 
-        archive.seek(0)
-        if backup is None:
-            strip = detect_strip_count([member.name for member in probe])
-            extract_tar_stream(archive, total_size, rootfs_fd, strip=strip)
-        else:
-            extract_tar_stream(archive, total_size, rootfs_fd, rootfs_prefix=(backup[0], "rootfs"))
-        return metadata
+        if "oci-layout" in member_map:
+            if duplicates:
+                raise RuntimeError("OCI archive contains duplicate layout entries.")
+            return _extract_oci(tf, member_map, rootfs_fd, dist_arch, require_platform)
+
+        backup = _detect_backup(probe)
+        metadata = None
+        if backup is not None:
+            wrapper, has_manifest = backup
+            if has_manifest:
+                manifest = next(member for member in probe if tar_path_parts(member.name) == (wrapper, "manifest.json"))
+                metadata = _read_backup_manifest(tf, manifest)
+
+    archive.seek(0)
+    if backup is None:
+        strip = detect_strip_count([member.name for member in probe])
+        extract_tar_stream(archive, total_size, rootfs_fd, strip=strip)
+    else:
+        extract_tar_stream(archive, total_size, rootfs_fd, rootfs_prefix=(backup[0], "rootfs"))
+    return metadata

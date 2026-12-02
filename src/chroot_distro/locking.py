@@ -50,7 +50,7 @@ import stat
 from collections.abc import Iterator
 
 from chroot_distro import dirfd
-from chroot_distro.constants import BASE_CACHE_DIR, RUNTIME_DIR
+from chroot_distro.constants import BASE_CACHE_DIR, RUNTIME_DIR, cache_anchor
 from chroot_distro.exceptions import LockConflictError
 
 log = logging.getLogger(__name__)
@@ -367,7 +367,8 @@ def cache_activity(*, exclusive: bool) -> Iterator[None]:
     from chroot_distro.helpers.holder_state import open_lock
 
     try:
-        fd = open_lock(BASE_CACHE_DIR, "cache", "layers")
+        anchor = cache_anchor(BASE_CACHE_DIR)
+        fd = open_lock(anchor, "cache", os.path.relpath(BASE_CACHE_DIR, anchor))
     except OSError as exc:
         raise LockConflictError(f"Cannot open the cache activity lock: {exc}") from exc
     try:

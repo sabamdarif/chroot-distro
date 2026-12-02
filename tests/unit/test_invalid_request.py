@@ -104,13 +104,13 @@ def test_an_unusable_registry_is_not_reachable_rather_than_a_traceback():
     assert transport._http_registry_reachable("[:5000") is False
 
 
-def test_add_with_an_unusable_url_is_a_build_error():
+@pytest.mark.parametrize("dest", ["/file", "/dir/"])
+def test_add_with_an_unusable_url_is_a_build_error(dest):
     from chroot_distro.helpers.build_engine import copy_step
     from chroot_distro.helpers.build_engine.errors import BuildError
 
-    with pytest.raises(BuildError) as exc:
-        copy_step._copy_url("https://[", "/dir/", {}, 0, 0, None, None)
-    assert "ADD https://[: not a valid URL" in str(exc.value)
+    with pytest.raises(BuildError, match=r"^ADD source is not a valid URL\.$"):
+        copy_step._copy_url("https://[", dest, {}, 0, 0, None, None)
 
 
 def test_a_reference_holding_a_lone_surrogate_still_keys_its_cache_path():

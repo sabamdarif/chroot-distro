@@ -2,8 +2,9 @@
 # Copyright (C) 2025-2026 Md Arif
 """`chroot-distro clear-cache`: empty the download cache, or drop the build cache.
 
-Two deletion targets behind one command. The default takes the whole cache
-directory; `--build-cache` takes the per-instruction build index and then the layer
+The default removes the contents of the pinned cache directory without crossing
+mounts and reports the blocks of successfully unlinked files. The CLI holds an
+exclusive cache activity lock throughout. `--build-cache` drops the build index and the layer
 blobs that nothing else names, so the downloaded base images stay where they are.
 Those are the most expensive thing here to re-acquire, and on a metered connection
 the wrong thing to throw away.
@@ -14,21 +15,24 @@ image it stores last of all.
 """
 
 import contextlib
+import errno
 import os
-import shutil
 import stat
 import sys
+from collections.abc import Callable
+from functools import partial
 
 from chroot_distro import dirfd
 from chroot_distro.constants import BASE_CACHE_DIR, LAYER_CACHE_DIR, PROGRAM_NAME
 from chroot_distro.helpers.build_cache import discard_index, index_path, prune, referenced_layer_digests
 from chroot_distro.helpers.docker import layer_cache_path, referenced_blob_digests
-from chroot_distro.helpers.docker.cache import open_blob_parent, read_blob_references
+from chroot_distro.helpers.docker.cache import open_blob_parent, open_cache_directory, read_blob_references
 from chroot_distro.locking import busy_locks
-from chroot_distro.message import crit_error, log_error, log_info, quote_path, warn
+from chroot_distro.message import crit_error, log_error, log_info, quote_path
 from chroot_distro.names import is_valid_name
 from chroot_distro.paths import container_manifest, container_rootfs, open_containers_dir
 from chroot_distro.progress import fmt_size
+from chroot_distro.syscalls.mount import fd_path, read_mountinfo
 
 
 def _parse_size(raw: str) -> int:
@@ -44,66 +48,91 @@ def _parse_size(raw: str) -> int:
         sys.exit(1)
 
 
-def _ensure_readable(path: str) -> None:
-    """Attempt to add read/execute permissions to a directory entry."""
+def _cache_mount_guard(directory: int) -> Callable[[int], None]:
     try:
-        st = os.stat(path)
-        if os.path.isdir(path):
-            os.chmod(path, st.st_mode | stat.S_IRWXU)
-        else:
-            os.chmod(path, st.st_mode | stat.S_IRUSR | stat.S_IWUSR)
+        mount = dirfd._mount_id(directory)
     except OSError as exc:
-        warn(f"Failed to change permissions on cache path '{path}': {exc}")
+        if exc.errno != errno.ENOTSUP:
+            raise
+        return _refuse_mountpoint
+
+    parent = dirfd.opendir_at(directory, "..")
+    try:
+        if dirfd._mount_id(parent) != mount:
+            raise OSError(errno.EXDEV, "cache directory is a mount point")
+    finally:
+        os.close(parent)
+
+    def check(entry: int) -> None:
+        if dirfd._mount_id(entry) != mount:
+            raise OSError(errno.EXDEV, "entry is on another mount")
+
+    return check
+
+
+# Android 3.10 reports mount targets in mountinfo but has no fdinfo mount ID.
+def _refuse_mountpoint(entry: int) -> None:
+    target = os.readlink(fd_path(entry))
+    if not os.path.isabs(target) or target.endswith(" (deleted)"):
+        raise OSError(errno.ESTALE, "cannot identify cache entry's mount")
+    mounts = read_mountinfo()
+    if not mounts or any(mount.target == target for mount in mounts.values()):
+        raise OSError(errno.EXDEV, "cache entry is a mount point or its mount is unavailable")
 
 
 def command_clear_cache(args) -> None:
-    """Empty BASE_CACHE_DIR, or drop the build cache with --build-cache."""
+    """Empty the download cache or remove unused build data."""
     if getattr(args, "build_cache", False):
         _sweep_build_cache(args)
         return
 
     verbose = getattr(args, "verbose", False)
-
-    if not os.path.isdir(BASE_CACHE_DIR):
-        log_info("Cache is empty.")
-        return
-
-    total = 0
-    for dirpath, _dirs, filenames in os.walk(BASE_CACHE_DIR):
-        _ensure_readable(dirpath)
-        for fname in filenames:
-            fpath = os.path.join(dirpath, fname)
-            _ensure_readable(fpath)
-            with contextlib.suppress(OSError):
-                total += os.path.getsize(fpath)
-
-    if total == 0 and not any(True for _ in os.scandir(BASE_CACHE_DIR)):
-        log_info("Cache is empty.")
-        return
-
-    log_info("Clearing cache...")
-
+    reclaimed = 0
     failed = False
-    for entry in os.scandir(BASE_CACHE_DIR):
-        try:
-            if entry.is_dir(follow_symlinks=False):
-                if verbose:
-                    for dirpath, _dirs, filenames in os.walk(entry.path):
-                        for fname in filenames:
-                            log_info(f"Removing: '{os.path.join(dirpath, fname)}'")
-                shutil.rmtree(entry.path)
-            else:
-                if verbose:
-                    log_info(f"Removing: '{entry.path}'")
-                os.remove(entry.path)
-        except OSError as exc:
-            log_error(f"Cannot remove '{entry.path}': {exc}")
-            failed = True
 
-    log_info(f"Reclaimed {fmt_size(total)} of disk space.")
+    def removed(path: str, rel: str, info: os.stat_result) -> None:
+        nonlocal reclaimed
+        if info.st_nlink == 1:
+            reclaimed += info.st_blocks * 512
+        if verbose:
+            entry = os.path.join(path, rel) if rel else path
+            log_info(f"Removed: '{quote_path(entry)}'")
 
+    def failed_remove(path: str, rel: str, exc: OSError) -> None:
+        nonlocal failed
+        failed = True
+        entry = os.path.join(path, rel) if rel else path
+        log_error(f"Cannot remove '{quote_path(entry)}': {quote_path(exc.strerror or str(exc))}")
+
+    try:
+        with contextlib.ExitStack() as pins:
+            try:
+                directory = open_cache_directory(BASE_CACHE_DIR, BASE_CACHE_DIR)
+            except FileNotFoundError:
+                log_info("Cache is empty.")
+                return
+            pins.callback(os.close, directory)
+            check_mount = _cache_mount_guard(directory)
+            check_mount(directory)
+            names = dirfd.listdir_at(directory)
+            if not names:
+                log_info("Cache is empty.")
+                return
+
+            log_info("Clearing cache...")
+            for name in names:
+                path = os.path.join(BASE_CACHE_DIR, name)
+                dirfd.rmtree_at(
+                    directory, name, force=True, check_mount=check_mount,
+                    on_error=partial(failed_remove, path),
+                    on_unlink=partial(removed, path),
+                )
+    except OSError as exc:
+        failed_remove(BASE_CACHE_DIR, "", exc)
+
+    log_info(f"Reclaimed {fmt_size(reclaimed)} of disk space from cache files.")
     if failed:
-        log_error("Finished with errors. Some files probably were not deleted.")
+        log_error("Finished with errors. Some files were retained.")
         sys.exit(1)
 
 

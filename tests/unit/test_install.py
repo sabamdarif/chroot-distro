@@ -11,7 +11,6 @@ def test_run_install_workers_log(tmp_path, monkeypatch, workers):
     from chroot_distro.commands import install
 
     monkeypatch.setattr("chroot_distro.paths.CONTAINERS_DIR", str(tmp_path / "containers"))
-    monkeypatch.setattr(install, "BASE_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(install, "pull_image", Mock(return_value=None))
     monkeypatch.setattr(install, "layer_download_workers", lambda: workers)
     log = Mock()

@@ -7,6 +7,7 @@ import io
 import json
 import os
 import urllib.error
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -43,6 +44,7 @@ def _index(child):
 
 def _response(body, content_type="", *, length=None):
     response = io.BytesIO(body)
+    response.status = 200
     response.headers = {"Content-Type": content_type, "Content-Length": str(len(body) if length is None else length)}
     return response
 
@@ -361,3 +363,36 @@ def test_fresh_layer_wrong_size_is_never_published_even_with_correct_digest(regi
 
     assert not os.path.exists(cache.layer_cache_path(layer["digest"]))
     registry.apply_layer.assert_not_called()
+
+
+def test_cached_manifest_refetches_a_corrupt_layer_before_applying_it(registry, monkeypatch, tmp_path):
+    import sys
+
+    if sys.version_info >= (3, 14):
+        import tarfile
+    else:
+        from backports.zstd import tarfile
+
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        member = tarfile.TarInfo("recovered")
+        member.size = 2
+        archive.addfile(member, io.BytesIO(b"ok"))
+    body = stream.getvalue()
+    layer = _descriptor(body)
+    digest = layer["digest"]
+    path = Path(cache.layer_cache_path(digest))
+    path.write_bytes(b"x" * len(body))
+    manifest = json.loads(_manifest(_descriptor(CONFIG), [layer]))
+    cache.save_manifest_cache(REF, PLATFORM, manifest, "project/image", json.loads(CONFIG))
+    registry.routes[API + "/blobs/" + digest] = [_response(body)]
+    monkeypatch.setattr(pull, "apply_layer", layers.apply_layer)
+    monkeypatch.setattr(pull, "_download_layers_parallel", registry.original_download_layers)
+    monkeypatch.setattr(pull, "layer_download_workers", lambda: 1)
+    monkeypatch.setattr(layers, "auth_opener", lambda: SimpleNamespace(open=registry.open_response))
+
+    registry.pull()
+
+    assert registry.requests == [API + "/blobs/" + digest]
+    assert path.read_bytes() == body
+    assert (tmp_path / "rootfs" / "recovered").read_bytes() == b"ok"

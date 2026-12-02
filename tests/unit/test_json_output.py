@@ -58,11 +58,12 @@ def _run_diff(args=None):
 
     with (
         patch.object(diff_mod, "container_is_installed", return_value=True),
-        patch.object(diff_mod.os.path, "isfile", return_value=True),
         patch.object(diff_mod, "ContainerLock", _noop),
         patch.object(diff_mod, "loading_line", _noop),
-        patch.object(diff_mod, "_load_layer_digests", return_value=["sha256:abc"]),
-        patch.object(diff_mod, "baseline_cache_is_valid", return_value=True),
+        patch.object(diff_mod, "open_container_dir", return_value=73),
+        patch.object(diff_mod.dirfd, "opendir_at", return_value=74),
+        patch.object(diff_mod.os, "close"),
+        patch.object(diff_mod, "_load_layer_digests", return_value=(["sha256:abc"], {})),
         patch.object(diff_mod, "cached_baseline_from_layers", return_value={}),
         patch.object(diff_mod, "snapshot", return_value={}),
         patch.object(diff_mod, "diff_against_baseline", return_value=([], [], [])),

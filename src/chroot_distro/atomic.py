@@ -26,8 +26,9 @@ keeps the plain behaviour. Where the user points it is not this program's
 business.
 
 `publish_file` publishes a file whose name depends on its content. A build packs
-the layer in scratch space and tries to rename it into the cache. Across mounts,
-the cache receives an atomic copy before the scratch file is removed.
+the layer in scratch space. A supplied digest is checked while copying the
+pinned source to its final cache entry. Other callers can rename within the
+same mount or copy across mounts.
 
 `atomic_write(dir_fd=...)` keeps the caller's directory pin and checks the staged
 inode before and after publication. Modes are applied through the live file
@@ -41,6 +42,7 @@ writes can use a no-replace rename when the filesystem cannot create a hard link
 
 import contextlib
 import errno
+import hashlib
 import os
 import stat
 import sys
@@ -100,8 +102,10 @@ def _open_dest_dir(path: str) -> int | None:
     return dir_fd
 
 
-def publish_file(src_path: str, dest_path: str, *, src_dir_fd: int | None = None) -> None:
-    """Publish a complete file, copying atomically when the mounts differ."""
+def publish_file(
+    src_path: str, dest_path: str, *, src_dir_fd: int | None = None, digest: str | None = None,
+) -> None:
+    """Publish a complete file. If supplied, verify its SHA-256 digest before publication."""
     src_parent, src_name = os.path.split(src_path)
     dst_parent, dst_name = os.path.split(dest_path)
     with contextlib.ExitStack() as stack:
@@ -112,23 +116,32 @@ def publish_file(src_path: str, dest_path: str, *, src_dir_fd: int | None = None
         if dst_fd is None:
             dst_fd = os.open(dst_parent or ".", os.O_RDONLY | os.O_DIRECTORY)
         stack.callback(os.close, dst_fd)
-        try:
-            os.replace(src_name, dst_name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_fd)
-        except OSError as exc:
-            if exc.errno != errno.EXDEV:
-                raise
-        else:
-            return
+        if digest is None:
+            try:
+                os.replace(src_name, dst_name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_fd)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+            else:
+                return
 
         fd, initial = dirfd.open_regular_at(src_dir_fd, src_name, os.O_RDONLY)
         with os.fdopen(fd, "rb") as source:
-            with atomic_write(dst_name, binary_mode=True, dir_fd=dst_fd, mode=stat.S_IMODE(initial.st_mode)) as out:
+            with atomic_write(
+                dst_name, binary_mode=True, dir_fd=dst_fd, mode=stat.S_IMODE(initial.st_mode),
+                replacement_digest=digest,
+            ) as out:
                 copied = 0
+                hasher = hashlib.sha256() if digest is not None else None
                 while chunk := source.read(min(1 << 20, initial.st_size - copied + 1)):
                     copied += len(chunk)
                     if copied > initial.st_size:
                         break
                     out.write(chunk)
+                    if hasher is not None:
+                        hasher.update(chunk)
+                if hasher is not None and "sha256:" + hasher.hexdigest() != digest:
+                    raise OSError(errno.ESTALE, "source digest changed before publication", src_path)
                 if copied != initial.st_size or dirfd.source_version(initial) != dirfd.source_version(os.fstat(fd)):
                     raise OSError(errno.ESTALE, "source changed during publication", src_path)
             dirfd._cleanup_entry(src_dir_fd, src_name, initial)
@@ -195,9 +208,28 @@ def atomic_replace(path: str, *, suffix: str = ".tmp", mode: int | None = None) 
         yield tmp
 
 
+def _identical_replacement(parent: int, name: str, digest: str, size: int) -> bool:
+    try:
+        fd, info = dirfd.open_regular_at(parent, name, os.O_RDONLY)
+        with os.fdopen(fd, "rb") as source:
+            if info.st_size != size:
+                return False
+            hashed = 0
+            hasher = hashlib.sha256()
+            while chunk := source.read(min(1 << 18, size - hashed + 1)):
+                hashed += len(chunk)
+                if hashed > size:
+                    return False
+                hasher.update(chunk)
+        return hashed == size and "sha256:" + hasher.hexdigest() == digest
+    except OSError:
+        return False
+
+
 @contextlib.contextmanager
 def _write_at(
-    name: str, parent_fd: int, binary_mode: bool, suffix: str, mode: int | None, replace: bool
+    name: str, parent_fd: int, binary_mode: bool, suffix: str, mode: int | None, replace: bool,
+    replacement_digest: str | None,
 ) -> Iterator[typing.IO[typing.Any]]:
     if not name or name in (os.curdir, os.pardir) or os.sep in name or "\0" in name:
         raise ValueError("descriptor-relative destination must be a single filename")
@@ -235,7 +267,10 @@ def _write_at(
                     raise
                 rename_noreplace_at(parent_fd, tmp, parent_fd, name)
                 tmp = None
-        if not os.path.samestat(original, dirfd.lstat_at(parent_fd, name)):
+        if not dirfd._same_entry_at(parent_fd, name, original) and not (
+            replace and replacement_digest is not None
+            and _identical_replacement(parent_fd, name, replacement_digest, os.fstat(fd).st_size)
+        ):
             raise OSError(errno.ESTALE, "atomic destination was replaced", name)
         if tmp is not None:
             if dirfd._same_entry_at(parent_fd, tmp, original):
@@ -244,10 +279,7 @@ def _write_at(
         os.fsync(parent_fd)
     finally:
         if tmp is not None and original is not None:
-            if replace:
-                dirfd.unlink_quietly(parent_fd, tmp)
-            else:
-                dirfd._cleanup_entry(parent_fd, tmp, original)
+            dirfd._cleanup_entry(parent_fd, tmp, original)
         if fd is not None:
             os.close(fd)
         os.close(parent_fd)
@@ -262,6 +294,7 @@ def atomic_write(
     mode: int | None = None,
     dir_fd: int | None = None,
     replace: bool = True,
+    replacement_digest: str | None = None,
 ) -> Iterator[typing.IO[typing.Any]]:
     """Open a temporary for writing; flush, fsync, and publish on success.
 
@@ -271,9 +304,11 @@ def atomic_write(
     the caller's descriptor stays open; publication checks the staged inode.
     With *replace=False*, an existing destination raises FileExistsError,
     including one created while the temporary is being written.
+    A descriptor-relative writer may accept a concurrent replacement that
+    matches *replacement_digest*, the SHA-256 digest of its verified bytes.
     """
     if dir_fd is not None:
-        with _write_at(path, dir_fd, binary_mode, suffix, mode, replace) as fh:
+        with _write_at(path, dir_fd, binary_mode, suffix, mode, replace, replacement_digest) as fh:
             yield fh
         return
     if not replace:
@@ -282,7 +317,7 @@ def atomic_write(
         if parent_fd is None:
             parent_fd = os.open(parent or ".", os.O_RDONLY | os.O_DIRECTORY)
         try:
-            with _write_at(name, parent_fd, binary_mode, suffix, mode, replace) as fh:
+            with _write_at(name, parent_fd, binary_mode, suffix, mode, replace, replacement_digest) as fh:
                 yield fh
         finally:
             os.close(parent_fd)

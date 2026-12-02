@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import http.client
 import io
-import os
 import ssl
-import threading
 import urllib.error
 from unittest import mock
 
@@ -15,13 +13,9 @@ import pytest
 from chroot_distro.helpers import download
 from chroot_distro.helpers.download import (
     _compute_segments,
-    _concat_chunks,
-    _download_segment,
-    _is_retryable,
+    is_retryable_http_error as _is_retryable,
     _probe_server,
     _ProbeResult,
-    _RangeNotSupportedError,
-    _Segment,
     download_file,
 )
 
@@ -168,7 +162,7 @@ class TestComputeSegments:
 
     def test_even_split(self):
         total = 32 * 1024 * 1024  # 32 MiB, well above MIN_SEGMENT_BYTES
-        segs = _compute_segments(total, 4, "/tmp/test")
+        segs = _compute_segments(total, 4)
         assert len(segs) == 4
         # No gaps, no overlap
         for i in range(len(segs) - 1):
@@ -178,7 +172,7 @@ class TestComputeSegments:
 
     def test_remainder_absorbed_by_last(self):
         total = 32 * 1024 * 1024 + 1  # not evenly divisible
-        segs = _compute_segments(total, 4, "/tmp/test")
+        segs = _compute_segments(total, 4)
         assert len(segs) == 4
         assert segs[-1].end == total - 1
         total_bytes = sum(s.end - s.start + 1 for s in segs)
@@ -187,7 +181,7 @@ class TestComputeSegments:
     def test_min_segment_enforcement(self):
         """6 MiB file with n=4 and MIN=4MiB → reduces to 1 segment."""
         total = 6 * 1024 * 1024  # 6 MiB
-        segs = _compute_segments(total, 4, "/tmp/test")
+        segs = _compute_segments(total, 4)
         assert len(segs) == 1
         assert segs[0].start == 0
         assert segs[0].end == total - 1
@@ -195,115 +189,8 @@ class TestComputeSegments:
     def test_large_file_keeps_requested_segments(self):
         """32 MiB file with n=4 → all 4 segments."""
         total = 32 * 1024 * 1024
-        segs = _compute_segments(total, 4, "/tmp/test")
+        segs = _compute_segments(total, 4)
         assert len(segs) == 4
-
-    def test_tmp_path_format(self):
-        segs = _compute_segments(100 * 1024 * 1024, 3, "/cache/file.tar")
-        for i, seg in enumerate(segs):
-            assert seg.tmp_path == f"/cache/file.tar.chunk{i}.tmp"
-
-
-# ---------------------------------------------------------------------------
-# _download_segment tests
-# ---------------------------------------------------------------------------
-
-
-class TestDownloadSegment:
-    """Tests for _download_segment()."""
-
-    @staticmethod
-    def _mock_opener(resp):
-        """Return a mock opener whose .open() yields *resp*."""
-        opener = mock.MagicMock()
-        opener.open.return_value = resp
-        return opener
-
-    def test_returns_200_raises_range_not_supported(self, tmp_path):
-        seg = _Segment(index=0, start=0, end=99, tmp_path=str(tmp_path / "chunk0.tmp"))
-        resp = _FakeResp(status=200, body=b"x" * 100)
-        abort = threading.Event()
-        with (
-            mock.patch(HTTP_OPENER, return_value=self._mock_opener(resp)),
-            pytest.raises(_RangeNotSupportedError),
-        ):
-            _download_segment(seg, "http://example.com/f", {}, None, abort)
-
-    def test_size_mismatch_raises(self, tmp_path):
-        seg = _Segment(index=0, start=0, end=99, tmp_path=str(tmp_path / "chunk0.tmp"))
-        # Only send 50 bytes but segment expects 100
-        resp = _FakeResp(status=206, body=b"x" * 50)
-        abort = threading.Event()
-        with (
-            mock.patch(HTTP_OPENER, return_value=self._mock_opener(resp)),
-            pytest.raises(RuntimeError, match="expected 100 bytes, got 50"),
-        ):
-            _download_segment(seg, "http://example.com/f", {}, None, abort)
-
-    def test_successful_download(self, tmp_path):
-        seg = _Segment(index=0, start=0, end=99, tmp_path=str(tmp_path / "chunk0.tmp"))
-        body = b"A" * 100
-        resp = _FakeResp(status=206, body=body)
-        abort = threading.Event()
-        with mock.patch(HTTP_OPENER, return_value=self._mock_opener(resp)):
-            _download_segment(seg, "http://example.com/f", {}, None, abort)
-        assert os.path.getsize(seg.tmp_path) == 100
-        with open(seg.tmp_path, "rb") as f:
-            assert f.read() == body
-
-    def test_abort_event_raises_keyboard_interrupt(self, tmp_path):
-        seg = _Segment(index=0, start=0, end=9999, tmp_path=str(tmp_path / "chunk0.tmp"))
-
-        # Create response that yields data slowly
-        class SlowResp(_FakeResp):
-            def read(self, n=-1):
-                return b"x" * min(n, 1024) if n > 0 else b""
-
-        resp = SlowResp(status=206, body=b"")
-        abort = threading.Event()
-        abort.set()  # pre-set abort
-
-        with (
-            mock.patch(HTTP_OPENER, return_value=self._mock_opener(resp)),
-            pytest.raises(KeyboardInterrupt),
-        ):
-            _download_segment(seg, "http://example.com/f", {}, None, abort)
-
-
-# ---------------------------------------------------------------------------
-# _concat_chunks tests
-# ---------------------------------------------------------------------------
-
-
-class TestConcatChunks:
-    """Tests for _concat_chunks()."""
-
-    def test_concatenation_order(self, tmp_path):
-        dest = str(tmp_path / "output.tar")
-        segments = []
-        for i, content in enumerate([b"AAA", b"BBB", b"CCC"]):
-            seg_path = str(tmp_path / f"chunk{i}.tmp")
-            with open(seg_path, "wb") as f:
-                f.write(content)
-            segments.append(_Segment(index=i, start=0, end=0, tmp_path=seg_path))
-
-        _concat_chunks(segments, dest)
-        with open(dest, "rb") as f:
-            assert f.read() == b"AAABBBCCC"
-
-    def test_out_of_order_segments_sorted(self, tmp_path):
-        """Segments passed out of order still concatenated by index."""
-        dest = str(tmp_path / "output.tar")
-        segments = []
-        for i, content in [(2, b"CC"), (0, b"AA"), (1, b"BB")]:
-            seg_path = str(tmp_path / f"chunk{i}.tmp")
-            with open(seg_path, "wb") as f:
-                f.write(content)
-            segments.append(_Segment(index=i, start=0, end=0, tmp_path=seg_path))
-
-        _concat_chunks(segments, dest)
-        with open(dest, "rb") as f:
-            assert f.read() == b"AABBCC"
 
 
 # ---------------------------------------------------------------------------
@@ -324,25 +211,23 @@ class TestDownloadFile:
             requests.append((req.get_method(), req.full_url))
             if req.get_method() == "HEAD":
                 return _FakeResp(
-                    headers={"Content-Length": str(8 * 1024 * 1024), "Accept-Ranges": "bytes"}, url=redirected
+                    headers={"Content-Length": str(8 * 1024 * 1024), "Accept-Ranges": "bytes", "ETag": '"stable"'}, url=redirected
                 )
             code = 503 if workers == 1 else 403
             raise urllib.error.HTTPError(redirected, code, f"Echoed {redirected}", {}, None)
 
         monkeypatch.setattr("chroot_distro.constants.layer_download_workers", lambda: workers)
         monkeypatch.setattr(download, "http_opener", lambda **kwargs: _opener(open_response))
-        monkeypatch.setattr(download, "_get_max_retries", lambda: 1)
-        monkeypatch.setattr(download, "_get_retry_delays", lambda _: (0, 0))
 
         with pytest.raises(RuntimeError) as failure:
-            download_file(original, str(tmp_path / "file.tar"))
+            download_file(original, tmp_path / "file.tar", max_retries=1, retry_delay=0)
 
         output = capsys.readouterr().err + str(failure.value)
         assert "https://example.com" in output
         assert all(value not in output for value in ("cdn.example.net", "password", "signed-path", "secret", "fragment"))
         if workers == 1:
             assert requests == [("GET", original)] * 2
-            assert "Retry 1/1 in 0s (HTTP 503)" in output
+            assert "HTTP 503" in output
         else:
             assert requests[0] == ("HEAD", original)
             assert requests[1:]
@@ -365,10 +250,9 @@ class TestDownloadFile:
 
         monkeypatch.setattr("chroot_distro.constants.layer_download_workers", lambda: 2)
         monkeypatch.setattr(download, "http_opener", lambda **kwargs: _opener(open_response))
-        monkeypatch.setattr(download, "_get_max_retries", lambda: 0)
 
         with pytest.raises(RuntimeError) as failure:
-            download_file("https://example.com/archive.tar", str(tmp_path / "file.tar"))
+            download_file("https://example.com/archive.tar", tmp_path / "file.tar", max_retries=0)
 
         output = capsys.readouterr().err + str(failure.value)
         assert token not in output
@@ -401,10 +285,7 @@ class TestDownloadFile:
         with (
             mock.patch("chroot_distro.constants.layer_download_workers", return_value=1),
             mock.patch(HTTP_OPENER, return_value=_opener(resp)),
-            mock.patch("chroot_distro.helpers.download.atomic_replace") as mock_ar,
         ):
-            mock_ar.return_value.__enter__ = mock.Mock(return_value=dest)
-            mock_ar.return_value.__exit__ = mock.Mock(return_value=False)
             download_file("http://example.com/file.tar", dest)
 
         with open(dest, "rb") as f:
@@ -426,107 +307,11 @@ class TestDownloadFile:
             mock.patch("chroot_distro.constants.layer_download_workers", return_value=4),
             mock.patch("chroot_distro.helpers.download._probe_server", return_value=fake_probe),
             mock.patch(HTTP_OPENER, return_value=_opener(single_resp)),
-            mock.patch("chroot_distro.helpers.download.atomic_replace") as mock_ar,
         ):
-            mock_ar.return_value.__enter__ = mock.Mock(return_value=dest)
-            mock_ar.return_value.__exit__ = mock.Mock(return_value=False)
             download_file("http://example.com/file.tar", dest)
 
         with open(dest, "rb") as f:
             assert f.read() == body
-
-    def test_download_file_resume(self, tmp_path):
-        dest = str(tmp_path / "output.tar")
-        content = b"X" * (8 * 1024 * 1024)
-
-        probe_result = _ProbeResult(
-            content_length=len(content),
-            final_url="http://cdn.example.com/final.tar",
-            range_ok=True,
-        )
-
-        # Mock build_opener for 1st run: segment 0 succeeds, segment 1 fails
-        def mock_open_first(req, *args, **kwargs):
-            range_header = req.headers.get("Range", "")
-            if range_header == "bytes=0-4194303":
-                return _FakeResp(status=206, body=b"X" * (4 * 1024 * 1024))
-            if range_header == "bytes=4194304-8388607":
-
-                class BrokenStream:
-                    def __init__(self):
-                        self.bytes_read = 0
-
-                    def read(self, n):
-                        if self.bytes_read >= 1024 * 1024:
-                            chunk0_path = f"{dest}.chunk0.tmp"
-                            import time
-
-                            for _ in range(50):
-                                if os.path.isfile(chunk0_path) and os.path.getsize(chunk0_path) == 4 * 1024 * 1024:
-                                    break
-                                time.sleep(0.1)
-                            raise ConnectionResetError("Connection reset by peer")
-                        chunk = b"X" * min(n, 1024 * 1024 - self.bytes_read)
-                        self.bytes_read += len(chunk)
-                        return chunk
-
-                resp = _FakeResp(status=206)
-                resp._body = BrokenStream()
-                return resp
-            raise ConnectionResetError("Connection reset by peer")
-
-        mock_opener_first = mock.MagicMock()
-        mock_opener_first.open.side_effect = mock_open_first
-
-        with (
-            mock.patch("chroot_distro.constants.layer_download_workers", return_value=4),
-            mock.patch("chroot_distro.helpers.download._probe_server", return_value=probe_result),
-            mock.patch(HTTP_OPENER, return_value=mock_opener_first),
-            mock.patch("chroot_distro.helpers.download._interruptible_sleep"),
-            pytest.raises(Exception),
-        ):
-            download_file("http://example.com/output.tar", dest)
-
-        chunks_json = f"{dest}.chunks.json"
-        assert os.path.isfile(chunks_json)
-        assert os.path.isfile(f"{dest}.chunk0.tmp")
-        assert os.path.isfile(f"{dest}.chunk1.tmp")
-        assert os.path.getsize(f"{dest}.chunk0.tmp") == 4 * 1024 * 1024
-        assert os.path.getsize(f"{dest}.chunk1.tmp") == 1024 * 1024
-
-        # 2nd run: resume and complete
-        captured_ranges = []
-
-        def mock_open_second(req, *args, **kwargs):
-            range_header = req.headers.get("Range", "")
-            captured_ranges.append(range_header)
-            if range_header == "bytes=5242880-8388607":
-                return _FakeResp(status=206, body=b"X" * (3 * 1024 * 1024))
-            return _FakeResp(status=200)
-
-        mock_opener_second = mock.MagicMock()
-        mock_opener_second.open.side_effect = mock_open_second
-
-        with (
-            mock.patch("chroot_distro.constants.layer_download_workers", return_value=4),
-            mock.patch("chroot_distro.helpers.download._probe_server", return_value=probe_result),
-            mock.patch(HTTP_OPENER, return_value=mock_opener_second),
-            mock.patch("chroot_distro.helpers.download._interruptible_sleep"),
-        ):
-            download_file("http://example.com/output.tar", dest)
-
-        assert os.path.isfile(dest)
-        with open(dest, "rb") as f:
-            assert f.read() == content
-
-        # Only segment 1 should have been downloaded since segment 0 was complete.
-        assert len(captured_ranges) == 1
-        assert captured_ranges[0] == "bytes=5242880-8388607"
-
-        # Check clean up on success
-        assert not os.path.isfile(chunks_json)
-        assert not os.path.isfile(f"{dest}.chunk0.tmp")
-        assert not os.path.isfile(f"{dest}.chunk1.tmp")
 
 
 # ---------------------------------------------------------------------------
@@ -718,3 +503,143 @@ class TestIsRetriable:
     def test_url_error_with_timeout_reason(self):
         exc = urllib.error.URLError(TimeoutError("timed out"))
         assert _is_retryable(exc) is True
+
+
+@pytest.fixture
+def http_fixture(monkeypatch):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_HEAD(self):
+            self.server.reply(self)
+
+        def do_GET(self):
+            self.server.reply(self)
+
+        def log_message(self, *_args):
+            pass
+
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    except PermissionError:
+        pytest.skip("loopback sockets are unavailable")
+    thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
+    monkeypatch.setattr(download, "MIN_SEGMENT_BYTES", 8)
+    monkeypatch.setenv("no_proxy", "*")
+    thread.start()
+    try:
+        yield server, f"http://127.0.0.1:{server.server_port}/archive"
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def _reply(handler, status, headers, body=b""):
+    handler.send_response(status)
+    for header, value in headers:
+        handler.send_header(header, str(value))
+    handler.end_headers()
+    if body:
+        try:
+            handler.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+@pytest.mark.parametrize("mode", ["valid", "ignored", "misaligned", "length changed", "etag changed", "encoded", "weak", "416"])
+def test_real_http_range_validation(http_fixture, tmp_path, mode):
+    server, url = http_fixture
+    body = bytes(range(32))
+    whole = b"complete new version"
+    requests = []
+
+    def reply(handler):
+        byte_range = handler.headers.get("Range")
+        requests.append((handler.command, byte_range))
+        if handler.command == "HEAD":
+            _reply(handler, 200, [
+                ("Content-Length", len(body)), ("Accept-Ranges", "bytes"),
+                ("ETag", 'W/"one"' if mode == "weak" else '"one"'),
+            ])
+        elif not byte_range or mode == "ignored":
+            _reply(handler, 200, [("Content-Length", len(whole))], whole)
+        elif mode == "416":
+            _reply(handler, 416, [])
+        else:
+            assert handler.headers.get("If-Range") == '"one"'
+            start, end = map(int, byte_range.removeprefix("bytes=").split("-"))
+            headers = [
+                ("Content-Range", f"bytes {start + (mode == 'misaligned')}-{end}/{len(body) + (mode == 'length changed')}"),
+                ("ETag", '"two"' if mode == "etag changed" else '"one"'),
+                ("Content-Length", end - start + 1),
+            ]
+            if mode == "encoded":
+                headers.append(("Content-Encoding", "gzip"))
+            _reply(handler, 206, headers, body[start:end + 1])
+
+    server.reply = reply
+    destination = tmp_path / "archive"
+    legacy = tmp_path / "archive.chunks.json"
+    legacy.write_text("stale download metadata")
+    download_file(url, destination, max_retries=0, connections=2)
+
+    assert destination.read_bytes() == (body if mode == "valid" else whole)
+    assert legacy.read_text() == "stale download metadata"
+    assert requests.count(("GET", None)) == (0 if mode == "valid" else 1)
+    if mode == "weak":
+        assert requests == [("HEAD", None), ("GET", None)]
+
+
+def test_real_http_retries_only_the_unfinished_part_of_a_range(http_fixture, tmp_path):
+    server, url = http_fixture
+    body = bytes(range(32))
+    ranges = []
+
+    def reply(handler):
+        if handler.command == "HEAD":
+            _reply(handler, 200, [("Content-Length", len(body)), ("Accept-Ranges", "bytes"), ("ETag", '"one"')])
+            return
+        byte_range = handler.headers["Range"]
+        ranges.append(byte_range)
+        start, end = map(int, byte_range.removeprefix("bytes=").split("-"))
+        result = body[start:start + 5] if start == 0 else body[start:end + 1]
+        _reply(handler, 206, [
+            ("Content-Range", f"bytes {start}-{end}/{len(body)}"),
+            ("ETag", '"one"'), ("Content-Length", end - start + 1),
+        ], result)
+
+    server.reply = reply
+    destination = tmp_path / "archive"
+    download_file(url, destination, max_retries=1, retry_delay=0, connections=2)
+
+    assert destination.read_bytes() == body
+    assert sorted(ranges) == ["bytes=0-15", "bytes=16-31", "bytes=5-15"]
+
+
+@pytest.mark.parametrize("mode", ["truncated", "unsolicited 206", "duplicate length", "length and chunked"])
+def test_real_http_rejects_bad_whole_body_without_publishing(http_fixture, tmp_path, mode):
+    server, url = http_fixture
+    destination = tmp_path / "archive"
+    destination.write_bytes(b"previous")
+    requests = []
+
+    def reply(handler):
+        requests.append(handler.command)
+        status = 200
+        headers = [("Content-Length", 5)]
+        if mode == "unsolicited 206":
+            status = 206
+            headers = [("Content-Length", 1), ("Content-Range", "bytes 0-0/5")]
+        elif mode == "duplicate length":
+            headers += [("Content-Length", 1)]
+        elif mode == "length and chunked":
+            headers += [("Transfer-Encoding", "chunked")]
+        _reply(handler, status, headers, b"a")
+
+    server.reply = reply
+    with pytest.raises(RuntimeError, match="Cannot download"):
+        download_file(url, destination, max_retries=1, retry_delay=0, connections=1)
+    assert destination.read_bytes() == b"previous"
+    assert requests == ["GET"] * (2 if mode == "truncated" else 1)

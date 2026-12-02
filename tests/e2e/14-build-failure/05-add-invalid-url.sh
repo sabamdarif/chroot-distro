@@ -23,7 +23,7 @@ cat /tmp/badurl.log
 	exit 1
 }
 
-grep -qF "ADD http://[: 'http://[' is not a valid URL" /tmp/badurl.log || {
+grep -qF "ADD source is not a valid URL." /tmp/badurl.log || {
 	echo "FAIL: missing invalid URL refusal message"
 	exit 1
 }

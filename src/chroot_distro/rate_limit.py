@@ -11,6 +11,11 @@ Setting *rate* to ``0`` disables throttling entirely (no-op).
 
 import threading
 import time
+from typing import Protocol
+
+
+class _Abort(Protocol):
+    def is_set(self) -> bool: ...
 
 
 class TokenBucket:
@@ -35,7 +40,7 @@ class TokenBucket:
         """Configured rate in bytes/sec (0 = unlimited)."""
         return self._rate
 
-    def consume(self, nbytes: int) -> None:
+    def consume(self, nbytes: int, *, abort_event: _Abort | None = None) -> None:
         """Charge *nbytes* against the bucket, sleeping if over-budget.
 
         Tokens accumulate in proportion to the time since the last call.
@@ -60,5 +65,15 @@ class TokenBucket:
             if self._tokens < 0:
                 sleep_duration = abs(self._tokens) / self._rate
 
-        if sleep_duration > 0:
+        if sleep_duration <= 0:
+            return
+        if abort_event is None:
             time.sleep(sleep_duration)
+        else:
+            deadline = time.monotonic() + sleep_duration
+            while (remaining := deadline - time.monotonic()) > 0:
+                if abort_event.is_set():
+                    raise KeyboardInterrupt
+                time.sleep(min(remaining, 0.1))
+            if abort_event.is_set():
+                raise KeyboardInterrupt

@@ -524,7 +524,7 @@ gpg -d ubuntu.tar.gpg | chroot-distro restore
 chroot-distro diff [OPTIONS] CONTAINER
 ```
 
-Show what changed inside a container compared to its original image, like `docker diff`. `A` means added, `C` changed, `D` deleted. Needs the image layers to still be in the cache, so avoid `clear-cache` if you want `diff` to keep working.
+Show what changed inside a container compared to its original image, like `docker diff`. `A` means added, `C` changed, `D` deleted. The first successful `diff` needs the original layers in the cache and records a baseline for later comparisons. Baselines made by older versions are rebuilt once from the original layers.
 The text output escapes backslashes and nonprintable characters in paths. The JSON document preserves the original paths.
 
 | Option   | Description                                                                                                           |
@@ -743,7 +743,7 @@ chroot-distro clear-cache [OPTIONS]
 Aliases: clear, cl
 ```
 
-Delete all cached downloads (image layers, manifests, build cache) and show how much space was freed. After this, installing an image needs the network again, and `diff` stops working for existing containers.
+Delete all cached downloads (image layers, manifests, build cache). The space estimate counts allocated blocks from cache files whose last link was removed. The command refuses to clear the cache while another command is using it. Registry installs fetch the image again after clearing. Containers with a recorded, verified `diff` baseline can still be compared.
 
 | Option            | Description                                                                                     |
 | ----------------- | ----------------------------------------------------------------------------------------------- |
@@ -879,7 +879,7 @@ All of these are optional.
 | Variable                          | Effect                                                                                                                                                                                                                             |
 | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `CD_DOCKER_AUTH`                  | Registry login as `username:password`, where the password is a personal access token on most registries. The colon is required, so a bare token is refused. Used by `install`, `build`, and `push`.                                |
-| `CD_DOWNLOAD_WORKERS`             | How many layers to download at once (default 4, max 10).                                                                                                                                                                           |
+| `CD_DOWNLOAD_WORKERS`             | Maximum parallel download workers (default 4, max 10). They can fetch layers or byte ranges.                                                                                                                                                                           |
 | `CD_DOWNLOAD_RATE_LIMIT`          | Download speed limit, like `5M` for 5 MiB/s. Default is unlimited.                                                                                                                                                                 |
 | `CD_DOWNLOAD_MAX_RETRIES`         | Retries per failed download (default 3, max 20).                                                                                                                                                                                   |
 | `CD_BUILD_CACHE_MAX`              | Build-cache size cap, like `1G`. A `build` prunes least-recently-used steps past it once it finishes. Default is no cap.                                                                                                           |

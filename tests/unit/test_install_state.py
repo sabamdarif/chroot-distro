@@ -20,7 +20,6 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "IS_TERMUX", False)
     monkeypatch.setattr(list_cmd, "CONTAINERS_DIR", str(containers))
     monkeypatch.setattr(locking, "RUNTIME_DIR", str(containers.parent))
-    monkeypatch.setattr(install, "BASE_CACHE_DIR", str(tmp_path / "cache"))
     monkeypatch.setattr(install, "IS_TERMUX", False)
     monkeypatch.setattr(install, "pull_image", Mock(return_value=None))
     monkeypatch.setattr(install, "_print_start_hints", Mock())

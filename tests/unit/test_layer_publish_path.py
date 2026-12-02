@@ -238,3 +238,16 @@ def test_the_removal_gets_out_a_sealed_directory(runtime):
     _remove_build_tmp(tmp_root, dir_fd)
 
     assert not os.path.exists(tmp_root)
+
+
+def test_publish_checks_the_actual_build_staging_bytes(blob, layer_cache):
+    import hashlib
+
+    dest = layer_cache / "verified"
+    dest.write_bytes(b"existing verified layer")
+    digest = "sha256:" + hashlib.sha256(dest.read_bytes()).hexdigest()
+
+    with pytest.raises(OSError, match="source digest changed"):
+        publish_file(blob, str(dest), digest=digest)
+    assert dest.read_bytes() == b"existing verified layer"
+    assert os.path.exists(blob)

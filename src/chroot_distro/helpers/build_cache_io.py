@@ -159,7 +159,9 @@ def _take_entry(blobs_fd: int, recipe: str, entry: typing.Any) -> bool:
                 if cache_fd is None:
                     cache_fd = open_blob_parent(dest)
                 stack.callback(os.close, cache_fd)
-            with atomic_write(name, binary_mode=True, mode=0o644, dir_fd=cache_fd) as out:
+            with atomic_write(
+                name, binary_mode=True, mode=0o644, dir_fd=cache_fd, replacement_digest=entry["layer_digest"].lower(),
+            ) as out:
                 shutil.copyfileobj(blob, out, _READ_CHUNK)
         except (OSError, RuntimeError):
             return False

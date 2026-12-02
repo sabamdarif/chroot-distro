@@ -23,15 +23,22 @@ def _noop(*_a, **_k):
     yield
 
 
+@pytest.fixture(autouse=True)
+def installed(tmp_path, monkeypatch):
+    containers = tmp_path / "containers"
+    container = containers / "demo"
+    (container / "rootfs").mkdir(parents=True)
+    monkeypatch.setattr("chroot_distro.paths.CONTAINERS_DIR", str(containers))
+    monkeypatch.setattr(diff_mod, "ContainerLock", _noop)
+    manifest = container / "manifest.json"
+    manifest.write_text(json.dumps({"manifest": {"layers": [{"digest": "sha256:" + "a" * 64}]}}))
+    return manifest
+
+
 def _run(*, added=(), modified=(), deleted=(), json_mode=True):
     args = SimpleNamespace(container_name="demo", json=json_mode)
     with (
-        patch.object(diff_mod, "container_is_installed", return_value=True),
-        patch.object(diff_mod.os.path, "isfile", return_value=True),
-        patch.object(diff_mod, "ContainerLock", _noop),
         patch.object(diff_mod, "loading_line", _noop),
-        patch.object(diff_mod, "_load_layer_digests", return_value=["sha256:abc"]),
-        patch.object(diff_mod, "baseline_cache_is_valid", return_value=True),
         patch.object(diff_mod, "cached_baseline_from_layers", return_value={}),
         patch.object(diff_mod, "snapshot", return_value={}),
         patch.object(
@@ -93,44 +100,31 @@ def test_guest_paths_are_escaped_in_human_output_and_preserved_in_json(capsys):
 
 def test_a_missing_container_raises_instead_of_exiting():
     args = SimpleNamespace(container_name="ghost", json=True)
-    with (
-        patch.object(diff_mod, "container_is_installed", return_value=False),
-        patch.object(diff_mod, "ContainerLock", _noop),
-    ):
-        with pytest.raises(ChrootDistroError, match="is not installed"):
-            diff_mod.command_diff(args)
-
-
-def test_a_missing_manifest_raises():
-    args = SimpleNamespace(container_name="demo", json=True)
-    with (
-        patch.object(diff_mod, "container_is_installed", return_value=True),
-        patch.object(diff_mod.os.path, "isfile", return_value=False),
-        patch.object(diff_mod, "ContainerLock", _noop),
-    ):
-        with pytest.raises(ChrootDistroError, match="no image manifest"):
-            diff_mod.command_diff(args)
-
-
-def test_an_unreadable_manifest_raises():
-    args = SimpleNamespace(container_name="demo", json=True)
-    with (
-        patch.object(diff_mod, "container_is_installed", return_value=True),
-        patch.object(diff_mod.os.path, "isfile", return_value=True),
-        patch.object(diff_mod, "ContainerLock", _noop),
-        patch.object(diff_mod, "_load_layer_digests", side_effect=ValueError("bad json")),
-        pytest.raises(ChrootDistroError, match="failed to read manifest"),
-    ):
+    with pytest.raises(ChrootDistroError, match="is not installed"):
         diff_mod.command_diff(args)
 
 
-def test_a_manifest_without_layers_raises():
+def test_a_missing_manifest_raises(installed):
+    installed.unlink()
     args = SimpleNamespace(container_name="demo", json=True)
-    with (
-        patch.object(diff_mod, "container_is_installed", return_value=True),
-        patch.object(diff_mod.os.path, "isfile", return_value=True),
-        patch.object(diff_mod, "ContainerLock", _noop),
-        patch.object(diff_mod, "_load_layer_digests", return_value=[]),
-        pytest.raises(ChrootDistroError, match="lists no image layers"),
-    ):
+    with pytest.raises(ChrootDistroError, match="no image manifest"):
+        diff_mod.command_diff(args)
+
+
+@pytest.mark.parametrize("payload", [
+    "bad json",
+    '{"manifest":{"layers":[null]}}',
+    '{"manifest":{"layers":[{"digest":"sha256:short"}]}}',
+])
+def test_an_invalid_manifest_raises(installed, payload):
+    installed.write_text(payload)
+    args = SimpleNamespace(container_name="demo", json=True)
+    with pytest.raises(ChrootDistroError, match="failed to read manifest"):
+        diff_mod.command_diff(args)
+
+
+def test_a_manifest_without_layers_raises(installed):
+    installed.write_text('{"manifest":{"layers":[]}}')
+    args = SimpleNamespace(container_name="demo", json=True)
+    with pytest.raises(ChrootDistroError, match="lists no image layers"):
         diff_mod.command_diff(args)
