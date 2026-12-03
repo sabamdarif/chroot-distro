@@ -1,3 +1,5 @@
+import contextlib
+import hashlib
 import os
 from unittest.mock import patch
 
@@ -288,7 +290,7 @@ def test_cache_dir_created_and_lock_held(env, tmp_path):
             lock_calls.append(("enter", self.key))
             return self
 
-        def release(self):
+        def __exit__(self, *_):
             lock_calls.append(("release", self.key))
 
     with (
@@ -303,6 +305,54 @@ def test_cache_dir_created_and_lock_held(env, tmp_path):
             assert os.path.isdir(cache_dir)
             assert lock_calls == [("enter", os.path.basename(cache_dir))]
         assert lock_calls[-1][0] == "release"
+
+
+@pytest.mark.parametrize("fail_second_lock", [False, True])
+def test_locked_cache_keys_are_taken_in_order_before_mounting(env, tmp_path, fail_second_lock):
+    engine, stage = env
+    keys = {name: hashlib.sha256(name.encode()).hexdigest()[:16] for name in ("alpha", "omega")}
+    low, high = sorted(keys, key=keys.__getitem__)
+    mounts = [
+        _mount(f"type=cache,target=/first,id={high}"),
+        _mount(f"type=cache,target=/second,id={low}"),
+        _mount(f"type=cache,target=/third,id={high}"),
+    ]
+    events = []
+
+    @contextlib.contextmanager
+    def take_lock(key):
+        if fail_second_lock and key == keys[high]:
+            raise OSError("lock unavailable")
+        events.append(("take", key))
+        try:
+            yield
+        finally:
+            events.append(("release", key))
+
+    with (
+        patch.object(run_mounts, "RUN_CACHE_DIR", str(tmp_path / "caches")),
+        patch("chroot_distro.locking.RunCacheLock", take_lock),
+        patch("chroot_distro.helpers.mount_manager.safe_mount") as mount,
+        patch("chroot_distro.helpers.mount_manager.safe_unmount") as unmount,
+    ):
+        mount.side_effect = lambda src, dst, **_: events.append(("mount", os.path.basename(dst)))
+        unmount.side_effect = lambda dst, **_: events.append(("unmount", os.path.basename(dst)))
+        if fail_second_lock:
+            with pytest.raises(OSError, match="lock unavailable"), run_mount_session(engine, stage, mounts):
+                pytest.fail("entered RUN after cache lock failure")
+        else:
+            with run_mount_session(engine, stage, mounts):
+                events.append(("run", ""))
+
+    if fail_second_lock:
+        assert events == [("take", keys[low]), ("release", keys[low])]
+    else:
+        assert events == [
+            ("take", keys[low]), ("take", keys[high]),
+            ("mount", "first"), ("mount", "second"), ("mount", "third"), ("run", ""),
+            ("unmount", "third"), ("unmount", "second"), ("unmount", "first"),
+            ("release", keys[high]), ("release", keys[low]),
+        ]
 
 
 def test_cache_sharing_shared_takes_no_lock(env, tmp_path):
