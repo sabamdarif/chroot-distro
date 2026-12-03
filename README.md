@@ -54,7 +54,9 @@ sudo pip install chroot-distro --break-system-packages --root-user-action=ignore
 ```
 
 Commands that need root use the first available tool in this order: `sudo`,
-`doas`, `pkexec`, `su`. Help, version and `search` run without elevation.
+`doas`, `pkexec`, `su`. Chroot-Distro checks the installed `sudo` for a
+set-home option and sets `HOME` during root re-entry if the option is unavailable.
+Help, version and `search` run without elevation.
 Elevated commands use the caller's working directory for relative paths. Builds
 also read bare build arguments, environment-backed secrets and the SSH agent
 socket from the caller's environment.
