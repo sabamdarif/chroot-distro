@@ -25,10 +25,10 @@ works from the `(dir_fd, leaf)` a `PinnedPath` carries. That re-walk both detect
 the swap and pins the inode it validated. Handing the resolved string back to the
 kernel is the bug this file exists to prevent.
 
-Storage openers, including the deletion-parent pins, walk from
-the configured XDG data base or Termux prefix, including parents a guest can replace on
-Android. Rootfs and installed-state checks use that same walk. Any entry at the
-incomplete-marker name makes a container unavailable for execution, without opening it.
+Storage openers guard each component below the configured XDG data base or
+Termux prefix. Legacy lock writers also guard the prefix's ancestry on
+Termux. Discovery and the single-container installed check both treat any
+entry at the incomplete marker as unavailable for execution.
 FileNotFoundError is ordinary missing storage; other refusals become
 `_unusable_storage` at the installed-state boundary.
 
@@ -38,11 +38,12 @@ link count and inode identity. It returns only the append descriptor.
 
 import contextlib
 import errno
-import logging
+import json
 import os
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Any
 
 from chroot_distro import dirfd
 from chroot_distro.constants import CONTAINERS_DIR, IS_TERMUX, RUNTIME_DIR, TERMUX_PREFIX
@@ -52,8 +53,8 @@ from chroot_distro.exceptions import (
     InvalidNameError,
 )
 from chroot_distro.locking import ContainerLock
-from chroot_distro.message import quote_path
-from chroot_distro.names import is_valid_name
+from chroot_distro.message import escape_controls, quote_path, warn
+from chroot_distro.names import is_valid_name, require_valid_name
 
 
 def container_dir(name: str) -> str:
@@ -138,20 +139,38 @@ def container_manifest(name: str) -> str:
     return os.path.join(container_dir(name), "manifest.json")
 
 
+def read_container_manifest(name: str, *, dir_fd: int | None = None) -> dict[str, Any]:
+    """Read one bounded JSON object from a regular installed manifest."""
+    from chroot_distro.helpers.download import MAX_METADATA_BYTES
+
+    with contextlib.ExitStack() as pins:
+        if dir_fd is None:
+            dir_fd = open_container_dir(name)
+            pins.callback(os.close, dir_fd)
+        leaf = os.path.basename(container_manifest(name))
+        fd, info = dirfd.open_regular_at(dir_fd, leaf, os.O_RDONLY)
+        with os.fdopen(fd, "rb") as stream:
+            if info.st_size > MAX_METADATA_BYTES:
+                raise ValueError("manifest exceeds 16 MiB")
+            raw = stream.read(MAX_METADATA_BYTES + 1)
+    if len(raw) > MAX_METADATA_BYTES:
+        raise ValueError("manifest exceeds 16 MiB")
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("manifest must be an object")
+    return data
+
+
 def container_rootfs_exec_marker(rootfs: str) -> str:
     """Return the marker that records the rootfs suid/exec self-bind."""
     return os.path.join(os.path.dirname(os.path.normpath(rootfs)), ".rootfs_exec_mount")
 
 
 def container_incomplete_marker(name: str) -> str:
-    """Return the path of the marker that flags an in-progress install.
+    """Return the marker for unfinished install, reset or removal.
 
-    The marker is created before the first byte of rootfs data is written
-    and removed as the final step of a successful install. A rootfs that
-    coexists with this marker is a leftover from an interrupted install
-    (Ctrl+C, SIGKILL, power loss, ...) and is safe to wipe and redo. Without
-    it, "already exists" checks cannot distinguish a finished
-    container from an aborted one.
+    Publish this marker before writing or clearing rootfs contents. Readers
+    exclude the container until publication or deletion finishes.
     """
     return os.path.join(container_dir(name), ".install-incomplete")
 
@@ -302,13 +321,13 @@ _O_DIR = (getattr(os, "O_PATH", 0) or os.O_RDONLY) | os.O_DIRECTORY
 
 
 def open_containers_dir() -> int:
-    """Pin the container parent for deletion; the caller closes the fd."""
+    """Pin the container parent; the caller closes the fd."""
     anchor = TERMUX_PREFIX if IS_TERMUX else os.path.dirname(os.path.dirname(CONTAINERS_DIR))
     return _open_storage_dir(CONTAINERS_DIR, anchor, create=False)
 
 
 def open_runtime_data_dir() -> int:
-    """Pin the runtime data parent for deletion; the caller closes the fd."""
+    """Pin the runtime data parent; the caller closes the fd."""
     anchor = TERMUX_PREFIX if IS_TERMUX else os.path.dirname(RUNTIME_DIR)
     return _open_storage_dir(os.path.join(RUNTIME_DIR, "data"), anchor, create=False)
 
@@ -319,24 +338,55 @@ def open_container_dir(name: str, *, create: bool = False) -> int:
     Aliases above the anchor are allowed. Each descendant refuses symlinks,
     and a newly created directory entry is synced before descending into it.
     """
-    if not is_valid_name(name):
-        raise InvalidNameError(f"invalid container name '{name}'.")
+    require_valid_name(name)
     anchor = TERMUX_PREFIX if IS_TERMUX else os.path.dirname(os.path.dirname(CONTAINERS_DIR))
     return _open_storage_dir(container_dir(name), anchor, create=create)
 
 
 def open_container_data_dir(name: str, *, create: bool = False) -> int:
     """Pin a container's runtime data directory; the caller closes the fd."""
-    if not is_valid_name(name):
-        raise InvalidNameError(f"invalid container name '{name}'.")
+    require_valid_name(name)
     anchor = TERMUX_PREFIX if IS_TERMUX else os.path.dirname(RUNTIME_DIR)
     return _open_storage_dir(container_data_dir(name), anchor, create=create)
 
 
-def _open_storage_dir(path: str, anchor: str, *, create: bool) -> int:
-    if create:
-        os.makedirs(anchor, exist_ok=True)
-    fd = dirfd.opendir(anchor)
+def open_legacy_lock_root(runtime: str, *, create: bool) -> int:
+    """Reject Termux prefix symlinks before writing optional legacy locks."""
+    anchor = TERMUX_PREFIX if IS_TERMUX else os.path.dirname(runtime) or os.curdir
+    return _open_storage_dir(runtime, anchor, create=create, guarded_anchor=IS_TERMUX)
+
+
+# Android versions that symlink /data/user/0 use /data/data as the target.
+def _open_termux_lock_anchor(anchor: str) -> int:
+    parts = [part for part in os.path.abspath(anchor).split(os.sep) if part]
+    fd = os.open(os.sep, _O_DIR)
+    try:
+        for index, part in enumerate(parts):
+            try:
+                nxt = os.open(part, _O_DIR | os.O_NOFOLLOW, dir_fd=fd)
+            except OSError as exc:
+                if index != 2 or parts[:3] != ["data", "user", "0"] or not dirfd.is_refusal(exc):
+                    raise
+                if os.readlink(part, dir_fd=fd) != "/data/data":
+                    raise exc
+                os.close(fd)
+                fd = -1
+                return _open_termux_lock_anchor(os.path.join("/data/data", *parts[3:]))
+            os.close(fd)
+            fd = nxt
+        return dirfd.reopen(fd)
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+
+def _open_storage_dir(path: str, anchor: str, *, create: bool, guarded_anchor: bool = False) -> int:
+    if guarded_anchor:
+        fd = _open_termux_lock_anchor(anchor)
+    else:
+        if create:
+            os.makedirs(anchor, exist_ok=True)
+        fd = dirfd.opendir(anchor)
     try:
         parts = os.path.relpath(path, anchor).split(os.sep)
         if os.pardir in parts:
@@ -369,6 +419,21 @@ def open_container_rootfs(name: str, *, create: bool = False, same_mount: bool =
         os.close(fd)
 
 
+def open_guest_regular(root_fd: int, path: str) -> int:
+    """Open a regular guest file under a pinned root using guest symlink rules."""
+    from chroot_distro.helpers.tar_extract import safe_resolve_parts_at
+
+    parts = safe_resolve_parts_at(root_fd, path.strip("/").split("/"))
+    if not parts:
+        raise OSError(errno.ENOENT, "cannot resolve guest file", path)
+    parent = dirfd.descend_at(root_fd, parts[:-1])
+    try:
+        fd, _ = dirfd.open_regular_at(parent, parts[-1], os.O_RDONLY)
+        return fd
+    finally:
+        os.close(parent)
+
+
 def _unusable_storage(name: str, exc: OSError) -> ChrootDistroError:
     """The error for a container directory that must not be followed."""
     return ChrootDistroError(
@@ -387,17 +452,21 @@ def container_is_installed(name: str) -> bool:
     except OSError as exc:
         raise _unusable_storage(name, exc) from None
     try:
-        if _incomplete_at(fd, name):
-            return False
-        rootfs_fd = dirfd.opendir_at(fd, os.path.basename(container_rootfs(name)))
-        os.close(rootfs_fd)
-        return True
+        return _container_state_at(fd, name) == "installed"
     except FileNotFoundError:
         return False
     except OSError as exc:
         raise _unusable_storage(name, exc) from None
     finally:
         os.close(fd)
+
+
+def _container_state_at(fd: int, name: str) -> str:
+    if _incomplete_at(fd, name):
+        return "incomplete"
+    rootfs_fd = dirfd.opendir_at(fd, os.path.basename(container_rootfs(name)))
+    os.close(rootfs_fd)
+    return "installed"
 
 
 def resolve_container_path(spec: str, *, deref_leaf: bool = True) -> str:
@@ -727,30 +796,38 @@ def container_locks_for_spec_pair(
     return [ContainerLock(name, exclusive=modes[name], command=command) for name in sorted(modes)]
 
 
-def installed_containers() -> list[str]:
-    """Return sorted names of all installed containers (those with a rootfs).
-
-    Leftovers from interrupted installs (see container_incomplete_marker)
-    are not installed containers and are excluded. Unusable entries do not
-    prevent discovery of other containers.
-    """
+def discover_containers() -> tuple[list[str], list[str]]:
+    """Return sorted installed and incomplete names from the same storage walk."""
+    installed: list[str] = []
+    incomplete: list[str] = []
+    location = quote_path(CONTAINERS_DIR)
     try:
-        entries = os.listdir(CONTAINERS_DIR)
+        with contextlib.ExitStack() as pins:
+            parent = open_containers_dir()
+            pins.callback(os.close, parent)
+            for name in dirfd.listdir_at(parent):
+                if not is_valid_name(name):
+                    continue
+                try:
+                    fd = dirfd.opendir_at(parent, name)
+                    try:
+                        state = _container_state_at(fd, name)
+                    finally:
+                        os.close(fd)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    warn(f"Cannot inspect container '{name}': {escape_controls(str(exc))}")
+                else:
+                    (incomplete if state == "incomplete" else installed).append(name)
     except OSError as exc:
-        import errno
-
         if exc.errno in (errno.EACCES, errno.EPERM):
-            logging.getLogger(__name__).warning(
-                "Permission denied: cannot read containers directory '%s'", CONTAINERS_DIR
-            )
-        return []
-    installed = []
-    for name in sorted(entries):
-        if not is_valid_name(name):
-            continue
-        try:
-            if container_is_installed(name):
-                installed.append(name)
-        except (ChrootDistroError, OSError) as exc:
-            logging.getLogger(__name__).warning("Cannot inspect container '%s': %s", name, exc)
-    return installed
+            warn(f"Permission denied: cannot read containers directory '{location}'")
+        elif exc.errno != errno.ENOENT:
+            warn(f"Failed to list containers directory '{location}': {escape_controls(str(exc))}")
+    return installed, incomplete
+
+
+def installed_containers() -> list[str]:
+    """Return the names available for execution."""
+    return discover_containers()[0]

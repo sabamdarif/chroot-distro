@@ -167,7 +167,7 @@ def test_root_account_repair_and_identity_refresh_hold_session_lock(container_st
 
     def check_lock(operation):
         def checked(*args, **kwargs):
-            contender = holder_state.open_lock(paths.RUNTIME_DIR, "lifecycle", "box")
+            contender = holder_state.open_lock("lifecycle", "box")
             try:
                 with pytest.raises(BlockingIOError):
                     fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)

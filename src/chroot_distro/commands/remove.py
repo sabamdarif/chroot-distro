@@ -10,37 +10,39 @@ Sessions end the way `unmount` ends them, SIGTERM and then SIGKILL after a grace
 period, and a container with a process or a mount still standing afterwards is
 refused rather than deleted from under it.
 
-Deletion and progress counting use the bounded descriptor walkers in `dirfd`.
-`remove` pins both storage parents through the platform-anchor walk and refuses
-an initially linked container or rootfs before teardown. Runtime data goes first:
-its deletion failure keeps the container available for retry. Unlinking a file
-never changes its permissions, including when it is hardlinked outside the tree.
-`commands/reset.py` retains the path form of `_remove_path`; that form opens its
-parent by path and does not validate the storage ancestors.
+Deletion and progress counting use bounded descriptor walks. Runtime data goes
+first so its failure leaves the container available. Before deleting container
+contents, publish an incomplete marker and keep it until payload cleanup
+finishes. A retry can remove a marked directory even if its rootfs is gone.
 """
 
 import contextlib
 import os
 import sys
+from collections.abc import Callable
 
 import chroot_distro.helpers.mount_manager as mount_manager
 import chroot_distro.helpers.session as session
 from chroot_distro import dirfd
 from chroot_distro.exceptions import ChrootDistroError
 from chroot_distro.helpers import session_stop
+from chroot_distro.helpers.install_state import write_incomplete_marker
 from chroot_distro.locking import ContainerLock
 from chroot_distro.message import crit_error, log_error, log_info, quote_path
 from chroot_distro.names import require_valid_name
 from chroot_distro.paths import (
     container_data_dir,
     container_dir,
+    container_incomplete_marker,
     container_rootfs,
     open_containers_dir,
     open_runtime_data_dir,
 )
 
 
-def _remove_path(path: str, on_remove=None, *, dir_fd: int | None = None) -> bool:
+def _remove_path(
+    path: str, on_remove=None, *, dir_fd: int | None = None, check_mount: Callable[[int], None] | None = None
+) -> bool:
     """Remove one entry beneath a retained parent, reporting display paths."""
     parent, name = os.path.split(os.path.normpath(path))
     try:
@@ -53,7 +55,9 @@ def _remove_path(path: str, on_remove=None, *, dir_fd: int | None = None) -> boo
                 if on_remove is not None:
                     on_remove(os.path.join(path, rel) if rel else path)
 
-            return dirfd.rmtree_at(dir_fd, name, force=True, on_remove=_removed, on_error=lambda _rel, _exc: None)
+            return dirfd.rmtree_at(
+                dir_fd, name, force=True, check_mount=check_mount, on_remove=_removed, on_error=lambda _rel, _exc: None
+            )
     except FileNotFoundError:
         return True
     except OSError:
@@ -89,41 +93,49 @@ def _remove_one(container_name: str, verbose: bool) -> None:
     require_valid_name(container_name)
 
     rootfs_dir = container_rootfs(container_name)
-
-    if not os.path.isdir(rootfs_dir):
-        crit_error(f"container '{container_name}' is not installed.")
-        sys.exit(1)
+    rootfs_leaf = os.path.basename(rootfs_dir)
+    marker = os.path.basename(container_incomplete_marker(container_name))
 
     with ContainerLock(container_name, exclusive=True, command="remove"), contextlib.ExitStack() as pins:
         try:
             containers_fd = open_containers_dir()
             pins.callback(os.close, containers_fd)
-            rootfs_fd = dirfd.descend_at(containers_fd, (container_name, "rootfs"))
-            pins.callback(os.close, rootfs_fd)
+            container_fd = dirfd.opendir_at(containers_fd, container_name)
+            pins.callback(os.close, container_fd)
+            try:
+                rootfs_fd = dirfd.opendir_at(container_fd, rootfs_leaf)
+                pins.callback(os.close, rootfs_fd)
+            except FileNotFoundError:
+                rootfs_fd = None
+                dirfd.lstat_at(container_fd, marker)
+        except FileNotFoundError:
+            crit_error(f"container '{container_name}' is not installed.")
+            sys.exit(1)
         except OSError as exc:
             raise ChrootDistroError(f"Cannot open storage for container '{container_name}': {exc}") from exc
 
-        with session.lock(container_name) as state_fd:
-            session_stop.stop(container_name, rootfs_dir, state_fd)
+        if rootfs_fd is not None:
+            with session.lock(container_name) as state_fd:
+                session_stop.stop(container_name, rootfs_dir, state_fd)
+            if not os.path.samestat(os.fstat(rootfs_fd), dirfd.lstat_at(container_fd, rootfs_leaf)):
+                raise ChrootDistroError(f"Rootfs changed during removal of '{container_name}'.")
+        elif session.has_active_session(container_name):
+            raise ChrootDistroError(f"Container '{container_name}' still has an active session.")
+        check_container_mount = mount_manager.rootfs_mount_check(container_fd)
 
-        checked_fd = dirfd.descend_at(containers_fd, (container_name, "rootfs"))
-        try:
-            mount_manager.refuse_rootfs_mounts(checked_fd)
-        finally:
-            os.close(checked_fd)
-
+        check_runtime_mount = None
         try:
             data_fd = open_runtime_data_dir()
+            pins.callback(os.close, data_fd)
+            with contextlib.suppress(FileNotFoundError):
+                entry_fd = dirfd.open_entry_at(data_fd, container_name)
+                pins.callback(os.close, entry_fd)
+                check_runtime_mount = mount_manager.rootfs_mount_check(entry_fd)
         except FileNotFoundError:
             data_fd = None
         except OSError as exc:
             raise ChrootDistroError(f"Cannot open runtime data for container '{container_name}': {exc}") from exc
-        if data_fd is not None:
-            pins.callback(os.close, data_fd)
-
         log_info(f"Removing container '{container_name}'...")
-
-        from collections.abc import Callable
 
         from chroot_distro.progress import clear_bar, draw_count_bar, progress_active
 
@@ -152,12 +164,38 @@ def _remove_one(container_name: str, verbose: bool) -> None:
             on_remove = _on_remove
 
         try:
-            if data_fd is not None and not _remove_path(data_path, on_remove, dir_fd=data_fd):
+            if data_fd is not None and not _remove_path(
+                data_path, on_remove, dir_fd=data_fd, check_mount=check_runtime_mount
+            ):
                 log_error("Failed to remove runtime data. The container was kept; retry removal.")
                 sys.exit(1)
-            if not _remove_path(container_path, on_remove, dir_fd=containers_fd):
-                log_error("Finished with errors. Some files probably were not deleted.")
+            had_marker = dirfd.exists_at(container_fd, marker)
+            if not had_marker:
+                write_incomplete_marker(marker, dir_fd=container_fd)
+            remaining = False
+            for child in dirfd.listdir_at(container_fd):
+                if child != marker and not _remove_path(
+                    os.path.join(container_path, child), on_remove, dir_fd=container_fd, check_mount=check_container_mount
+                ):
+                    remaining = True
+            if remaining or not _remove_path(
+                os.path.join(container_path, marker),
+                on_remove if had_marker else None,
+                dir_fd=container_fd,
+                check_mount=check_container_mount,
+            ):
+                log_error(f"Could not finish removing '{container_name}'. Retry removal to clear its remaining files.")
                 sys.exit(1)
+            try:
+                if not os.path.samestat(os.fstat(container_fd), dirfd.lstat_at(containers_fd, container_name)):
+                    raise ChrootDistroError(f"Container directory changed during removal of '{container_name}'.")
+                os.rmdir(container_name, dir_fd=containers_fd)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    write_incomplete_marker(marker, dir_fd=container_fd)
+                raise
+            if on_remove is not None:
+                on_remove(container_path)
         finally:
             if show_progress:
                 clear_bar()

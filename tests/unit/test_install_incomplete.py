@@ -12,7 +12,7 @@ import tarfile
 import urllib.error
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -167,7 +167,7 @@ def test_interrupted_leftover_is_wiped_and_reinstalled(mock_log, mock_pull, cont
     assert not (rootfs / "partial-layer-data").exists()  # old remnants gone
     assert rootfs.is_dir()  # fresh install created a new rootfs
     mock_pull.assert_called_once()
-    mock_log.assert_any_call("Found remnants of an interrupted install of 'ubuntu'; removing and reinstalling...")
+    mock_log.assert_any_call("Found remnants of an interrupted install of 'ubuntu'. Removing and reinstalling...")
 
 
 def test_install_refuses_retry_if_rootfs_moves_during_mount_check(containers, monkeypatch, capsys):
@@ -299,3 +299,62 @@ def test_reset_preserves_rootfs_when_root_mount_is_still_live(containers, monkey
     with pytest.raises(SystemExit, match="1"):
         reset.command_reset(SimpleNamespace(container_name="box"))
     assert preserved.exists()
+
+
+@pytest.mark.parametrize("failure", ["clear", "pull"])
+def test_reset_keeps_saved_ref_and_marker_until_retry_succeeds(containers, monkeypatch, failure):
+    from chroot_distro import paths
+
+    container, rootfs, marker = _paths(containers, "box")
+    rootfs.mkdir(parents=True)
+    (rootfs / "content").touch()
+    manifest = container / "manifest.json"
+    original = {"image_ref": "example.com/testing:v1", "arch": "x86_64"}
+    manifest.write_text(json.dumps(original))
+    monkeypatch.setattr(reset, "ContainerLock", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(reset.session, "get_active_chroot_pids", lambda _: [])
+    monkeypatch.setattr(reset.session, "has_active_session", lambda _: False)
+    monkeypatch.setattr(reset.session_stop, "cleanup_idle", lambda *_: None)
+    monkeypatch.setattr(install, "IS_TERMUX", False)
+
+    def successful_pull(ref, rootfs_fd, *_args, **_kwargs):
+        assert ref == original["image_ref"]
+        assert marker.exists()
+        assert not (rootfs / "content").exists()
+        return original
+
+    pull = Mock(side_effect=successful_pull)
+    monkeypatch.setattr(install, "pull_image", pull)
+    args = SimpleNamespace(container_name="box")
+    with monkeypatch.context() as fault:
+        if failure == "clear":
+            fault.setattr(install, "clear_incomplete_rootfs", Mock(side_effect=OSError("injected")))
+        else:
+            fault.setattr(install, "pull_image", Mock(side_effect=RuntimeError("injected")))
+        with pytest.raises(SystemExit, match="1"):
+            reset.command_reset(args)
+
+    pull.assert_not_called()
+    assert marker.exists()
+    assert (rootfs / "content").exists() == (failure == "clear")
+    assert json.loads(manifest.read_text()) == original
+    assert paths.discover_containers() == ([], ["box"])
+    reset.command_reset(args)
+    pull.assert_called_once()
+    assert paths.discover_containers() == (["box"], [])
+
+
+def test_active_reset_leaves_rootfs_and_manifest_unchanged(containers, monkeypatch):
+    container, rootfs, marker = _paths(containers, "box")
+    rootfs.mkdir(parents=True)
+    kept = rootfs / "content"
+    kept.touch()
+    manifest = container / "manifest.json"
+    manifest.write_text('{"image_ref":"alpine:latest"}')
+    monkeypatch.setattr(reset, "ContainerLock", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(reset.session, "get_active_chroot_pids", lambda _: [123])
+    with pytest.raises(SystemExit, match="1"):
+        reset.command_reset(SimpleNamespace(container_name="box"))
+    assert kept.is_file()
+    assert not marker.exists()
+    assert manifest.read_text() == '{"image_ref":"alpine:latest"}'

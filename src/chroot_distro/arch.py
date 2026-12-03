@@ -89,7 +89,7 @@ def needs_emulation(image_arch: str, host_arch: str = "") -> bool:
     return True
 
 
-def _elf_arch(path: str) -> str:
+def _elf_arch(path: str | int) -> str:
     """Return the arch name for an ELF binary, or '' on failure."""
     try:
         with open(path, "rb") as fh:
@@ -103,17 +103,19 @@ def _elf_arch(path: str) -> str:
         return ""
 
 
-def detect_installed_arch(container_name_or_rootfs: str) -> str:
+def detect_installed_arch(container_name_or_rootfs: str, *, root_fd: int | None = None) -> str:
     """Detect CPU architecture of an installed container by reading ELF headers.
 
     Accepts either a plain container name (resolved via paths.container_rootfs)
-    or a full path to the rootfs directory.
+    or a full path to the rootfs directory. Pass a pinned descriptor when one
+    is already available.
     """
+    from chroot_distro import dirfd
+    from chroot_distro.paths import container_rootfs, open_guest_regular
+
     if os.sep in container_name_or_rootfs or container_name_or_rootfs.startswith("/"):
         root = container_name_or_rootfs
     else:
-        from chroot_distro.paths import container_rootfs
-
         root = container_rootfs(container_name_or_rootfs)
 
     candidates = [
@@ -127,10 +129,24 @@ def detect_installed_arch(container_name_or_rootfs: str) -> str:
         "/bin/su",
         "/bin/busybox",
     ]
-    for rel in candidates:
-        arch = _elf_arch(root + rel)
-        if arch:
-            return arch
+    with_owned_fd = root_fd is None
+    if root_fd is None:
+        try:
+            root_fd = dirfd.opendir(root)
+        except OSError:
+            return "unknown"
+    try:
+        for rel in candidates:
+            try:
+                fd = open_guest_regular(root_fd, rel)
+            except OSError:
+                continue
+            arch = _elf_arch(fd)
+            if arch:
+                return arch
+    finally:
+        if with_owned_fd:
+            os.close(root_fd)
     return "unknown"
 
 

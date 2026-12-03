@@ -2,17 +2,15 @@
 # Copyright (C) 2025-2026 Md Arif
 """`chroot-distro list`: what is installed, how big it is, whether it is in use.
 
-`list` runs unelevated on Termux. It reads advisory holder details without
-acquiring any container locks.
+`list` runs unelevated on Termux. It probes visible locks and reads advisory
+holder details without creating state.
 
 Any entry at `.install-incomplete` makes a directory unavailable for execution.
 It is listed separately even if no rootfs was created. Invalid container names
 and storage that fails the guarded walk are excluded.
 
-`_rootfs_size_bytes` is `du -sb -x` in Python, apparent sizes from lstat and pruning
-at a filesystem boundary, so a mount under the rootfs is not counted into the
-container's own size. An unreadable manifest leaves the container name as its
-reported source.
+Rootfs sizes are apparent sizes on the root filesystem's device. An unreadable
+manifest yields an error for that container.
 
 `_read_manifest_info` opens the manifest once and both the table row and the
 `--json` document read that one record, so the SOURCE column and the JSON `source`
@@ -23,17 +21,17 @@ at display time.
 """
 
 import errno
-import json
 import os
 import typing
 from dataclasses import dataclass
 
-from chroot_distro.constants import CONTAINERS_DIR, PROGRAM_NAME
-from chroot_distro.exceptions import ChrootDistroError
+from chroot_distro import dirfd
+from chroot_distro.commands.login.env import image_config_from_manifest, manifest_arch, manifest_has_command
+from chroot_distro.constants import PROGRAM_NAME
 from chroot_distro.locking import container_busy_status
 from chroot_distro.message import C, emit_json, escape_controls, msg, quote_path, stdout_output, warn
-from chroot_distro.names import is_valid_name
-from chroot_distro.paths import container_is_installed, container_manifest, container_rootfs, is_install_incomplete
+from chroot_distro.paths import discover_containers as _iter_container_names
+from chroot_distro.paths import open_container_rootfs, read_container_manifest
 from chroot_distro.progress import fmt_size, loading_line
 
 
@@ -55,6 +53,10 @@ class _ManifestInfo:
     user: str = ""
     workdir: str = ""
     ports: tuple[str, ...] = ()
+    present: bool = False
+    reported_arch: str = ""
+    has_command: bool = False
+    error: str | None = None
 
 
 @dataclass(frozen=True)
@@ -67,71 +69,8 @@ class _ContainerRow:
     manifest: _ManifestInfo = _ManifestInfo()
 
 
-def _iter_container_names() -> tuple[list[str], list[str]]:
-    """Return (installed, incomplete) container names, each sorted.
-
-    A directory carrying the .install-incomplete marker is a leftover from
-    an interrupted install, not an installed container. It is reported
-    separately so `list` can mention it without presenting it as usable.
-    """
-    try:
-        entries = sorted(e for e in os.listdir(CONTAINERS_DIR) if is_valid_name(e))
-    except OSError as exc:
-        if exc.errno in (errno.EACCES, errno.EPERM):
-            warn(f"Permission denied: cannot read containers directory '{quote_path(CONTAINERS_DIR)}'")
-        elif exc.errno != errno.ENOENT:
-            warn(f"Failed to list containers directory '{quote_path(CONTAINERS_DIR)}': {escape_controls(str(exc))}")
-        return [], []
-    installed, incomplete = [], []
-    for name in entries:
-        try:
-            if is_install_incomplete(name):
-                incomplete.append(name)
-            elif container_is_installed(name):
-                installed.append(name)
-        except (ChrootDistroError, OSError) as exc:
-            warn(f"Cannot inspect container '{quote_path(name)}': {escape_controls(str(exc))}")
-    return installed, incomplete
-
-
-def _same_device(path: str, dev: int) -> bool:
-    """Return True if *path* is on the same device as *dev*."""
-    try:
-        return os.lstat(path).st_dev == dev
-    except OSError:
-        return False
-
-
-def _rootfs_size_bytes(rootfs: str) -> int:
-    """Calculate total apparent size in bytes, staying on one filesystem.
-
-    Equivalent to ``du -sb -x -- <rootfs>`` but without the external binary.
-    Uses ``os.lstat()`` to get apparent file sizes and respects filesystem
-    boundaries (the ``-x`` flag behavior).
-    """
-    try:
-        root_dev = os.lstat(rootfs).st_dev
-    except OSError as exc:
-        warn(f"Failed to stat rootfs directory '{quote_path(rootfs)}': {escape_controls(str(exc))}")
-        return 0
-
-    total = 0
-    for dirpath, dirnames, filenames in os.walk(rootfs, followlinks=False):
-        # -x behavior: prune directories on different filesystems
-        dirnames[:] = [d for d in dirnames if _same_device(os.path.join(dirpath, d), root_dev)]
-        try:
-            total += os.lstat(dirpath).st_size
-        except OSError as exc:
-            warn(f"Failed to lstat directory '{quote_path(dirpath)}': {escape_controls(str(exc))}")
-        # Count all files (and symlinks, sockets, etc.)
-        for filename in filenames:
-            fpath = os.path.join(dirpath, filename)
-            try:
-                total += os.lstat(fpath).st_size
-            except OSError as exc:
-                warn(f"Failed to lstat file '{quote_path(fpath)}': {escape_controls(str(exc))}")
-                continue
-    return total
+def _rootfs_size_bytes(root_fd: int) -> int:
+    return dirfd.count_tree_at(root_fd, apparent_size=True)
 
 
 def _read_manifest_info(name: str) -> _ManifestInfo:
@@ -141,27 +80,46 @@ def _read_manifest_info(name: str) -> _ManifestInfo:
     still installed, so the row reports what it knows and the reason goes to a
     warning.
     """
-    manifest_path = container_manifest(name)
-    if not os.path.isfile(manifest_path):
+    try:
+        data = read_container_manifest(name)
+    except FileNotFoundError:
         return _ManifestInfo()
-    try:
-        with open(manifest_path, encoding="utf-8") as fh:
-            raw = fh.read()
     except OSError as exc:
-        if exc.errno in (errno.EACCES, errno.EPERM):
-            return _ManifestInfo(source=name)
-        warn(f"Failed to read manifest '{quote_path(manifest_path)}': {escape_controls(str(exc))}")
-        return _ManifestInfo(source="unknown")
-    try:
-        data: dict[str, typing.Any] = json.loads(raw) if raw.strip() else {}
-    except json.JSONDecodeError as exc:
-        warn(f"Failed to parse manifest '{quote_path(manifest_path)}': {escape_controls(str(exc))}")
-        return _ManifestInfo(source="unknown")
+        source = name if exc.errno in (errno.EACCES, errno.EPERM) else "unknown"
+        return _ManifestInfo(source=source, present=True, error=f"cannot read manifest.json: {exc}")
+    except (ValueError, RecursionError) as exc:
+        return _ManifestInfo(source="unknown", present=True, error=f"invalid manifest.json: {exc}")
 
-    cfg = (data.get("image_config") or {}).get("config") or {}
-    labels = cfg.get("Labels") or {}
-    image_ref = str(data.get("image_ref") or "")
-    arch = str(data.get("arch") or "")
+    issues: list[str] = []
+
+    def string(fields: dict, key: str) -> str:
+        value = fields.get(key)
+        if value is None:
+            return ""
+        if not isinstance(value, str):
+            issues.append(f"{key} must be a string")
+            return ""
+        return value
+
+    def mapping(fields: dict, key: str) -> dict:
+        value = fields.get(key)
+        if value is None:
+            return {}
+        if not isinstance(value, dict):
+            issues.append(f"{key} must be an object")
+            return {}
+        return value
+
+    try:
+        cfg = image_config_from_manifest(data)
+    except ValueError as exc:
+        issues.append(str(exc))
+        cfg = {}
+    labels = mapping(cfg, "Labels")
+    image_ref = string(data, "image_ref")
+    arch = string(data, "arch")
+    image = data.get("image_config")
+    image_arch = string(image, "architecture") if isinstance(image, dict) and not arch else ""
     if image_ref.lower().startswith(("http://", "https://")):
         source = "URL archive"
         image_ref = ""
@@ -171,32 +129,42 @@ def _read_manifest_info(name: str) -> _ManifestInfo:
         source = f"{image_ref} ({arch})"
     else:
         source = image_ref
+    source_url = string(labels, "org.opencontainers.image.source")
+    image_type = string(labels, "IMAGE_TYPE")
+    user = string(cfg, "User")
+    workdir = string(cfg, "WorkingDir")
+    ports = tuple(sorted(mapping(cfg, "ExposedPorts")))
     return _ManifestInfo(
         source=source,
         image_ref=image_ref,
         arch=arch,
-        source_url=labels.get("org.opencontainers.image.source", ""),
-        image_type=labels.get("IMAGE_TYPE", ""),
-        user=cfg.get("User", ""),
-        workdir=cfg.get("WorkingDir", ""),
-        ports=tuple(sorted((cfg.get("ExposedPorts") or {}).keys())),
+        source_url=source_url,
+        image_type=image_type,
+        user=user,
+        workdir=workdir,
+        ports=ports,
+        present=True,
+        reported_arch=manifest_arch({"arch": arch or image_arch}),
+        has_command=manifest_has_command(cfg),
+        error="invalid manifest.json: " + ", ".join(issues) if issues else None,
     )
 
 
-def _read_image_source(name: str) -> str:
-    return _read_manifest_info(name).source
-
-
 def _container_row(name: str) -> _ContainerRow:
-    rootfs = container_rootfs(name)
     size_bytes = 0
     try:
-        size_bytes = _rootfs_size_bytes(rootfs)
+        root_fd = open_container_rootfs(name)
+        try:
+            size_bytes = _rootfs_size_bytes(root_fd)
+        finally:
+            os.close(root_fd)
         size = fmt_size(size_bytes)
     except OSError as exc:
         warn(f"Failed to calculate rootfs size for '{quote_path(name)}': {escape_controls(str(exc))}")
         size = "?"
     manifest = _read_manifest_info(name)
+    if manifest.error:
+        warn(f"Container '{name}': {escape_controls(manifest.error)}")
     return _ContainerRow(
         name=name,
         size=size,
@@ -245,6 +213,7 @@ def _row_document(row: _ContainerRow) -> dict[str, typing.Any]:
         "user": m.user or None,
         "workdir": m.workdir or None,
         "ports": list(m.ports),
+        "metadata_error": m.error,
     }
 
 
@@ -300,13 +269,13 @@ def command_list(args) -> None:
                     continue
                 msg(f"  {C['GREEN']}{quote_path(row.name)}{C['RST']}:")
                 if info.source_url:
-                    msg(f"    {C['CYAN']}Source:{C['RST']}  {escape_controls(str(info.source_url))}")
+                    msg(f"    {C['CYAN']}Source:{C['RST']}  {escape_controls(info.source_url)}")
                 if info.image_type:
-                    msg(f"    {C['CYAN']}Type:{C['RST']}    {escape_controls(str(info.image_type))}")
+                    msg(f"    {C['CYAN']}Type:{C['RST']}    {escape_controls(info.image_type)}")
                 if info.user:
-                    msg(f"    {C['CYAN']}User:{C['RST']}    {escape_controls(str(info.user))}")
+                    msg(f"    {C['CYAN']}User:{C['RST']}    {escape_controls(info.user)}")
                 if info.workdir:
-                    msg(f"    {C['CYAN']}WorkDir:{C['RST']} {quote_path(str(info.workdir))}")
+                    msg(f"    {C['CYAN']}WorkDir:{C['RST']} {quote_path(info.workdir)}")
                 if info.ports:
                     msg(f"    {C['CYAN']}Ports:{C['RST']}   {', '.join(map(escape_controls, info.ports))}")
         msg()
@@ -314,9 +283,9 @@ def command_list(args) -> None:
     if incomplete:
         msg()
         names = ", ".join(map(quote_path, incomplete))
-        msg(f"{C['YELLOW']}Interrupted install(s) (not usable): {names}{C['RST']}")
+        msg(f"{C['YELLOW']}Incomplete container(s): {names}{C['RST']}")
         msg(
-            f"{C['CYAN']}Re-run {C['GREEN']}{PROGRAM_NAME} install <ref> --name <name>{C['CYAN']} "
-            f"to redo, or {C['GREEN']}{PROGRAM_NAME} remove <name>{C['CYAN']} to clean up.{C['RST']}"
+            f"{C['CYAN']}Retry the install or reset, or run {C['GREEN']}{PROGRAM_NAME} remove <name>{C['CYAN']} "
+            f"to clear partial state.{C['RST']}"
         )
     msg()

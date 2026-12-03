@@ -1,35 +1,37 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2025-2026 Md Arif
-"""`chroot-distro reset`: delete the rootfs and install the same image again.
+"""`chroot-distro reset`: clear the rootfs and install the same image again.
 
 Reset requires a registry tag in `manifest.json`. Validate the reference and
 architecture before removing the rootfs, then call the registry install path
 under the existing container name and lock.
 
-Sessions and mounts are checked under an exclusive `ContainerLock`. Reset
-retires idle session state before it replaces the rootfs. Removal is
-`remove.py`'s `_remove_path`; a tree it cannot finish is reported, swept once more
-best-effort, and then installed over, because the install writes the same paths
-again anyway.
+Check sessions and mounts under an exclusive `ContainerLock`. The installer
+marks the pinned rootfs incomplete before clearing it and retains the old
+manifest until it can publish the replacement. A failed reset can be retried
+using the saved registry tag.
 """
 
 import contextlib
-import json
 import os
-import shutil
 import sys
 
 import chroot_distro.helpers.mount_manager as mount_manager
 import chroot_distro.helpers.session as session
+from chroot_distro import dirfd
 from chroot_distro.arch import get_device_cpu_arch, normalize_arch
 from chroot_distro.commands.install import _run_install
-from chroot_distro.commands.remove import _remove_path
 from chroot_distro.helpers import session_stop
 from chroot_distro.helpers.docker import InvalidReferenceError, parse_tag_reference
 from chroot_distro.locking import ContainerLock
-from chroot_distro.message import crit_error, log_info, warn
+from chroot_distro.message import crit_error, escape_controls
 from chroot_distro.names import require_valid_name
-from chroot_distro.paths import container_is_installed, container_manifest, container_rootfs, open_container_rootfs
+from chroot_distro.paths import (
+    container_incomplete_marker,
+    container_rootfs,
+    open_container_dir,
+    read_container_manifest,
+)
 
 
 def command_reset(args) -> None:
@@ -39,21 +41,23 @@ def command_reset(args) -> None:
     require_valid_name(container_name)
 
     rootfs_dir = container_rootfs(container_name)
-    manifest_path = container_manifest(container_name)
-
-    with ContainerLock(container_name, exclusive=True, command="reset"):
-        if not container_is_installed(container_name):
+    with ContainerLock(container_name, exclusive=True, command="reset"), contextlib.ExitStack() as pins:
+        try:
+            container_fd = open_container_dir(container_name)
+            pins.callback(os.close, container_fd)
+            try:
+                rootfs_fd = dirfd.opendir_at(container_fd, os.path.basename(rootfs_dir))
+                pins.callback(os.close, rootfs_fd)
+            except FileNotFoundError:
+                rootfs_fd = None
+                dirfd.lstat_at(container_fd, os.path.basename(container_incomplete_marker(container_name)))
+        except FileNotFoundError:
             crit_error(f"container '{container_name}' is not installed.")
             sys.exit(1)
 
-        manifest_data = None
-        if os.path.isfile(manifest_path):
-            try:
-                with open(manifest_path, encoding="utf-8") as fh:
-                    manifest_data = json.load(fh)
-            except (OSError, ValueError, RecursionError):
-                pass
-        if not isinstance(manifest_data, dict):
+        try:
+            manifest_data = read_container_manifest(container_name, dir_fd=container_fd)
+        except (OSError, ValueError, RecursionError):
             manifest_data = {}
         raw_ref = manifest_data.get("image_ref")
         image_ref = raw_ref if isinstance(raw_ref, str) else ""
@@ -78,22 +82,18 @@ def command_reset(args) -> None:
             sys.exit(1)
 
         try:
-            session_stop.cleanup_idle(container_name, rootfs_dir)
+            if rootfs_fd is not None:
+                session_stop.cleanup_idle(container_name, rootfs_dir)
             mount_manager.ensure_no_mounts(rootfs_dir)
-            rootfs_fd = open_container_rootfs(container_name)
-            try:
-                mount_manager.refuse_rootfs_mounts(rootfs_fd)
-            finally:
-                os.close(rootfs_fd)
-        except Exception as e:
-            crit_error(f"Failed mount safety check: {e}")
+            if rootfs_fd is not None:
+                checked_fd = dirfd.opendir_at(container_fd, os.path.basename(rootfs_dir))
+                pins.callback(os.close, checked_fd)
+                if not os.path.samestat(os.fstat(rootfs_fd), os.fstat(checked_fd)):
+                    raise OSError("rootfs changed during mount cleanup")
+                mount_manager.refuse_rootfs_mounts(checked_fd)
+                rootfs_fd = checked_fd
+        except Exception as exc:
+            crit_error(f"Failed mount safety check: {escape_controls(str(exc))}")
             sys.exit(1)
 
-        log_info(f"Removing rootfs of '{container_name}'...")
-
-        if not _remove_path(rootfs_dir):
-            warn("Finished with errors. Some files could not be deleted. Proceeding anyway.")
-            with contextlib.suppress(OSError):
-                shutil.rmtree(rootfs_dir, ignore_errors=True)
-
-        _run_install(container_name, image_ref, None, None, dist_arch)
+        _run_install(container_name, image_ref, None, None, dist_arch, reset_from=(container_fd, rootfs_fd))

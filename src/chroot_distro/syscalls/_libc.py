@@ -95,12 +95,33 @@ def link_at(src_fd: int | None, src: str, dst_fd: int | None, dst: str) -> None:
     check_syscall(result, "linkat")
 
 
+# Bionic before API 30 lacks the wrapper. Use the process ABI's syscall number.
+def _renameat2_number() -> int | None:
+    if sys.platform not in ("linux", "android"):
+        return None
+    abi = getattr(sys.implementation, "_multiarch", "")
+    machine = abi.split("-", 1)[0] or os.uname().machine
+    if ctypes.sizeof(ctypes.c_void_p) == 4:
+        if machine.startswith(("arm", "aarch64")):
+            return 382
+        if machine == "x86_64" and abi.endswith("x32"):
+            return 0x40000000 | 316
+        if machine == "x86_64" or machine in ("i386", "i486", "i586", "i686"):
+            return 353
+    return {"aarch64": 276, "riscv64": 276, "x86_64": 316}.get(machine)
+
+
 def rename_noreplace_at(src_fd: int, src: str, dst_fd: int, dst: str) -> None:
     """Move an entry while preserving any entry at the destination name."""
     rename = getattr(get_libc(), "renameat2", None)
-    if rename is None:
-        raise OSError(_errno_mod.ENOSYS, "renameat2 is unavailable")
-    check_syscall(rename(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), 1), "renameat2")
+    if rename is not None:
+        result = rename(src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), 1)
+    else:
+        number = _renameat2_number()
+        if number is None:
+            raise OSError(_errno_mod.ENOSYS, "renameat2 is unavailable")
+        result = syscall_libc().syscall(ctypes.c_long(number), src_fd, os.fsencode(src), dst_fd, os.fsencode(dst), 1)
+    check_syscall(result, "renameat2")
 
 
 # Python 3.10-3.11 backports for os.unshare / os.setns

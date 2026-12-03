@@ -2,7 +2,7 @@
 # Copyright (C) 2025-2026 Md Arif
 """Serialize per-container mount setup and stop with host-owned state.
 
-The protected lock is keyed by store and container name. The yielded data
+The protected lock is keyed by container name. The yielded data
 directory pin is still used to find an older authenticated namespace holder.
 Saved mount options belong to one boot, storage identity and mount generation.
 Only a live reservation in that generation permits another session to adopt
@@ -57,7 +57,7 @@ def lock(name: str) -> Iterator[int]:
     require_valid_name(name)
     with contextlib.ExitStack() as stack:
         try:
-            lock_fd = holder_state.open_lock(paths.RUNTIME_DIR, "lifecycle", name)
+            lock_fd = holder_state.open_lock("lifecycle", name)
             stack.callback(os.close, lock_fd)
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             stack.callback(fcntl.flock, lock_fd, fcntl.LOCK_UN)

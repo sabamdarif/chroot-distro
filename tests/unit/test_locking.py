@@ -214,11 +214,11 @@ def test_acquire_shares_legacy_lock_without_reading_or_rewriting_it(lock_tree):
 
 
 def test_container_lock_lifecycle(lock_tree):
-    lock_path = lock_tree / "my_container.lock"
+    lock_key = (os.getpid(), "container:my_container")
 
     lock1 = ContainerLock("my_container", exclusive=False, command="login")
     assert lock1.acquire() is True
-    assert str(lock_path) not in _held_exclusive
+    assert lock_key not in _held_exclusive
 
     lock2 = ContainerLock("my_container", exclusive=False, command="run")
     assert lock2.acquire() is True
@@ -231,7 +231,7 @@ def test_container_lock_lifecycle(lock_tree):
     lock2.release()
 
     assert lock3.acquire() is True
-    assert str(lock_path) in _held_exclusive
+    assert lock_key in _held_exclusive
 
     lock4 = ContainerLock("my_container", exclusive=False, command="login")
     with patch("chroot_distro.locking._held_exclusive", set()):
@@ -250,7 +250,7 @@ def test_container_lock_lifecycle(lock_tree):
         pass
 
     lock3.release()
-    assert str(lock_path) not in _held_exclusive
+    assert lock_key not in _held_exclusive
 
 
 def test_build_lock(lock_tree):
@@ -328,7 +328,7 @@ def test_holder_publication_failure_cleans_up_without_corrupting_locks(lock_tree
             lock.acquire()
         with open(lock.lock_path, "r+") as peer:
             fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        assert lock.lock_path not in _held_exclusive
+        assert lock._exclusive_key() not in _held_exclusive
     else:
         with lock, open(lock.lock_path, "r+") as peer, pytest.raises(BlockingIOError):
             fcntl.flock(peer, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -528,3 +528,80 @@ def test_private_container_lock_errors_fail_closed(lock_tree, monkeypatch):
     with pytest.raises(LockConflictError, match="protected lock"):
         ContainerLock("box", exclusive=False, command="login").acquire()
     assert not lock_tree.exists()
+
+
+@pytest.mark.parametrize("termux_list", [False, True])
+def test_status_ignores_released_lock_with_a_live_pid(lock_tree, monkeypatch, termux_list):
+    monkeypatch.setattr(locking, "IS_TERMUX", termux_list)
+    with ContainerLock("box", exclusive=False, command="login"):
+        assert locking.container_busy_status("box") == f"in use (PID {os.getpid()}: login)"
+    assert _hint("box.lock")
+    assert locking.container_busy_status("box") == "idle"
+
+
+def test_status_counts_detached_session_without_creating_state(lock_tree, protected_runtime, monkeypatch):
+    from chroot_distro.helpers import session_registry
+
+    monkeypatch.setattr(locking, "IS_TERMUX", False)
+    assert locking.container_busy_status("box") == "idle"
+    assert not protected_runtime.exists()
+    assert not lock_tree.exists()
+    monkeypatch.setattr(session_registry, "active_sessions", lambda *args, **kwargs: [{"pid": 42, "kind": "run"}])
+    assert locking.container_busy_status("box") == "in use (PID 42: run)"
+    assert not protected_runtime.exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX flock and fork")
+@pytest.mark.parametrize("part", ["file", "locks", "runtime", "prefix", "ancestor"])
+def test_termux_replacement_cannot_split_protected_lock(tmp_path, monkeypatch, part):
+    from chroot_distro import paths
+
+    app = tmp_path / "app"
+    prefix = app / "files/usr"
+    runtime = prefix / "var/lib/chroot-distro"
+    legacy = runtime / "locks"
+    runtime.mkdir(parents=True)
+    monkeypatch.setattr(paths, "IS_TERMUX", True)
+    monkeypatch.setattr(paths, "TERMUX_PREFIX", str(prefix))
+    monkeypatch.setattr(locking, "RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(locking, "LOCKS_DIR", str(legacy))
+
+    entry = {"file": legacy / "box.lock", "locks": legacy, "runtime": runtime, "prefix": prefix, "ancestor": app}[part]
+    with ContainerLock("box", exclusive=True, command="reset") as holder:
+        assert holder._guard_fd is not None and legacy.is_dir()
+        entry.rename(entry.with_name(entry.name + "-previous"))
+        if part == "file":
+            entry.touch()
+        else:
+            legacy.mkdir(parents=True)
+        child = os.fork()
+        if child == 0:
+            try:
+                contender = ContainerLock("box", exclusive=True, command="remove")
+                os._exit(1 if contender.acquire() else 0)
+            except BaseException:
+                os._exit(2)
+        assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+
+    with ContainerLock("box", exclusive=True, command="remove"):
+        pass
+
+
+def test_legacy_termux_hint_walk_refuses_symlinked_prefix_ancestor(tmp_path, monkeypatch):
+    from chroot_distro import paths
+
+    alias = tmp_path / "alias"
+    actual = tmp_path / "actual"
+    outside = actual / "usr/var/lib/chroot-distro"
+    outside.mkdir(parents=True)
+    alias.symlink_to(actual, target_is_directory=True)
+    prefix = alias / "usr"
+    runtime = prefix / "var/lib/chroot-distro"
+    monkeypatch.setattr(paths, "IS_TERMUX", True)
+    monkeypatch.setattr(paths, "TERMUX_PREFIX", str(prefix))
+    monkeypatch.setattr(locking, "RUNTIME_DIR", str(runtime))
+    monkeypatch.setattr(locking, "LOCKS_DIR", str(runtime / "locks"))
+
+    with ContainerLock("box", exclusive=True, command="remove") as holder:
+        assert holder._guard_fd is not None
+        assert not (outside / "locks").exists()

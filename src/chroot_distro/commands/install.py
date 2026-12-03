@@ -10,11 +10,10 @@ URL path with the longest recognized suffix stripped. A source without an
 inferable name requires `--name`. Archives can supply a registry tag for reset.
 
 The container and rootfs are pinned for marker, metadata, extraction and guest
-configuration writes. The marker is atomically published and synced before
-creating a rootfs or clearing a retry. Failures retain marked data; retry clears
-only children of the pinned rootfs. Completion verifies storage identities and syncs marker
-removal, attempting restoration if finalization fails. These checks do not
-prevent an active writer from changing names after the final check.
+configuration writes. Publish and sync the marker before creating or clearing
+a rootfs. A retry clears only children of the pinned rootfs. Completion checks
+storage identities and syncs marker removal, attempting restoration if
+finalization fails. Reset retains the old manifest until replacement.
 
 An archive downloaded from a URL stays on one anonymous file descriptor from
 download through extraction.
@@ -312,8 +311,9 @@ def _run_install(
     insecure: bool = False,
     *,
     require_platform: bool = False,
+    reset_from: tuple[int, int | None] | None = None,
 ) -> None:
-    """Inner install logic, called with the container lock already held."""
+    """Install under the container lock, optionally replacing a pinned rootfs."""
     rootfs_dir = container_rootfs(install_name)
     incomplete_marker = container_incomplete_marker(install_name)
 
@@ -324,15 +324,21 @@ def _run_install(
     rootfs_fd = None
     interrupted = False
     try:
-        container_fd = open_container_dir(install_name, create=True)
-        try:
-            dirfd.lstat_at(container_fd, marker)
-        except FileNotFoundError:
-            incomplete = False
+        if reset_from is None:
+            container_fd = open_container_dir(install_name, create=True)
+            try:
+                dirfd.lstat_at(container_fd, marker)
+            except FileNotFoundError:
+                incomplete = False
+            else:
+                incomplete = True
+            with contextlib.suppress(FileNotFoundError):
+                rootfs_fd = dirfd.opendir_at(container_fd, rootfs_leaf)
         else:
+            container_fd = os.dup(reset_from[0])
+            if reset_from[1] is not None:
+                rootfs_fd = os.dup(reset_from[1])
             incomplete = True
-        with contextlib.suppress(FileNotFoundError):
-            rootfs_fd = dirfd.opendir_at(container_fd, rootfs_leaf)
 
         if rootfs_fd is not None and not incomplete:
             msg()
@@ -360,10 +366,14 @@ def _run_install(
             rootfs_fd = create_install_rootfs(container_fd, rootfs_leaf, marker, incomplete=incomplete)
         else:
             write_incomplete_marker(marker, dir_fd=container_fd)
-            log_info(f"Found remnants of an interrupted install of '{install_name}'; removing and reinstalling...")
+            if reset_from is None:
+                log_info(f"Found remnants of an interrupted install of '{install_name}'. Removing and reinstalling...")
+            else:
+                log_info(f"Clearing rootfs of '{install_name}'...")
             clear_incomplete_rootfs(install_name, container_fd, rootfs_fd)
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(manifest_leaf, dir_fd=container_fd)
+        if reset_from is None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(manifest_leaf, dir_fd=container_fd)
 
         if local_path is not None:
             log_info("Extracting rootfs from archive...")

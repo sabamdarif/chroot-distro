@@ -103,9 +103,9 @@ def test_installed_containers_permission_denied(monkeypatch):
     def _deny_listdir(*_args, **_kwargs):
         raise OSError(errno.EACCES, "Permission denied")
 
-    monkeypatch.setattr("os.listdir", _deny_listdir)
+    monkeypatch.setattr("chroot_distro.paths.open_containers_dir", _deny_listdir)
 
-    with patch("logging.Logger.warning") as mock_warn:
+    with patch("chroot_distro.paths.warn") as mock_warn:
         from chroot_distro.paths import installed_containers
 
         assert installed_containers() == []

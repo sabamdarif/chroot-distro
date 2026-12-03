@@ -335,6 +335,11 @@ Aliases: li, ls
 ```
 
 Show installed containers with their size, image source, and whether they are in use.
+Rooted reports check live sessions and command locks. On Termux, unelevated
+`list` can report visible command locks, and `ps` verifies live sessions.
+Text and JSON report incomplete containers separately. Quiet output includes
+only usable container names. If a manifest is damaged, the container stays in
+the report. JSON puts the diagnostic in `metadata_error` on that row.
 
 | Option            | Description                                                                                                                                   |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -411,7 +416,11 @@ chroot-distro sync ./dotfiles/ ubuntu:/home/user/ --chown user:user
 chroot-distro rename OLDNAME NEWNAME
 ```
 
-Rename a container.
+Rename an idle container and move its runtime data, including the detached run
+log, to the new name. Both destination names must be free. The kernel and
+filesystem must support rename without replacement. If an interrupted rename
+left runtime data under the new name and the container under the original name,
+inspect the two locations before retrying.
 
 | Option          | Description       |
 | --------------- | ----------------- |
@@ -457,7 +466,8 @@ Wipe a container and reinstall it from the registry tag recorded in its manifest
 All data inside is lost. An archive install needs a recorded registry tag for
 reset. Older installations can still have the download URL in `manifest.json`.
 `list` and `info` show `URL archive` for those entries, and `reset` refuses them
-before removing any data. The existing manifest file is left as stored.
+before removing any data. A failed reset that started clearing the rootfs leaves
+the container incomplete and retains the registry tag for retry with `reset`.
 
 | Option          | Description       |
 | --------------- | ----------------- |
@@ -784,7 +794,8 @@ Delete a container and all its data. There is no confirmation and no undo. Activ
 Removal refuses symlinks in storage below the configured Linux data directory
 or Termux prefix. Runtime data is deleted before the container tree. If runtime
 cleanup fails, the container is kept so you can correct the error and retry.
-An error during container deletion can leave a partially removed tree.
+Once container deletion starts, a partial tree appears as incomplete in
+`list`. Run `remove` again to clear it.
 
 | Option            | Description             |
 | ----------------- | ----------------------- |
@@ -854,7 +865,7 @@ Inside the data folder:
 | --------------------------------- | ------------------------------------------ |
 | `containers/<name>/rootfs/`       | The container's filesystem                 |
 | `containers/<name>/manifest.json` | Image info used by `reset` and `run`       |
-| `locks/`                          | Lock files preventing conflicting commands |
+| `locks/`                          | Legacy locks and advisory command details  |
 
 Container lock files remain after `remove` and are reused if you reinstall
 with the same name. Separate `.info` files provide advisory holder details.
@@ -863,7 +874,11 @@ commands and inspect the entry before removing it.
 
 Container and session coordination, saved mount options, and namespace holder
 records use protected host storage under `/run/chroot-distro` on Linux and
-`/mnt/chroot-distro` on Termux. Only live reservations for the same mount
+`/mnt/chroot-distro` on Termux. Container and lifecycle locks are host-wide
+for each name, including across separate data directories. Commands that use
+the image cache also share one host-wide lock for cache cleanup. Stop older
+running commands before changing versions so every command uses the same
+lock identity. Only live reservations for the same mount
 generation allow another login to inherit its sharing flags, binds and
 environment. If an older release left running guest processes, `ps` can show
 them as untracked. Stop them before starting a new session to refresh its

@@ -217,7 +217,7 @@ def test_idle_detached_state_does_not_outlive_a_replaced_rootfs(store, monkeypat
     else:
         rootfs = store.parent.parent / "containers/box/rootfs"
         (rootfs.parent / "manifest.json").write_text(json.dumps({"image_ref": "alpine:latest"}))
-        monkeypatch.setattr(reset, "_run_install", lambda *args, **kwargs: rootfs.mkdir())
+        monkeypatch.setattr(reset, "_run_install", lambda *args, **kwargs: None)
         reset.command_reset(SimpleNamespace(container_name="box"))
         assert paths.container_is_installed("box")
     with session.lock("box") as fd:
