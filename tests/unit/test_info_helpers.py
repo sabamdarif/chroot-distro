@@ -1,3 +1,5 @@
+import os
+
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -131,13 +133,21 @@ def test_feature_status_names_the_devpts_shape(monkeypatch):
 def test_has_shell_reads_a_shell_inside_the_rootfs(tmp_path):
     (tmp_path / "bin").mkdir()
     (tmp_path / "bin" / "sh").touch()
-    assert info._has_shell(str(tmp_path)) is True
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert info._has_shell(fd) is True
+    finally:
+        os.close(fd)
 
 
 def test_has_shell_is_false_for_a_rootfs_that_ships_none(tmp_path):
     # A scratch or distroless rootfs: the app's own files and nothing else.
     (tmp_path / "hello.txt").write_text("hi")
-    assert info._has_shell(str(tmp_path)) is False
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert info._has_shell(fd) is False
+    finally:
+        os.close(fd)
 
 
 def test_render_images_says_how_a_shell_less_image_is_started():

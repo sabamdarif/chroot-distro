@@ -923,7 +923,7 @@ def _revive_level(frame: _Frame, keys: tuple[Any, ...], child: _Frame) -> None:
         frame[slot] = up
 
 
-def count_tree_at(dir_fd: int, *, include_dirs: bool = False) -> int:
+def count_tree_at(dir_fd: int, *, include_dirs: bool = False, apparent_size: bool = False) -> int:
     """Count the files, symlinks and special entries under dir_fd.
 
     A cheap first pass so a copy can show progress against a total, the way
@@ -931,10 +931,12 @@ def count_tree_at(dir_fd: int, *, include_dirs: bool = False) -> int:
     reports files and symlinks. Removal passes include_dirs=True to count
     descendant directories too; the caller counts the root. Unreadable
     directories contribute no descendants, so totals are approximate.
+    Apparent size includes the root and only counts entries on its device.
 
     Frame layout: [fd, None, pending names, owned].
     """
-    total = 0
+    root = os.fstat(dir_fd) if apparent_size else None
+    total = root.st_size if root is not None else 0
     stack: list[_Frame] = [[dir_fd, None, None, False]]
     levels = Levels(stack)
     try:
@@ -955,14 +957,32 @@ def count_tree_at(dir_fd: int, *, include_dirs: bool = False) -> int:
                 continue
             name = pending.pop()
             try:
-                if not stat.S_ISDIR(lstat_at(fd, name).st_mode):
-                    total += 1
+                entry = lstat_at(fd, name)
+            except OSError:
+                total += int(root is None)
+                continue
+            if root is not None:
+                if entry.st_dev != root.st_dev:
                     continue
+                total += entry.st_size
+            if not stat.S_ISDIR(entry.st_mode):
+                total += int(root is None)
+                continue
+            try:
                 sub = opendir_at(fd, name)
             except OSError:
-                total += 1
+                total += int(root is None)
                 continue
-            if include_dirs:
+            if root is not None:
+                try:
+                    unchanged = os.path.samestat(entry, os.fstat(sub))
+                except BaseException:
+                    os.close(sub)
+                    raise
+                if not unchanged:
+                    os.close(sub)
+                    continue
+            elif include_dirs:
                 total += 1
             levels.push([sub, None, None, True])
     except BaseException:

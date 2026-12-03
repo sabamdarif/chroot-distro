@@ -17,23 +17,19 @@ descended O_NOFOLLOW one level at a time and the file is opened as
 removing them. A peer could have installed and locked a regular file since the
 failed open, and deleting it would let another caller take a different lock.
 
-Container locks also take a protected host lock before opening the runtime
-entry. The runtime lock keeps older callers and status hints working.
+Container locks take a protected host lock keyed by name before opening the
+legacy runtime entry. That lock identity survives changes to configured paths
+and their directories. The runtime lock keeps older callers and unelevated
+status probes working.
 
 Only the advisory `.info` file holds the PID and command. Acquire writes the
 record to a fresh inode and renames it into place. A hard link can pass the
 plain-file check on the flock inode, so that inode never receives data writes.
 Holder hints can be stale or forged and play no part in granting a lock.
 
-Failing open or failing closed is decided per caller, and the difference is the
-point of having both `_open_lock_file` and `open_lock_file_at`. An ordinary
-refusal (read-only filesystem, no permission, a filesystem that ignores flock)
-means "carry on without a lock", so a missing lock never stops the program from
-running at all. A lock filename rejected as too long stops acquisition. A
-planted name also stops acquisition for a container or build lock. The open
-raises `_HostileLockError` and `acquire()` returns False. The build-cache index
-uses `open_lock_file_at` and can proceed unlocked because `atomic_write` still
-publishes a complete index. A concurrent `record()` may lose its update.
+Protected acquisition fails closed. A planted runtime lock entry also stops
+acquisition. The legacy build locks and build-cache index retain their
+best-effort behavior on filesystem errors.
 
 Holder hints read the recorded PID and command. `busy_locks` uses a shared
 non-blocking probe to find exclusive locks. Only `acquire()` grants a lock.
@@ -50,8 +46,9 @@ import stat
 from collections.abc import Iterator
 
 from chroot_distro import dirfd
-from chroot_distro.constants import BASE_CACHE_DIR, RUNTIME_DIR, cache_anchor
-from chroot_distro.exceptions import LockConflictError
+from chroot_distro.constants import IS_TERMUX, RUNTIME_DIR
+from chroot_distro.exceptions import ChrootDistroError, LockConflictError
+from chroot_distro.message import escape_controls, warn
 
 log = logging.getLogger(__name__)
 
@@ -72,7 +69,7 @@ _HOLDER_MAX_BYTES = 128
 # Absolute lock-file paths for which this process currently holds an
 # exclusive flock. Used to make exclusive locking re-entrant within a
 # single invocation.
-_held_exclusive: set[str] = set()
+_held_exclusive: set[tuple[int, str]] = set()
 
 
 def container_lock_path(name: str) -> str:
@@ -103,10 +100,54 @@ def _build_lock_path(image_ref: str, arch: str) -> str:
 
 
 def container_busy_status(name: str) -> str:
-    """Return a short container status for display (``idle`` or ``in use …``)."""
-    hint = _hint_for(_CONTAINER_PARTS, os.path.basename(container_lock_path(name)))
-    if hint:
-        return f"in use{hint}"
+    """Probe active locks and, when elevated, authenticated guest sessions."""
+    from chroot_distro.helpers import holder_state
+
+    basename = os.path.basename(container_lock_path(name))
+    unelevated = IS_TERMUX and os.geteuid() != 0
+    if not unelevated:
+        try:
+            fd = holder_state.open_lock("container", name, create=False)
+        except OSError:
+            pass
+        else:
+            try:
+                busy = _probe_lock(fd, operation=fcntl.LOCK_EX)
+            finally:
+                os.close(fd)
+            if busy:
+                return "in use" + _hint_for(_CONTAINER_PARTS, basename)
+
+    runtime = _locks_dir_fd(_CONTAINER_PARTS)
+    if runtime is not None:
+        try:
+            try:
+                fd, _ = dirfd.open_regular_at(runtime, basename, os.O_RDONLY)
+            except OSError:
+                busy = None
+            else:
+                try:
+                    busy = _probe_lock(fd, operation=fcntl.LOCK_EX)
+                finally:
+                    os.close(fd)
+            if busy or (busy is None and unelevated):
+                hint = _lock_info_at(runtime, basename)
+                if busy or hint:
+                    return f"in use{hint}"
+        finally:
+            os.close(runtime)
+
+    if not unelevated:
+        from chroot_distro.helpers.session_registry import active_sessions
+
+        try:
+            sessions = active_sessions(name, include_exiting=True)
+        except (OSError, ChrootDistroError) as exc:
+            warn(f"Cannot inspect sessions for '{name}': {escape_controls(str(exc))}")
+        else:
+            if sessions:
+                record = sessions[0]
+                return f"in use (PID {record['pid']}: {record['kind']})"
     return "idle"
 
 
@@ -164,37 +205,31 @@ def _open_lock_subdir(dir_fd: int, name: str, path: str) -> int | None:
 def _locks_dir_fd(parts: tuple[str, ...], create: bool = False) -> int | None:
     """Open one of the lock directories. Descriptor, or None.
 
-    RUNTIME_DIR is the trust root, this program's own state directory named the
-    way every other module names it, and every component below it is
-    opened O_NOFOLLOW off the level above, so a `locks` (or `locks/build`)
-    symlink a guest left behind sends nothing into a host directory. The root
-    itself is still created by name: a first `install` on a machine that has
-    never run this program must not proceed unlocked merely because RUNTIME_DIR
-    does not exist yet.
-
-    Creating descends level by level and refuses an unexpected entry at any
-    level. Reading (`busy_locks`, a holder hint) makes nothing.
+    Walk the legacy runtime path without following entries below the storage
+    anchor. Reads do not create directories.
     """
-    if not create:
-        return dirfd.opendir_under(RUNTIME_DIR, parts)
+    from chroot_distro.paths import open_legacy_lock_root
 
-    fd: int | None = None
     try:
-        os.makedirs(RUNTIME_DIR, exist_ok=True)
-        fd = dirfd.opendir(RUNTIME_DIR)
+        fd = open_legacy_lock_root(RUNTIME_DIR, create=create)
     except OSError:
         return None
     try:
+        if not create:
+            try:
+                return dirfd.descend_at(fd, parts)
+            except OSError:
+                return None
         for depth, part in enumerate(parts, 1):
             nxt = _open_lock_subdir(fd, part, os.path.join(RUNTIME_DIR, *parts[:depth]))
             if nxt is None:
                 return None
             os.close(fd)
             fd = nxt
-        opened, fd = fd, None
+        opened, fd = fd, -1
         return opened
     finally:
-        if fd is not None:
+        if fd != -1:
             os.close(fd)
 
 
@@ -295,6 +330,16 @@ def _hint_for(parts: tuple[str, ...], name: str) -> str:
         os.close(dir_fd)
 
 
+def _probe_lock(fd: int, *, operation: int) -> bool | None:
+    try:
+        fcntl.flock(fd, operation | fcntl.LOCK_NB)
+    except OSError as exc:
+        return True if exc.errno in (errno.EACCES, errno.EAGAIN) else None
+    with contextlib.suppress(OSError):
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    return False
+
+
 def _lock_is_held_at(dir_fd: int, name: str) -> bool:
     """Return True iff *name* under dir_fd is held exclusively by some process.
 
@@ -309,13 +354,7 @@ def _lock_is_held_at(dir_fd: int, name: str) -> bool:
     except OSError:
         return False
     try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError as exc:
-            return exc.errno in (errno.EACCES, errno.EAGAIN)
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
+        return _probe_lock(fd, operation=fcntl.LOCK_SH) is True
     finally:
         with contextlib.suppress(OSError):
             os.close(fd)
@@ -367,8 +406,7 @@ def cache_activity(*, exclusive: bool) -> Iterator[None]:
     from chroot_distro.helpers.holder_state import open_lock
 
     try:
-        anchor = cache_anchor(BASE_CACHE_DIR)
-        fd = open_lock(anchor, "cache", os.path.relpath(BASE_CACHE_DIR, anchor))
+        fd = open_lock("cache")
     except OSError as exc:
         raise LockConflictError(f"Cannot open the cache activity lock: {exc}") from exc
     try:
@@ -399,6 +437,7 @@ class _FlockBase:
         self._inheritable = inheritable
         self._blocking = blocking
         self._fd: int | None = None
+        self._owner_pid: int | None = None
         self._reentrant = False
         self._hostile = ""
         # Subclasses populate these before acquire() is called.
@@ -415,13 +454,16 @@ class _FlockBase:
         """Parenthesised note naming the lock's holder, or ''."""
         return _hint_for(self._dir_parts, os.path.basename(self._lock_path))
 
+    def _exclusive_key(self) -> tuple[int, str]:
+        return os.getpid(), self._lock_path
+
     def acquire(self) -> bool:
         """Try to acquire the lock non-blocking.
 
         Returns True on success (or when re-entrant / filesystem ignores
         flock). Returns False on contention or an unusable lock name.
         """
-        if self._lock_path in _held_exclusive:
+        if self._exclusive_key() in _held_exclusive:
             self._reentrant = True
             return True
 
@@ -431,7 +473,7 @@ class _FlockBase:
         try:
             dir_fd = _locks_dir_fd(self._dir_parts, create=True)
             if dir_fd is None:
-                log.warning("Could not create lock directory for '%s'. Proceeding unlocked.", self._lock_path)
+                log.warning("Could not create lock directory for '%s'.", self._lock_path)
                 return True
             return self._acquire_at(dir_fd, name)
         except _HostileLockError as exc:
@@ -449,7 +491,7 @@ class _FlockBase:
     def _acquire_at(self, dir_fd: int, name: str) -> bool:
         fd = _open_lock_file(dir_fd, name, self._lock_path)
         if fd is None:
-            log.warning("Could not open/create lock file '%s'. Proceeding unlocked.", self._lock_path)
+            log.warning("Could not open/create lock file '%s'.", self._lock_path)
             return True
 
         try:
@@ -471,8 +513,9 @@ class _FlockBase:
                 log.warning("Failed to publish holder info for '%s': %s", self._lock_path, exc)
 
             if self._exclusive:
-                _held_exclusive.add(self._lock_path)
+                _held_exclusive.add(self._exclusive_key())
             self._fd = fd
+            self._owner_pid = os.getpid()
             return True
         finally:
             if self._fd != fd:
@@ -484,10 +527,11 @@ class _FlockBase:
         if self._reentrant:
             return
         if self._exclusive:
-            _held_exclusive.discard(self._lock_path)
+            _held_exclusive.discard(self._exclusive_key())
         if self._fd is not None:
-            with contextlib.suppress(OSError):
-                fcntl.flock(self._fd, fcntl.LOCK_UN)
+            if self._owner_pid == os.getpid():
+                with contextlib.suppress(OSError):
+                    fcntl.flock(self._fd, fcntl.LOCK_UN)
             with contextlib.suppress(OSError):
                 os.close(self._fd)
             self._fd = None
@@ -531,23 +575,29 @@ class ContainerLock(_FlockBase):
         self._display = name
         self._guard_fd: int | None = None
 
+    def _exclusive_key(self) -> tuple[int, str]:
+        return os.getpid(), f"container:{self._display}"
+
     def acquire(self) -> bool:
         from chroot_distro.helpers.holder_state import open_lock
 
-        if self._lock_path in _held_exclusive:
+        if self._exclusive_key() in _held_exclusive:
             return super().acquire()
         try:
-            fd = open_lock(RUNTIME_DIR, "container", self._display)
+            fd = open_lock("container", self._display)
         except OSError as exc:
             raise LockConflictError(f"Cannot open protected lock for container '{self._display}': {exc}") from exc
         try:
             operation = fcntl.LOCK_EX if self._exclusive else fcntl.LOCK_SH
             fcntl.flock(fd, operation | fcntl.LOCK_NB)
+            if self._inheritable:
+                os.set_inheritable(fd, True)
             if not super().acquire():
                 return False
             self._guard_fd = fd
+            self._owner_pid = os.getpid()
             if self._exclusive:
-                _held_exclusive.add(self._lock_path)
+                _held_exclusive.add(self._exclusive_key())
             return True
         except BlockingIOError:
             return False
@@ -562,6 +612,9 @@ class ContainerLock(_FlockBase):
             super().release()
         finally:
             if self._guard_fd is not None:
+                if self._owner_pid == os.getpid():
+                    with contextlib.suppress(OSError):
+                        fcntl.flock(self._guard_fd, fcntl.LOCK_UN)
                 os.close(self._guard_fd)
                 self._guard_fd = None
 

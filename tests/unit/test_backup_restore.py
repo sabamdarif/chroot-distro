@@ -1101,16 +1101,18 @@ def test_restore_confines_writes_after_storage_replacement(restore_store, tmp_pa
 
 def test_restore_marker_blocks_backup_diff_rename_and_reset(restore_store, tmp_path):
     from chroot_distro.commands import diff, rename, reset
-    from chroot_distro.exceptions import ContainerNotFoundError
+    from chroot_distro.exceptions import ChrootDistroError, ContainerNotFoundError
 
     box = _make_container(restore_store, "box")
     (box / ".install-incomplete").touch()
     output = tmp_path / "partial.tar"
     args = SimpleNamespace(container_name="box", orig_name="box", new_name="other", output=str(output))
 
-    for command in (command_backup, rename.command_rename, reset.command_reset):
+    for command in (command_backup, reset.command_reset):
         with pytest.raises(SystemExit, match="1"):
             command(args)
+    with pytest.raises(ChrootDistroError, match="incomplete install"):
+        rename.command_rename(args)
     with pytest.raises(ContainerNotFoundError, match="not installed"):
         diff.command_diff(args)
     assert not output.exists()

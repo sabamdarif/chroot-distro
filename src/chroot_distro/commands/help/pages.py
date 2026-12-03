@@ -702,7 +702,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
     },
     "rename": {
         "usage": "rename OLDNAME NEWNAME",
-        "summary": "Rename the installed chroot container.",
+        "summary": "Rename an idle container and move its runtime data to the new name.",
         "options": [
             ("-h, --help", "Show this help."),
             ("-q, --quiet", "Suppress non-error output."),
@@ -718,7 +718,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
             "in its manifest. All current data inside the container will be lost."
             "\n\n"
             "Archive installs also need a registry tag. A stored archive URL "
-            "cannot be used for reset."
+            "cannot be used for reset. Run reset again to retry an incomplete reset."
         ),
         "options": [
             ("-h, --help", "Show this help."),

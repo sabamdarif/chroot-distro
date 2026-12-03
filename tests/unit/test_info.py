@@ -1,3 +1,5 @@
+import os
+
 from unittest.mock import MagicMock, mock_open, patch
 
 import chroot_distro.commands.info as info
@@ -48,23 +50,13 @@ def test_termux_host_info_reports_android_version(monkeypatch):
 
 def test_analyze_image_flags_arch_mismatch():
     img = info._ImageInfo(name="alpine", size_bytes=1024, arch="x86_64")
-    with (
-        patch("os.path.isfile", return_value=True),
-        patch("chroot_distro.commands.info.container_manifest", return_value="/x/manifest.json"),
-        patch("chroot_distro.commands.info.container_rootfs", return_value="/x/rootfs"),
-    ):
-        info._analyze_image(img, host_arch="aarch64")
+    info._analyze_image(img, host_arch="aarch64")
     assert any("differs from host" in f for f in img.findings)
 
 
 def test_analyze_image_flags_empty_rootfs():
     img = info._ImageInfo(name="broken", size_bytes=0, arch="aarch64")
-    with (
-        patch("os.path.isfile", return_value=True),
-        patch("chroot_distro.commands.info.container_manifest", return_value="/x/manifest.json"),
-        patch("chroot_distro.commands.info.container_rootfs", return_value="/x/rootfs"),
-    ):
-        info._analyze_image(img, host_arch="aarch64")
+    info._analyze_image(img, host_arch="aarch64")
     assert any("rootfs is empty" in f for f in img.findings)
 
 
@@ -72,30 +64,25 @@ def test_analyze_image_leaves_a_shell_less_image_unflagged():
     # A scratch or distroless image: no /bin, no /usr, no /etc, no shell. Having
     # no base distribution is a property of the image, not a finding.
     img = info._ImageInfo(name="hello-world", size_bytes=1024, arch="aarch64")
-    with (
-        patch("os.path.isfile", return_value=True),
-        patch("os.path.isdir", return_value=False),
-        patch("chroot_distro.commands.info.container_manifest", return_value="/x/manifest.json"),
-    ):
-        info._analyze_image(img, host_arch="aarch64")
+    info._analyze_image(img, host_arch="aarch64")
     assert img.findings == []
 
 
-def test_gather_images_takes_the_arch_from_the_manifest_when_no_elf_answers():
+def test_gather_images_takes_the_arch_from_the_manifest_when_no_elf_answers(tmp_path):
     # The probe's candidates are all shells, so a shell-less rootfs answers
     # "unknown" and the manifest's claim is what the report has to show.
+    from chroot_distro.commands.list_cmd import _ManifestInfo
+
     with (
         patch.object(info, "_iter_container_names", return_value=(["hello-world"], [])),
         patch.object(info, "_rootfs_size_bytes", return_value=1024),
-        patch.object(info, "container_rootfs", return_value="/x/rootfs"),
-        patch.object(info, "container_dir", return_value="/x"),
+        patch.object(info, "open_container_rootfs", side_effect=lambda _: os.open(tmp_path, os.O_RDONLY)),
         patch.object(info, "detect_installed_arch", return_value=info._NA),
-        patch.object(info, "read_manifest_arch", return_value="aarch64"),
         patch.object(info, "_has_shell", return_value=False),
-        patch.object(info, "read_manifest_has_command", return_value=True),
         patch.object(info, "container_busy_status", return_value="idle"),
-        patch.object(info, "_read_image_source", return_value="hello-world:latest"),
-        patch.object(info, "_read_manifest_labels", return_value=("", "")),
+        patch.object(info, "_read_manifest_info", return_value=_ManifestInfo(
+            source="hello-world:latest", reported_arch="aarch64", present=True, has_command=True,
+        )),
         patch.object(info, "loading_line") as mock_loading,
         patch("os.path.isfile", return_value=True),
     ):
@@ -109,12 +96,7 @@ def test_gather_images_takes_the_arch_from_the_manifest_when_no_elf_answers():
 
 def test_analyze_image_no_arch_flag_for_compatible_32bit():
     img = info._ImageInfo(name="i386", size_bytes=2048, arch="i686")
-    with (
-        patch("os.path.isfile", return_value=True),
-        patch("chroot_distro.commands.info.container_manifest", return_value="/x/manifest.json"),
-        patch("chroot_distro.commands.info.container_rootfs", return_value="/x/rootfs"),
-    ):
-        info._analyze_image(img, host_arch="x86_64")
+    info._analyze_image(img, host_arch="x86_64")
     assert not any("differs from host" in f for f in img.findings)
 
 

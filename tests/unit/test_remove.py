@@ -42,18 +42,16 @@ def test_parser_remove():
     assert args.container_name == ["alpine", "debian", "ubuntu"]
 
 
-@patch("chroot_distro.commands.remove.container_rootfs", return_value="/mock/containers/alpine/rootfs")
-@patch("os.path.isdir", return_value=False)
-@patch("chroot_distro.commands.remove.crit_error")
-def test_remove_container_not_installed(mock_crit_error, mock_isdir, mock_rootfs):
-    args = MagicMock()
-    args.container_name = "alpine"
+def test_remove_container_not_installed(removal_storage, monkeypatch):
+    mock_crit_error = Mock()
+    monkeypatch.setattr(remove, "crit_error", mock_crit_error)
+    args = SimpleNamespace(container_name="missing")
 
     with pytest.raises(SystemExit) as exc_info:
         command_remove(args)
 
     assert exc_info.value.code == 1
-    mock_crit_error.assert_called_once_with("container 'alpine' is not installed.")
+    mock_crit_error.assert_called_once_with("container 'missing' is not installed.")
 
 
 def test_remove_preserves_lock_taken_by_another_opener(tmp_path, monkeypatch):
@@ -135,3 +133,42 @@ def test_remove_progress_bar(removal_storage, monkeypatch):
     assert not data.exists()
     assert draw.call_args == call(5, 5, label="Removing", unit="files")
     clear.assert_called_once()
+
+
+def test_remove_accepts_marker_only_directory(removal_storage, monkeypatch):
+    container = removal_storage / "containers/alpine"
+    (container / "rootfs").rmdir()
+    (container / ".install-incomplete").touch()
+    stop = Mock()
+    monkeypatch.setattr(remove.session_stop, "stop", stop)
+    command_remove(SimpleNamespace(container_name="alpine"))
+    stop.assert_not_called()
+    assert not container.exists()
+    assert not (removal_storage / "data/alpine").exists()
+
+
+def test_partial_remove_stays_listed_after_rootfs_is_gone(removal_storage, monkeypatch):
+    from chroot_distro import dirfd
+
+    container = removal_storage / "containers/alpine"
+    remnant = container / "stuck"
+    remnant.touch()
+    monkeypatch.setattr(remove.session_stop, "stop", Mock())
+    unlink = dirfd._unlink_at
+
+    def fail_one_leaf(fd, name, *args):
+        if name == "stuck":
+            raise PermissionError("injected removal failure")
+        return unlink(fd, name, *args)
+
+    args = SimpleNamespace(container_name="alpine")
+    with monkeypatch.context() as fault:
+        fault.setattr(dirfd, "_unlink_at", fail_one_leaf)
+        with pytest.raises(SystemExit, match="1"):
+            command_remove(args)
+
+    assert not (container / "rootfs").exists()
+    assert remnant.exists()
+    assert paths.discover_containers() == ([], ["alpine"])
+    command_remove(args)
+    assert not container.exists()

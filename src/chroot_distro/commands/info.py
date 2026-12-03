@@ -18,15 +18,11 @@ Privileges line can name it, and nothing here execs what it finds. The isolation
 tier comes from `namespace.probe_and_report_namespaces`, the same probe `login`
 uses, so the report and the real run cannot disagree.
 
-The per-image findings are the point of the analysis section: an empty rootfs, a
-missing `manifest.json` (which is what makes `reset`, `diff` and `run`
-unavailable), or an arch that needs emulation, which is then cross-checked
-against whether a QEMU binfmt handler is actually registered. Nothing judges the
-rootfs by its shape: a `scratch` image and a distroless one legitimately hold no
-base distribution and no shell at all, so the report says which containers those
-are and reads their arch out of the manifest instead of calling them broken. A
-directory left over from an interrupted install is not listed as an image either,
-which is what `paths.is_install_incomplete` settles.
+Per-image findings include an empty rootfs, missing or malformed metadata,
+and an architecture that needs emulation. Filesystem probes use a pinned
+rootfs. The manifest supplies a fallback architecture for scratch and
+distroless images without a recognizable binary. Container discovery skips
+incomplete entries through the same storage check that `list` uses.
 
 Gathering and rendering are separate because `--json` needs the same report as
 data: `_gather_program_info` and `_gather_kernel_support` run the reads and the
@@ -36,7 +32,6 @@ so they must not run twice.
 """
 
 import ctypes
-import json
 import os
 import platform
 import shutil
@@ -51,13 +46,7 @@ from chroot_distro.commands.kernel_config import (
     KernelFeature,
     probe_feature,
 )
-from chroot_distro.commands.list_cmd import (
-    _iter_container_names,
-    _read_image_source,
-    _rootfs_size_bytes,
-)
-from chroot_distro.commands.login.env import read_manifest_arch, read_manifest_has_command
-from chroot_distro.commands.login.passwd import resolve_rootfs_path
+from chroot_distro.commands.list_cmd import _read_manifest_info, _rootfs_size_bytes
 from chroot_distro.constants import (
     BASE_CACHE_DIR,
     CANONICAL_PROGRAM_NAME,
@@ -70,8 +59,9 @@ from chroot_distro.constants import (
 )
 from chroot_distro.helpers.binfmt import BINFMT_DIR, covered_arches
 from chroot_distro.locking import container_busy_status
-from chroot_distro.message import C, emit_json, msg
-from chroot_distro.paths import container_dir, container_manifest, container_rootfs
+from chroot_distro.message import C, emit_json, escape_controls, msg
+from chroot_distro.paths import discover_containers as _iter_container_names
+from chroot_distro.paths import open_container_rootfs, open_guest_regular
 from chroot_distro.progress import fmt_size, loading_line
 
 _NA = "unknown"
@@ -500,28 +490,10 @@ def _gather_capabilities(images: list["_ImageInfo"], host_arch: str) -> list[_Ca
     return caps
 
 
-def _read_manifest_labels(name: str) -> tuple[str, str]:
-    """Return (source_url, image_type) from the manifest config labels."""
-    manifest_path = container_manifest(name)
-    if not os.path.isfile(manifest_path):
-        return "", ""
-    try:
-        with open(manifest_path, encoding="utf-8") as fh:
-            data = json.loads(fh.read() or "{}")
-    except (OSError, json.JSONDecodeError):
-        return "", ""
-    cfg = (data.get("image_config") or {}).get("config") or {}
-    labels = cfg.get("Labels") or {}
-    return (
-        labels.get("org.opencontainers.image.source", ""),
-        labels.get("IMAGE_TYPE", ""),
-    )
-
-
 _SHELL_CANDIDATES = ("/bin/sh", "/bin/bash", "/usr/bin/sh", "/usr/bin/bash")
 
 
-def _has_shell(rootfs: str) -> bool:
+def _has_shell(root_fd: int) -> bool:
     """Return True when the rootfs itself ships a shell a login could exec.
 
     A `scratch` image and a distroless one ship none, which is a property of the
@@ -531,19 +503,16 @@ def _has_shell(rootfs: str) -> bool:
     """
     for guest in _SHELL_CANDIDATES:
         try:
-            path = resolve_rootfs_path(rootfs, guest)
+            fd = open_guest_regular(root_fd, guest)
         except OSError:
             continue
-        if os.path.isfile(path):
-            return True
+        os.close(fd)
+        return True
     return False
 
 
 def _analyze_image(info: _ImageInfo, host_arch: str) -> None:
     """Populate findings that help spot why an image may misbehave."""
-    if not os.path.isfile(container_manifest(info.name)):
-        info.findings.append("no manifest.json (reset/diff/run unavailable)")
-
     if info.size_bytes == 0:
         info.findings.append("rootfs is empty (install may be incomplete)")
 
@@ -561,25 +530,28 @@ def _gather_images(host_arch: str) -> list[_ImageInfo]:
         for index, name in enumerate(names, start=1):
             update(f"Scanning {name} ({index}/{total})...")
             info = _ImageInfo(name=name)
-            rootfs = container_rootfs(name)
-            container_path = container_dir(name)
+            manifest = _read_manifest_info(name)
             try:
-                info.size_bytes = _rootfs_size_bytes(rootfs)
-                info.size = fmt_size(info.size_bytes)
-            except OSError:
-                info.size = "?"
-            info.arch = detect_installed_arch(name)
+                root_fd = open_container_rootfs(name)
+                try:
+                    info.size_bytes = _rootfs_size_bytes(root_fd)
+                    info.size = fmt_size(info.size_bytes)
+                    info.arch = detect_installed_arch(name, root_fd=root_fd)
+                    info.has_shell = _has_shell(root_fd)
+                finally:
+                    os.close(root_fd)
+            except OSError as exc:
+                info.findings.append(f"cannot inspect rootfs: {exc}")
             if info.arch in (_NA, ""):
-                # A scratch or distroless rootfs ships no shell, which is what
-                # the probe's candidate list reads, so the manifest's claim is
-                # the only answer. Same precedence as `login`: the rootfs's own
-                # binaries first, the manifest's word second.
-                info.arch = read_manifest_arch(container_path) or _NA
-            info.source = _read_image_source(name)
+                info.arch = manifest.reported_arch or _NA
+            info.source = manifest.source
             info.status = container_busy_status(name)
-            info.source_url, info.image_type = _read_manifest_labels(name)
-            info.has_shell = _has_shell(rootfs)
-            info.has_command = read_manifest_has_command(container_path)
+            info.source_url, info.image_type = manifest.source_url, manifest.image_type
+            info.has_command = manifest.has_command
+            if manifest.error:
+                info.findings.append(manifest.error)
+            elif not manifest.present:
+                info.findings.append("no manifest.json (reset/diff/run unavailable)")
             _analyze_image(info, host_arch)
             images.append(info)
     return images
@@ -666,24 +638,23 @@ def _render_host(host: _HostInfo, host_arch: str) -> None:
 
 
 def _format_image_table(images: list[_ImageInfo]) -> list[str]:
-    name_w = max(len("NAME"), *(len(i.name) for i in images))
-    size_w = max(len("SIZE"), *(len(i.size) for i in images))
-    arch_w = max(len("ARCH"), *(len(i.arch) for i in images))
-    source_w = max(len("SOURCE"), *(len(i.source) for i in images))
-    status_w = max(len("STATUS"), *(len(i.status) for i in images))
+    cells = [tuple(map(escape_controls, (i.name, i.size, i.arch, i.source, i.status))) for i in images]
+    name_w, size_w, arch_w, source_w, status_w = (
+        max(map(len, column)) for column in zip(("NAME", "SIZE", "ARCH", "SOURCE", "STATUS"), *cells, strict=True)
+    )
 
     lines = [
         f"  {C['BCYAN']}{'NAME':<{name_w}}  {'SIZE':>{size_w}}  "
         f"{'ARCH':<{arch_w}}  {'SOURCE':<{source_w}}  {'STATUS':<{status_w}}{C['RST']}",
     ]
-    for img in images:
-        status_color = "YELLOW" if img.status.startswith("in use") else "GREEN"
+    for name, size, arch, source, status in cells:
+        status_color = "YELLOW" if status.startswith("in use") else "GREEN"
         lines.append(
-            f"  {C['GREEN']}{img.name:<{name_w}}{C['RST']}  "
-            f"{C['CYAN']}{img.size:>{size_w}}{C['RST']}  "
-            f"{img.arch:<{arch_w}}  "
-            f"{img.source:<{source_w}}  "
-            f"{C[status_color]}{img.status:<{status_w}}{C['RST']}"
+            f"  {C['GREEN']}{name:<{name_w}}{C['RST']}  "
+            f"{C['CYAN']}{size:>{size_w}}{C['RST']}  "
+            f"{arch:<{arch_w}}  "
+            f"{source:<{source_w}}  "
+            f"{C[status_color]}{status:<{status_w}}{C['RST']}"
         )
     return lines
 
@@ -706,11 +677,11 @@ def _render_images(images: list[_ImageInfo]) -> None:
     if detailed:
         msg()
         for img in detailed:
-            msg(f"  {C['GREEN']}{img.name}{C['RST']}:")
+            msg(f"  {C['GREEN']}{escape_controls(img.name)}{C['RST']}:")
             if img.source_url:
-                msg(f"    {C['CYAN']}Source URL:{C['RST']} {img.source_url}")
+                msg(f"    {C['CYAN']}Source URL:{C['RST']} {escape_controls(img.source_url)}")
             if img.image_type:
-                msg(f"    {C['CYAN']}Image type:{C['RST']} {img.image_type}")
+                msg(f"    {C['CYAN']}Image type:{C['RST']} {escape_controls(img.image_type)}")
             if not img.has_shell:
                 how = "start it with 'run'" if img.has_command else "the image defines no Entrypoint or Cmd either"
                 msg(f"    {C['CYAN']}Shell:{C['RST']}    none ({how})")
@@ -846,7 +817,7 @@ def _render_kernel_support(groups: list[_ProbedGroup]) -> None:
 
 def _running_summary(images: list[_ImageInfo]) -> int:
     """Return the number of containers with live processes or a namespace holder."""
-    return sum(1 for img in images if img.status != "idle")
+    return sum(1 for img in images if img.status.startswith("in use"))
 
 
 def _render_analysis(images: list[_ImageInfo]) -> None:
@@ -859,9 +830,9 @@ def _render_analysis(images: list[_ImageInfo]) -> None:
         msg(f"  {C['GREEN']}No issues detected across {len(images)} container(s).{C['RST']}")
         return
     for img in flagged:
-        msg(f"  {C['YELLOW']}{img.name}{C['RST']}:")
+        msg(f"  {C['YELLOW']}{escape_controls(img.name)}{C['RST']}:")
         for finding in img.findings:
-            msg(f"    {C['RED']}\u2718{C['RST']} {C['WHITE']}{finding}{C['RST']}")
+            msg(f"    {C['RED']}\u2718{C['RST']} {C['WHITE']}{escape_controls(finding)}{C['RST']}")
 
 
 def command_info(args) -> None:

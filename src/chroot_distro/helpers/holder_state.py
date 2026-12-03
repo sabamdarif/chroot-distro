@@ -102,11 +102,12 @@ def storage_key(store: str) -> bytes:
     return os.fsencode(os.path.realpath(store))
 
 
-def open_lock(store: str, scope: str, name: str) -> int:
-    """Open a stable lock inode outside the guest's runtime tree."""
-    key = hashlib.sha256(storage_key(store) + b"\0" + os.fsencode(name)).hexdigest()
-    with authority(create=True) as directory_fd:
-        fd, info = dirfd.open_regular_at(directory_fd, f"{scope}-{key}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+def open_lock(scope: str, name: str = "", *, create: bool = True) -> int:
+    """Open a host-wide lock inode independent of configured storage paths."""
+    key = hashlib.sha256(os.fsencode(name)).hexdigest()
+    flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
+    with authority(create=create) as directory_fd:
+        fd, info = dirfd.open_regular_at(directory_fd, f"{scope}-{key}.lock", flags, 0o600)
         if info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077:
             os.close(fd)
             raise PermissionError(errno.EPERM, "unsafe protected lock file")
