@@ -12,10 +12,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from chroot_distro.elevate import (
+    _elevation_help_text,
     _find_escalation_tool,
     _forwarded_env,
     _find_termux_su,
-    _su_help_text,
     _termux_su_argv,
     elevate_or_die,
     get_reexec_argv,
@@ -149,7 +149,7 @@ def test_android_host_vars_survive_elevation():
 @pytest.mark.parametrize(
     ("available", "expected"),
     [
-        (("sudo", "doas", "pkexec", "su"), ["sudo", "-H", "-u", "root", "--"]),
+        (("sudo", "doas", "pkexec", "su"), ["/usr/bin/sudo", "-u", "root", "--"]),
         (("doas", "pkexec", "su"), ["doas", "--"]),
         (("pkexec", "su"), ["pkexec", "--disable-internal-agent"]),
         (("su",), ["su", "-c"]),
@@ -172,32 +172,42 @@ def test_elevation_loop_and_missing_tool(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "tool",
+    ("help_text", "prefix"),
     [
-        ["sudo", "-H", "-u", "root", "--"],
-        ["doas", "--"],
-        ["pkexec", "--disable-internal-agent"],
-        ["su", "-c"],
+        ("  -E, --preserve-env\n  -H, --set-home\n", ["/usr/bin/sudo", "-H", "-u", "root", "--"]),
+        ("  --set-home\n", ["/usr/bin/sudo", "--set-home", "-u", "root", "--"]),
+        ("Usage: sudo [-ikns] [-u user] command\n", ["/usr/bin/sudo", "-u", "root", "--"]),
+        (None, ["/usr/bin/sudo", "-u", "root", "--"]),
+        (None, ["doas", "--"]),
+        (None, ["pkexec", "--disable-internal-agent"]),
+        (None, ["su", "-c"]),
     ],
 )
-def test_linux_bootstrap_restores_cwd_and_fixed_env(tool, tmp_path, monkeypatch):
+def test_linux_bootstrap_restores_cwd_and_fixed_env(help_text, prefix, tmp_path, monkeypatch):
+    tool = os.path.basename(prefix[0])
+    resets_home = tool == "sudo" and prefix[1] == "-u"
+    if resets_home and sys.platform == "win32":
+        pytest.skip("sudo uses the Unix account database")
     caller = tmp_path / "caller's directory"
     caller.mkdir()
     (caller / "context").write_text("relative content")
-    root_home = tmp_path / "root-home"
-    root_home.mkdir()
+    tool_home = tmp_path / "tool-home"
+    tool_home.mkdir()
+    expected_home = "os.path.expanduser('~root')" if resets_home else repr(str(tool_home))
     monkeypatch.chdir(caller)
     monkeypatch.setenv("CD_USE_NS", "1")
     monkeypatch.setenv("XDG_CACHE_HOME", "cache")
     monkeypatch.setenv("CD_DOCKER_AUTH", "user:private-token")
     monkeypatch.setattr("chroot_distro.elevate.IS_TERMUX", False)
-    monkeypatch.setattr("chroot_distro.elevate._find_escalation_tool", lambda: tool)
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}" if name == tool else None)
+    probe = MagicMock(return_value=help_text)
+    monkeypatch.setattr("chroot_distro.elevate._elevation_help_text", probe)
     monkeypatch.setattr(
         "chroot_distro.elevate.get_reexec_argv",
         lambda: [
             sys.executable,
             "-c",
-            "import os; print(open('context').read()); print(os.environ['HOME']); "
+            f"import os; assert os.environ['HOME'] == {expected_home}; print(open('context').read()); "
             "print(os.environ['CD_USE_NS']); print(os.environ['XDG_CACHE_HOME'])",
         ],
     )
@@ -207,18 +217,22 @@ def test_linux_bootstrap_restores_cwd_and_fixed_env(tool, tmp_path, monkeypatch)
 
     elevate_or_die(Namespace())
     argv = execvp.call_args.args[1]
-    assert argv[: len(tool)] == tool
-    bootstrap = shlex.split(argv[-1]) if tool[0] == "su" else argv[len(tool) :]
+    assert argv[: len(prefix)] == prefix
+    if tool == "sudo":
+        probe.assert_called_once_with(prefix[0])
+    else:
+        probe.assert_not_called()
+    bootstrap = shlex.split(argv[-1]) if tool == "su" else argv[len(prefix) :]
     assert bootstrap[:4] == [sys.executable, "-I", "-S", "-c"]
     assert "private-token" not in shlex.join(argv)
     assert json.loads(bootstrap[6])[HANDOFF_ENV] == "123:4:1000"
 
     run = subprocess.run(
-        bootstrap, cwd=root_home, env={"HOME": str(root_home)}, capture_output=True, text=True, check=True
+        bootstrap, cwd=tool_home, env={"HOME": str(tool_home)}, capture_output=True, text=True, check=True
     )
-    assert run.stdout.splitlines() == ["relative content", str(root_home), "1", str(caller / "cache")]
+    assert run.stdout.splitlines() == ["relative content", "1", str(caller / "cache")]
     caller.rename(tmp_path / "moved")
-    run = subprocess.run(bootstrap, cwd=root_home, capture_output=True, text=True)
+    run = subprocess.run(bootstrap, cwd=tool_home, capture_output=True, text=True)
     assert run.returncode == 1
     assert run.stdout == ""
     assert "root re-entry failed" in run.stderr
@@ -247,8 +261,8 @@ def test_termux_candidate_selection(tmp_path, monkeypatch):
     monkeypatch.delenv("CD_SU_PATH", raising=False)
     monkeypatch.setenv("PATH", "")
     monkeypatch.setattr("chroot_distro.elevate._SU_SEARCH_PATHS", tuple(paths.values()) + (paths["modern"],))
-    probe = MagicMock(side_effect=help_text.__getitem__)
-    monkeypatch.setattr("chroot_distro.elevate._su_help_text", probe)
+    probe = MagicMock(side_effect=lambda path, **_: help_text[path])
+    monkeypatch.setattr("chroot_distro.elevate._elevation_help_text", probe)
     assert _find_termux_su() == (paths["modern"], help_text[paths["modern"]])
     assert [call.args[0] for call in probe.call_args_list] == list(paths.values())
     monkeypatch.setenv("CD_SU_PATH", paths["ambiguous"])
@@ -311,12 +325,12 @@ def test_termux_root_environment_and_failed_cd(loader, tmp_path, monkeypatch):
     assert "cd:" in result.stderr
 
 
-def test_su_help_capture_is_bounded(tmp_path, monkeypatch):
+def test_elevation_help_capture_is_bounded(tmp_path, monkeypatch):
     tool = tmp_path / "su"
     tool.write_text("#!/bin/sh\nprintf '%0100d' 0\n")
     tool.chmod(0o700)
-    monkeypatch.setattr("chroot_distro.elevate._SU_HELP_LIMIT", 32)
-    assert _su_help_text(str(tool)) is None
+    monkeypatch.setattr("chroot_distro.elevate._ELEVATION_HELP_LIMIT", 32)
+    assert _elevation_help_text(str(tool)) is None
 
 
 @pytest.mark.skipif(sys.platform != "linux" or os.geteuid() == 0, reason="requires a Linux nonroot sender")

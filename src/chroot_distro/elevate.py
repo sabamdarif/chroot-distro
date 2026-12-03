@@ -18,6 +18,7 @@ process-tree walk then has nothing to find.
 Credentials and environment-backed build inputs use the anonymous descriptor
 in elevation_handoff.py. The Linux Python prelude restores the caller's
 working directory and fixed environment before replaying the original argv.
+It also sets HOME from the root account when sudo help lists no set-home option.
 
 Termux is the other half. `su -c` from Magisk, KernelSU or APatch drops into a raw
 Android environment (toybox PATH, no writable HOME, no /usr/bin for a shebang to
@@ -156,8 +157,8 @@ def get_reexec_argv() -> list[str]:
 
 def _find_escalation_tool() -> list[str] | None:
     """Find the first available Linux elevation tool."""
-    if shutil.which("sudo"):
-        return ["sudo", "-H", "-u", "root", "--"]
+    if sudo := shutil.which("sudo"):
+        return [os.path.abspath(sudo), "-u", "root", "--"]
     if shutil.which("doas"):
         return ["doas", "--"]
     if shutil.which("pkexec"):
@@ -186,24 +187,24 @@ _SU_SEARCH_PATHS = (
 _SU_POSITIONAL = re.compile(r"usage:\s+su \[who \[command\.\.\.\]\]|usage:\s+su \[uid\[,gid", re.I)
 _SU_COMMAND = re.compile(r"(?:^|\s)(?:--command\b|-c(?:[\s,]|$))", re.M)
 _SU_MANAGER = re.compile(r"\b(?:MagiskSU|KernelSU|APatch)\b", re.I)
-_SU_HELP_LIMIT = 64 * 1024
-_SU_HELP_TIMEOUT = 10
+_ELEVATION_HELP_LIMIT = 64 * 1024
+_ELEVATION_HELP_TIMEOUT = 10
 
 
 def _termux_su_env() -> dict[str, str]:
     return {key: value for key, value in os.environ.items() if key not in ("LD_PRELOAD", "LD_LIBRARY_PATH")}
 
 
-def _su_help_text(su: str) -> str | None:
-    """Read bounded informational output from su before requesting elevation."""
-    deadline = time.monotonic() + _SU_HELP_TIMEOUT
+def _elevation_help_text(executable: str, *, env: dict[str, str] | None = None) -> str | None:
+    """Read bounded help output before requesting elevation."""
+    deadline = time.monotonic() + _ELEVATION_HELP_TIMEOUT
     try:
         with subprocess.Popen(
-            [su, "--help"],
+            [executable, "--help"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            env=_termux_su_env(),
+            env=env,
             start_new_session=True,
         ) as proc:
             assert proc.stdout is not None
@@ -216,7 +217,7 @@ def _su_help_text(su: str) -> str | None:
                         if not chunk:
                             break
                         output.extend(chunk)
-                        if len(output) > _SU_HELP_LIMIT or time.monotonic() >= deadline:
+                        if len(output) > _ELEVATION_HELP_LIMIT or time.monotonic() >= deadline:
                             return None
                     else:
                         return None
@@ -236,7 +237,7 @@ def _find_termux_su() -> tuple[str, str] | None:
     for path in dict.fromkeys(os.path.abspath(path) for path in paths):
         if not os.path.isfile(path) or not os.access(path, os.X_OK):
             continue
-        help_text = _su_help_text(path)
+        help_text = _elevation_help_text(path, env=_termux_su_env())
         if help_text is None or re.search(
             r"Termux does not supply tools|No su program found|(?:^|:\s*)(?:not allowed|permission denied)\s*$",
             help_text,
@@ -306,13 +307,17 @@ import json
 import os
 import sys
 
-cwd, settings, *command = sys.argv[1:]
+cwd, settings, reset_home, *command = sys.argv[1:]
 try:
     os.chdir(cwd)
     env = {key: value for key, value in os.environ.items() if not key.startswith(("PYTHON", "LD_"))}
     env.update(json.loads(settings))
+    if reset_home == "1":
+        import pwd
+
+        env["HOME"] = pwd.getpwnam("root").pw_dir
     os.execve(command[0], command, env)
-except OSError as exc:
+except (OSError, KeyError) as exc:
     print(f"chroot-distro: root re-entry failed: {exc!a}", file=sys.stderr)
     sys.exit(1)
 """
@@ -341,6 +346,14 @@ def elevate_or_die(args: Namespace) -> None:
             "(sudo, doas, pkexec, su) was found on the system."
         )
 
+    reset_home = False
+    if tool is not None and os.path.basename(tool[0]) == "sudo":
+        help_text = _elevation_help_text(tool[0]) or ""
+        if home_flag := re.search(r"^[ \t]*(-H|--set-home)(?=[ \t,]|$)", help_text, re.M):
+            tool.insert(1, home_flag.group(1))
+        else:
+            reset_home = True
+
     with send_handoff(args) as handoff:
         env = None
         if su is not None:
@@ -355,7 +368,17 @@ def elevate_or_die(args: Namespace) -> None:
             assert tool is not None
             settings = _forwarded_env()
             settings.update({"_CHROOT_DISTRO_ELEVATING": "1", HANDOFF_ENV: handoff})
-            bootstrap = [sys.executable, "-I", "-S", "-c", _LINUX_REEXEC, cwd, json.dumps(settings), *reexec_argv]
+            bootstrap = [
+                sys.executable,
+                "-I",
+                "-S",
+                "-c",
+                _LINUX_REEXEC,
+                cwd,
+                json.dumps(settings),
+                "1" if reset_home else "0",
+                *reexec_argv,
+            ]
             argv = [*tool, shlex.join(bootstrap)] if tool[-1] == "-c" else [*tool, *bootstrap]
 
         try:
