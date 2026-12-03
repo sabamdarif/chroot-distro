@@ -1,8 +1,10 @@
 import errno
 import fcntl
 import os
+import signal
 import subprocess
 import sys
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -12,6 +14,7 @@ from chroot_distro.exceptions import LockConflictError
 from chroot_distro.locking import (
     BuildLock,
     ContainerLock,
+    RunCacheLock,
     _held_exclusive,
     _pid_state,
     container_lock_path,
@@ -267,6 +270,22 @@ def test_build_lock(lock_tree):
     lock2.release()
 
 
+def test_build_lock_contends_with_legacy_holder():
+    build = BuildLock("myapp", "x86_64")
+    path = Path(build.lock_path)
+    path.parent.mkdir(parents=True)
+    with path.open("w+") as legacy:
+        fcntl.flock(legacy, fcntl.LOCK_EX)
+        assert locking.busy_locks() == [(str(path), "")]
+        with pytest.raises(LockConflictError, match="is busy"):
+            with build:
+                pytest.fail("acquired a legacy-held build lock")
+
+    with build:
+        assert locking.busy_locks() == [(str(path), f" (PID {os.getpid()}: build)")]
+    assert not locking.busy_locks()
+
+
 def test_locking_oserror_warnings(lock_tree):
     lock = ContainerLock("my_container", exclusive=True, command="login")
 
@@ -518,16 +537,24 @@ def test_replacing_legacy_lock_cannot_bypass_new_container_lock(lock_tree):
             pass
 
 
-def test_private_container_lock_errors_fail_closed(lock_tree, monkeypatch):
+@pytest.mark.parametrize("scope", ["container", "build", "run-cache"])
+@pytest.mark.parametrize("failure", ["open", "flock"])
+def test_protected_lock_errors_fail_closed(lock_tree, scope, failure):
     from chroot_distro.helpers import holder_state
 
-    def deny(*args, **kwargs):
-        raise PermissionError(errno.EACCES, "denied")
+    lock = {
+        "container": ContainerLock("box", exclusive=False, command="login"),
+        "build": BuildLock("myapp", "x86_64"),
+        "run-cache": RunCacheLock("718510764e1ff601"),
+    }[scope]
+    error = OSError(errno.EIO, "unavailable")
+    target, attr = (holder_state, "open_lock") if failure == "open" else (fcntl, "flock")
 
-    monkeypatch.setattr(holder_state, "open_lock", deny)
-    with pytest.raises(LockConflictError, match="protected lock"):
-        ContainerLock("box", exclusive=False, command="login").acquire()
+    with patch.object(target, attr, side_effect=error), pytest.raises(LockConflictError, match="unavailable"):
+        lock.acquire()
     assert not lock_tree.exists()
+    with lock:
+        assert lock_tree.is_dir()
 
 
 @pytest.mark.parametrize("termux_list", [False, True])
@@ -551,9 +578,8 @@ def test_status_counts_detached_session_without_creating_state(lock_tree, protec
     assert not protected_runtime.exists()
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX flock and fork")
-@pytest.mark.parametrize("part", ["file", "locks", "runtime", "prefix", "ancestor"])
-def test_termux_replacement_cannot_split_protected_lock(tmp_path, monkeypatch, part):
+@pytest.fixture
+def termux_legacy_dirs(tmp_path, monkeypatch):
     from chroot_distro import paths
 
     app = tmp_path / "app"
@@ -565,8 +591,16 @@ def test_termux_replacement_cannot_split_protected_lock(tmp_path, monkeypatch, p
     monkeypatch.setattr(paths, "TERMUX_PREFIX", str(prefix))
     monkeypatch.setattr(locking, "RUNTIME_DIR", str(runtime))
     monkeypatch.setattr(locking, "LOCKS_DIR", str(legacy))
+    monkeypatch.setattr(locking, "_BUILD_LOCKS_DIR", str(legacy / "build"))
+    monkeypatch.setattr(locking, "_RUN_CACHE_LOCKS_DIR", str(legacy / "run-cache"))
+    return {"locks": legacy, "runtime": runtime, "prefix": prefix, "ancestor": app}
 
-    entry = {"file": legacy / "box.lock", "locks": legacy, "runtime": runtime, "prefix": prefix, "ancestor": app}[part]
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX flock and fork")
+@pytest.mark.parametrize("part", ["file", "locks", "runtime", "prefix", "ancestor"])
+def test_termux_replacement_cannot_split_protected_lock(termux_legacy_dirs, part):
+    legacy = termux_legacy_dirs["locks"]
+    entry = legacy / "box.lock" if part == "file" else termux_legacy_dirs[part]
     with ContainerLock("box", exclusive=True, command="reset") as holder:
         assert holder._guard_fd is not None and legacy.is_dir()
         entry.rename(entry.with_name(entry.name + "-previous"))
@@ -585,6 +619,97 @@ def test_termux_replacement_cannot_split_protected_lock(tmp_path, monkeypatch, p
 
     with ContainerLock("box", exclusive=True, command="remove"):
         pass
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX flock and fork")
+@pytest.mark.parametrize("scope", ["build", "run-cache"])
+@pytest.mark.parametrize("part", ["file", "branch", "locks", "runtime", "prefix", "ancestor"])
+def test_build_cache_locks_survive_legacy_replacement(termux_legacy_dirs, scope, part):
+    if scope == "build":
+        holder = BuildLock("myapp", "x86_64")
+        contender = BuildLock("docker.io/library/myapp:latest", "x86_64", command="push")
+        independent = [BuildLock("other", "x86_64"), BuildLock("myapp", "aarch64")]
+    else:
+        holder = RunCacheLock("718510764e1ff601")
+        contender = RunCacheLock("718510764e1ff601")
+        independent = [RunCacheLock("c0ed333d70221680")]
+
+    path = Path(holder.lock_path)
+    entries = {**termux_legacy_dirs, "file": path, "branch": path.parent}
+    with holder:
+        entry = entries[part]
+        entry.rename(entry.with_name(entry.name + "-previous"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+
+        child = os.fork()
+        if child == 0:
+            signal.alarm(5)
+            try:
+                holder.release()
+                for lock in independent:
+                    with lock:
+                        pass
+                contender._lock_op |= fcntl.LOCK_NB
+                os._exit(1 if contender.acquire() else 0)
+            except BaseException:
+                os._exit(2)
+        assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
+
+    with contender:
+        pass
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="Requires POSIX flock and fork")
+@pytest.mark.parametrize("legacy_only", [False, True])
+def test_run_cache_lock_waits_for_holder(lock_tree, legacy_only):
+    key = "718510764e1ff601"
+    holder = RunCacheLock(key)
+    path = Path(holder.lock_path)
+    path.parent.mkdir(parents=True)
+    read_fd, write_fd = os.pipe()
+    child = None
+    flock = fcntl.flock
+
+    def report_wait(fd, operation):
+        if operation == fcntl.LOCK_EX:
+            try:
+                flock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                os.write(write_fd, b"W")
+            else:
+                return
+        flock(fd, operation)
+
+    try:
+        context = path.open("w+") if legacy_only else holder
+        with context as locked:
+            if legacy_only:
+                flock(locked, fcntl.LOCK_EX)
+            child = os.fork()
+            if child == 0:
+                signal.alarm(5)
+                os.close(read_fd)
+                try:
+                    if legacy_only:
+                        locked.close()
+                    else:
+                        holder.release()
+                    with patch.object(fcntl, "flock", report_wait), RunCacheLock(key):
+                        os.write(write_fd, b"A")
+                    os._exit(0)
+                except BaseException:
+                    os._exit(2)
+            os.close(write_fd)
+            write_fd = None
+            assert os.read(read_fd, 1) == b"W"
+        assert os.read(read_fd, 1) == b"A"
+    finally:
+        os.close(read_fd)
+        if write_fd is not None:
+            os.close(write_fd)
+        if child is not None:
+            assert os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) == 0
 
 
 def test_legacy_termux_hint_walk_refuses_symlinked_prefix_ancestor(tmp_path, monkeypatch):

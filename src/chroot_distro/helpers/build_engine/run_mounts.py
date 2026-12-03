@@ -11,21 +11,17 @@ something other than what the Dockerfile says. Validation runs before the
 build-cache lookup for the same reason, so a cache hit cannot smuggle an
 unsupported flag past it.
 
-A mount target is a guest path and a mount point is a name, which is where the
-care goes. `safe_mount` creates a missing target with a named makedirs and
-mount(2) resolves it again, and both follow a symlink standing there, so
-`--mount=target=/var/tmp/x` against an image shipping `var/tmp -> <host dir>`
-put the source outside the rootfs. `_host_target` resolves every component
-including the last and re-anchors an absolute link at the rootfs, which is the
-view the guest has of its own path, so `/var/run/...` still lands on `/run/...`.
+`_host_target` resolves guest symlinks through the pinned stage root, including
+absolute links such as `/var/run -> /run`. Target creation and `safe_mount`
+walk the resolved components by descriptor.
 
 Writes are kept off anything the build did not mean to change: a rw bind and a
 `sharing=private` cache are bound from a throwaway copy under the scratch root,
-a `sharing=locked` cache takes a `RunCacheLock` so two builds do not write it at
-once, and a secret is copied to a 0400 file that teardown removes. Placeholders
-this module created for the mount points are removed deepest-first with rmdir,
-so an empty one does not leak into the layer diff (BuildKit excludes mount
-targets from layers) while whatever the step actually wrote into one is kept.
+a secret is copied to a 0400 file that teardown removes, and `sharing=locked`
+caches use protected locks. A step takes all its cache locks in key order
+to avoid deadlock with builds that list the same caches in a different order.
+Teardown removes empty mount placeholders deepest-first so they stay out of
+the layer diff, and keeps any content the step wrote into them.
 
 `mount_cache_inputs` is the other half of a bind: what a step reads through one
 is an input to the layer it produces, and no instruction text describes it, so
@@ -399,19 +395,17 @@ def _resolve_bind(engine: typing.Any, m: RunMount, n: int, scratch_names: list[t
     return os.path.join(engine.tmp_root, scratch), bool(m.readonly)
 
 
+def _cache_key(mount: RunMount) -> str:
+    return hashlib.sha256((mount.id or mount.target).encode()).hexdigest()[:16]
+
+
 def _resolve_cache(
-    engine: typing.Any, m: RunMount, n: int, scratch_names: list[tuple[str, ...]], locks: list
+    engine: typing.Any, m: RunMount, n: int, scratch_names: list[tuple[str, ...]],
 ) -> tuple[str, bool]:
     from chroot_distro.atomic import _open_dest_dir
-    from chroot_distro.locking import RunCacheLock
 
-    key = hashlib.sha256((m.id or m.target).encode()).hexdigest()[:16]
+    key = _cache_key(m)
     cache_dir = os.path.join(RUN_CACHE_DIR, key)
-    if m.sharing == "locked":
-        lock = RunCacheLock(key)
-        lock.__enter__()
-        locks.append(lock)
-
     parent_fd = _open_dest_dir(cache_dir)
     if parent_fd is None:
         parent_fd = dirfd.opendir(RUN_CACHE_DIR)
@@ -517,74 +511,76 @@ def run_mount_session(
 
     import chroot_distro.helpers.mount_manager as mount_manager
     from chroot_distro.commands.login.bindings import SpecialMount
+    from chroot_distro.locking import RunCacheLock
 
     rootfs = stage.rootfs_dir
     extra_env: dict[str, str] = {}
     mounted: list[str] = []
     scratch_names: list[tuple[str, ...]] = []
-    locks: list[typing.Any] = []
     created: list[tuple[tuple[str, ...], os.stat_result]] = []
     check_mount_credentials(engine, mounts)
-    stage_fd = getattr(stage, "rootfs_fd", None)
-    root_fd = dirfd.reopen(stage_fd) if stage_fd is not None else dirfd.opendir(rootfs)
 
-    try:
-        for n, m in enumerate(mounts):
-            if m.type == "secret" and m.id not in (getattr(engine, "secrets", None) or {}):
-                continue
-            if m.type == "ssh" and m.id not in (getattr(engine, "ssh_sockets", None) or {}):
-                continue
-            target_abs = m.target or ""
-            if target_abs and not target_abs.startswith("/"):
-                target_abs = os.path.normpath(os.path.join(stage.workdir or "/", target_abs))
+    with contextlib.ExitStack() as cleanup:
+        for key in sorted({_cache_key(m) for m in mounts if m.type == "cache" and m.sharing == "locked"}):
+            cleanup.enter_context(RunCacheLock(key))
 
-            if m.type == "tmpfs":
-                host_tgt = _host_target(rootfs, target_abs, root_fd)  # validates the path
+        stage_fd = getattr(stage, "rootfs_fd", None)
+        root_fd = dirfd.reopen(stage_fd) if stage_fd is not None else dirfd.opendir(rootfs)
+        cleanup.callback(os.close, root_fd)
+
+        try:
+            for n, m in enumerate(mounts):
+                if m.type == "secret" and m.id not in (getattr(engine, "secrets", None) or {}):
+                    continue
+                if m.type == "ssh" and m.id not in (getattr(engine, "ssh_sockets", None) or {}):
+                    continue
+                target_abs = m.target or ""
+                if target_abs and not target_abs.startswith("/"):
+                    target_abs = os.path.normpath(os.path.join(stage.workdir or "/", target_abs))
+
+                if m.type == "tmpfs":
+                    host_tgt = _host_target(rootfs, target_abs, root_fd)
+                    _check_mount_overlaps(host_tgt, mounted)
+                    parts = os.path.relpath(host_tgt, rootfs).split(os.sep)
+                    _prepare_target(root_fd, parts, directory=True, created=created)
+                    sm = SpecialMount(
+                        fstype="tmpfs",
+                        source="tmpfs",
+                        target="/" + os.path.relpath(host_tgt, rootfs),
+                        options=f"mode={m.mode:o}" if m.mode is not None else "",
+                        optional=False,
+                    )
+                    mount_manager.apply_special_mount(rootfs, sm, holder=holder)
+                    mounted.append(host_tgt)
+                    continue
+
+                if m.type == "bind":
+                    src, ro = _resolve_bind(engine, m, n, scratch_names)
+                elif m.type == "cache":
+                    src, ro = _resolve_cache(engine, m, n, scratch_names)
+                elif m.type == "secret":
+                    src, ro = _resolve_secret(engine, m, scratch_names)
+                else:  # ssh
+                    sock = (getattr(engine, "ssh_sockets", None) or {}).get(m.id)
+                    if sock is None:
+                        raise BuildError(f"RUN --mount=type=ssh (id={m.id}) requires --ssh on the build command line.")
+                    if not target_abs:
+                        target_abs = f"/run/buildkit/ssh_agent.{n}"
+                    src, ro = sock, False
+                    extra_env["SSH_AUTH_SOCK"] = target_abs
+
+                host_tgt = _host_target(rootfs, target_abs, root_fd)
                 _check_mount_overlaps(host_tgt, mounted)
                 parts = os.path.relpath(host_tgt, rootfs).split(os.sep)
-                _prepare_target(root_fd, parts, directory=True, created=created)
-                sm = SpecialMount(
-                    fstype="tmpfs",
-                    source="tmpfs",
-                    target="/" + os.path.relpath(host_tgt, rootfs),
-                    options=f"mode={m.mode:o}" if m.mode is not None else "",
-                    optional=False,
-                )
-                mount_manager.apply_special_mount(rootfs, sm, holder=holder)
+                _prepare_target(root_fd, parts, directory=os.path.isdir(src), created=created)
+                from chroot_distro.helpers.holder_state import refuse_shared_authority
+
+                refuse_shared_authority(src)
+                mount_manager.safe_mount(src, host_tgt, rootfs=rootfs, holder=holder, options="ro" if ro else "")
                 mounted.append(host_tgt)
-                continue
 
-            if m.type == "bind":
-                src, ro = _resolve_bind(engine, m, n, scratch_names)
-            elif m.type == "cache":
-                src, ro = _resolve_cache(engine, m, n, scratch_names, locks)
-            elif m.type == "secret":
-                src, ro = _resolve_secret(engine, m, scratch_names)
-            else:  # ssh
-                sock = (getattr(engine, "ssh_sockets", None) or {}).get(m.id)
-                if sock is None:
-                    raise BuildError(f"RUN --mount=type=ssh (id={m.id}) requires --ssh on the build command line.")
-                if not target_abs:
-                    target_abs = f"/run/buildkit/ssh_agent.{n}"
-                src, ro = sock, False
-                extra_env["SSH_AUTH_SOCK"] = target_abs
-
-            host_tgt = _host_target(rootfs, target_abs, root_fd)
-            _check_mount_overlaps(host_tgt, mounted)
-            parts = os.path.relpath(host_tgt, rootfs).split(os.sep)
-            _prepare_target(root_fd, parts, directory=os.path.isdir(src), created=created)
-            from chroot_distro.helpers.holder_state import refuse_shared_authority
-
-            refuse_shared_authority(src)
-            mount_manager.safe_mount(src, host_tgt, rootfs=rootfs, holder=holder, options="ro" if ro else "")
-            mounted.append(host_tgt)
-
-        yield extra_env
-    finally:
-        with contextlib.ExitStack() as cleanup:
-            for lock in locks:
-                cleanup.callback(lock.release)
-            cleanup.callback(os.close, root_fd)
+            yield extra_env
+        finally:
             for scratch_parts in scratch_names:
                 cleanup.callback(_remove_scratch, engine, scratch_parts)
             cleanup.callback(_remove_mount_placeholders, root_fd, created)

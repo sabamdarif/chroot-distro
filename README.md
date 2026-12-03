@@ -874,11 +874,14 @@ with the same name. Separate `.info` files provide advisory holder details.
 If a command reports an unexpected lock entry, stop other `chroot-distro`
 commands and inspect the entry before removing it.
 
-Container and session coordination, saved mount options, and namespace holder
-records use protected host storage under `/run/chroot-distro` on Linux and
-`/mnt/chroot-distro` on Termux. Container and lifecycle locks are host-wide
-for each name, including across separate data directories. Commands that use
-the image cache also share one host-wide lock for cache cleanup. Stop older
+Container and session coordination, saved mount options, namespace holder
+records, build targets and locked RUN caches use protected host storage under
+`/run/chroot-distro` on Linux and `/mnt/chroot-distro` on Termux. Container
+and lifecycle locks are host-wide per name. Build and push share a lock per
+canonical image reference and architecture. A `RUN --mount=type=cache,sharing=locked`
+step waits for any build holding the same cache ID, or target if no ID is set.
+These locks also coordinate across separate data directories. Commands that
+use the image cache share one host-wide lock for cache cleanup. Stop older
 running commands before changing versions so every command uses the same
 lock identity. Only live reservations for the same mount
 generation allow another login to inherit its sharing flags, binds and

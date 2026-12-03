@@ -2,25 +2,17 @@
 # Copyright (C) 2025-2026 Md Arif
 """Advisory flock(2) locks that serialise commands against each other.
 
-Three namespaces, one class each: `ContainerLock` per container name,
-`BuildLock` per (image_ref, arch) pair hashed to a short key, `RunCacheLock` per
-build-cache key. Their files live under `locks/`, `locks/build/` and
-`locks/run-cache/` below RUNTIME_DIR. Container lock files survive `remove`
-so the next command can still flock the same inode. Exclusive locks are
-re-entrant within one process, keyed by lock path in `_held_exclusive`.
+`ContainerLock` locks a container name, `BuildLock` locks a canonical image
+reference and architecture, and `RunCacheLock` locks a RUN cache key. Each
+takes a protected host lock before its legacy runtime lock. The protected
+identity survives replacement of runtime paths. Exclusive locks are
+re-entrant within one process, keyed by scope and resource.
 
-`locks/` is guest-writable on Termux (RUNTIME_DIR sits under the prefix bound
-read-write into every non-isolated container) and every name in it is
-predictable, so no lock file is ever addressed by path: the directories are
-descended O_NOFOLLOW one level at a time and the file is opened as
-`(dir_fd, name)` with a plain-file check. Reject unexpected entry types without
-removing them. A peer could have installed and locked a regular file since the
-failed open, and deleting it would let another caller take a different lock.
-
-Container locks take a protected host lock keyed by name before opening the
-legacy runtime entry. That lock identity survives changes to configured paths
-and their directories. The runtime lock keeps older callers and unelevated
-status probes working.
+Legacy files live under `locks/`, `locks/build/` and `locks/run-cache/` in
+RUNTIME_DIR. They keep older callers and unelevated status probes working.
+On Termux those paths are guest-writable, so each component is opened with
+O_NOFOLLOW and the lock file must be regular. Leave unexpected entries in
+place because another caller may already have opened the name with a new inode.
 
 Only the advisory `.info` file holds the PID and command. Acquire writes the
 record to a fresh inode and renames it into place. A hard link can pass the
@@ -28,8 +20,8 @@ plain-file check on the flock inode, so that inode never receives data writes.
 Holder hints can be stale or forged and play no part in granting a lock.
 
 Protected acquisition fails closed. A planted runtime lock entry also stops
-acquisition. The legacy build locks and build-cache index retain their
-best-effort behavior on filesystem errors.
+acquisition. Legacy locks and the build-cache index retain their best-effort
+behavior on other filesystem errors.
 
 Holder hints read the recorded PID and command. `busy_locks` uses a shared
 non-blocking probe to find exclusive locks. Only `acquire()` grants a lock.
@@ -66,9 +58,7 @@ _HOLDER_PREFIX = b"chroot-distro-lock-v1 "
 _HOLDER_RECORD = re.compile(_HOLDER_PREFIX + rb"([0-9]{1,10}) ([A-Za-z0-9_-]{1,64})\n")
 _HOLDER_MAX_BYTES = 128
 
-# Absolute lock-file paths for which this process currently holds an
-# exclusive flock. Used to make exclusive locking re-entrant within a
-# single invocation.
+# Reentrancy belongs to the acquiring PID even when fork copies this set.
 _held_exclusive: set[tuple[int, str]] = set()
 
 
@@ -83,12 +73,9 @@ def container_lock_path(name: str) -> str:
 def _build_lock_path(image_ref: str, arch: str) -> str:
     """Return the lock-file path for a build of (image_ref, arch).
 
-    The key *is* the manifest-cache key (a 16-hex-char sha256 prefix of the
-    canonical reference and the arch), so a build lock identifies the same
-    artifact the build writes to, and is derived the same total way: a reference
-    off the command line can hold a lone surrogate. Hashing the reference as
-    spelled let `build -t myapp` and `push docker.io/library/myapp`, one cache
-    entry, take two different locks and run side by side.
+    Use the architecture-only legacy manifest key, which groups variants of
+    one architecture. Canonical references make `build -t myapp` and
+    `push docker.io/library/myapp` contend. The hash accepts lone surrogates.
 
     Imported here rather than at the top: the docker package reaches `paths`,
     which imports this module.
@@ -345,9 +332,8 @@ def _lock_is_held_at(dir_fd: int, name: str) -> bool:
 
     A shared, non-blocking flock probe, dropped again immediately rather than
     held across any work: a refusal means an exclusive holder is present,
-    success means the file is unheld. Any other errno counts as "not held",
-    matching `acquire()`'s rule that a filesystem which ignores flock must not
-    stall the caller.
+    success means the file is unheld. Other errors leave the legacy probe
+    inconclusive.
     """
     try:
         fd, _st = dirfd.open_regular_at(dir_fd, name, os.O_RDONLY)
@@ -380,19 +366,11 @@ def _probe_locks_dir(parts: tuple[str, ...], held: list[tuple[str, str]]) -> Non
 
 
 def busy_locks() -> list[tuple[str, str]]:
-    """Return (lock_path, hint) for every lock another process holds.
+    """Return (lock_path, hint) for held legacy exclusive locks.
 
-    Both namespaces that guard a write to the download cache are scanned:
-    `install` (and `reset`, through it) takes an exclusive ContainerLock, and
-    `build` and `push` take an exclusive BuildLock. A RunCacheLock is only ever
-    held by a build that already holds a BuildLock, so that directory adds
-    nothing. Shared holders (a `login` session, a running `backup`) do not
-    answer the probe and are deliberately absent from the result: they never
-    touch the cache.
-
-    The answer is a snapshot by construction. It says nothing about a command
-    that starts immediately afterwards, so it is a guard against running
-    concurrently with work in progress, not a lock.
+    Probe container and build locks for compatibility with older commands.
+    Current CLI cache users are coordinated by `cache_activity`, including
+    untagged builds and commands that start after this snapshot.
     """
     held: list[tuple[str, str]] = []
     for parts in (_CONTAINER_PARTS, _BUILD_PARTS):
@@ -427,15 +405,21 @@ class _FlockBase:
 
     def __init__(
         self,
+        scope: str,
+        key: str,
         exclusive: bool,
         command: str,
         inheritable: bool,
         blocking: bool = False,
     ) -> None:
+        self._scope = scope
+        self._key = key
         self._exclusive = exclusive
         self._command = command
         self._inheritable = inheritable
-        self._blocking = blocking
+        operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        self._lock_op = operation if blocking else operation | fcntl.LOCK_NB
+        self._guard_fd: int | None = None
         self._fd: int | None = None
         self._owner_pid: int | None = None
         self._reentrant = False
@@ -455,19 +439,49 @@ class _FlockBase:
         return _hint_for(self._dir_parts, os.path.basename(self._lock_path))
 
     def _exclusive_key(self) -> tuple[int, str]:
-        return os.getpid(), self._lock_path
+        return os.getpid(), f"{self._scope}:{self._key}"
 
     def acquire(self) -> bool:
-        """Try to acquire the lock non-blocking.
+        """Take the protected lock and coordinate with legacy holders.
 
-        Returns True on success (or when re-entrant / filesystem ignores
-        flock). Returns False on contention or an unusable lock name.
+        Returns False on nonblocking contention or an unusable legacy name.
+        An unavailable protected lock raises LockConflictError.
         """
-        if self._exclusive_key() in _held_exclusive:
+        from chroot_distro.helpers.holder_state import open_lock
+
+        key = self._exclusive_key()
+        if key in _held_exclusive:
             self._reentrant = True
             return True
 
         self._hostile = ""
+        try:
+            fd = open_lock(self._scope, self._key)
+        except OSError as exc:
+            raise LockConflictError(f"Cannot open protected lock for {self._label} '{self._display}': {exc}") from exc
+        try:
+            try:
+                fcntl.flock(fd, self._lock_op)
+            except OSError as exc:
+                if self._lock_op & fcntl.LOCK_NB and exc.errno in (errno.EACCES, errno.EAGAIN):
+                    return False
+                raise
+            if self._inheritable:
+                os.set_inheritable(fd, True)
+            if not self._acquire_legacy():
+                return False
+            self._owner_pid = key[0]
+            self._guard_fd = fd
+            if self._exclusive:
+                _held_exclusive.add(key)
+            return True
+        except OSError as exc:
+            raise LockConflictError(f"Cannot lock {self._label} '{self._display}': {exc}") from exc
+        finally:
+            if self._guard_fd != fd:
+                os.close(fd)
+
+    def _acquire_legacy(self) -> bool:
         name = os.path.basename(self._lock_path)
         dir_fd: int | None = None
         try:
@@ -499,11 +513,8 @@ class _FlockBase:
                 with contextlib.suppress(OSError):
                     os.set_inheritable(fd, True)
 
-            lock_op = fcntl.LOCK_EX if self._exclusive else fcntl.LOCK_SH
-            if not self._blocking:
-                lock_op |= fcntl.LOCK_NB
             try:
-                fcntl.flock(fd, lock_op)
+                fcntl.flock(fd, self._lock_op)
             except OSError as exc:
                 return exc.errno not in (errno.EACCES, errno.EAGAIN)
 
@@ -512,10 +523,7 @@ class _FlockBase:
             except OSError as exc:
                 log.warning("Failed to publish holder info for '%s': %s", self._lock_path, exc)
 
-            if self._exclusive:
-                _held_exclusive.add(self._exclusive_key())
             self._fd = fd
-            self._owner_pid = os.getpid()
             return True
         finally:
             if self._fd != fd:
@@ -525,16 +533,20 @@ class _FlockBase:
     def release(self) -> None:
         """Release the lock. No-op when re-entrant or not yet acquired."""
         if self._reentrant:
+            self._reentrant = False
             return
-        if self._exclusive:
+        owner = self._owner_pid == os.getpid()
+        if owner and self._guard_fd is not None and self._exclusive:
             _held_exclusive.discard(self._exclusive_key())
-        if self._fd is not None:
-            if self._owner_pid == os.getpid():
+        for fd in (self._fd, self._guard_fd):
+            if fd is None:
+                continue
+            if owner:
                 with contextlib.suppress(OSError):
-                    fcntl.flock(self._fd, fcntl.LOCK_UN)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
             with contextlib.suppress(OSError):
-                os.close(self._fd)
-            self._fd = None
+                os.close(fd)
+        self._fd = self._guard_fd = self._owner_pid = None
 
     def conflict_error(self) -> LockConflictError:
         """Describe the failure from the last acquisition attempt."""
@@ -565,6 +577,8 @@ class ContainerLock(_FlockBase):
         inheritable: bool = False,
     ) -> None:
         super().__init__(
+            scope="container",
+            key=name,
             exclusive=exclusive,
             command=command,
             inheritable=inheritable,
@@ -573,50 +587,6 @@ class ContainerLock(_FlockBase):
         self._dir_parts = _CONTAINER_PARTS
         self._label = "container"
         self._display = name
-        self._guard_fd: int | None = None
-
-    def _exclusive_key(self) -> tuple[int, str]:
-        return os.getpid(), f"container:{self._display}"
-
-    def acquire(self) -> bool:
-        from chroot_distro.helpers.holder_state import open_lock
-
-        if self._exclusive_key() in _held_exclusive:
-            return super().acquire()
-        try:
-            fd = open_lock("container", self._display)
-        except OSError as exc:
-            raise LockConflictError(f"Cannot open protected lock for container '{self._display}': {exc}") from exc
-        try:
-            operation = fcntl.LOCK_EX if self._exclusive else fcntl.LOCK_SH
-            fcntl.flock(fd, operation | fcntl.LOCK_NB)
-            if self._inheritable:
-                os.set_inheritable(fd, True)
-            if not super().acquire():
-                return False
-            self._guard_fd = fd
-            self._owner_pid = os.getpid()
-            if self._exclusive:
-                _held_exclusive.add(self._exclusive_key())
-            return True
-        except BlockingIOError:
-            return False
-        except OSError as exc:
-            raise LockConflictError(f"Cannot lock container '{self._display}': {exc}") from exc
-        finally:
-            if self._guard_fd != fd:
-                os.close(fd)
-
-    def release(self) -> None:
-        try:
-            super().release()
-        finally:
-            if self._guard_fd is not None:
-                if self._owner_pid == os.getpid():
-                    with contextlib.suppress(OSError):
-                        fcntl.flock(self._guard_fd, fcntl.LOCK_UN)
-                os.close(self._guard_fd)
-                self._guard_fd = None
 
 
 class BuildLock(_FlockBase):
@@ -628,8 +598,12 @@ class BuildLock(_FlockBase):
         arch: str,
         command: str = "build",
     ) -> None:
-        super().__init__(exclusive=True, command=command, inheritable=False)
-        self._lock_path = _build_lock_path(image_ref, arch)
+        path = _build_lock_path(image_ref, arch)
+        super().__init__(
+            scope="build", key=os.path.basename(path).removesuffix(".lock"),
+            exclusive=True, command=command, inheritable=False,
+        )
+        self._lock_path = path
         self._dir_parts = _BUILD_PARTS
         self._label = "image"
         self._display = f"{image_ref} ({arch})"
@@ -642,7 +616,9 @@ class RunCacheLock(_FlockBase):
     """
 
     def __init__(self, cache_key: str, command: str = "build") -> None:
-        super().__init__(exclusive=True, command=command, inheritable=False, blocking=True)
+        super().__init__(
+            scope="run-cache", key=cache_key, exclusive=True, command=command, inheritable=False, blocking=True,
+        )
         self._lock_path = os.path.join(_RUN_CACHE_LOCKS_DIR, f"{cache_key}.lock")
         self._dir_parts = _RUN_CACHE_PARTS
         self._label = "build cache"

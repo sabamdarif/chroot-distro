@@ -221,21 +221,39 @@ def test_json_reporter_preserves_explicit_stream_error(monkeypatch, method):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Build uses Linux filesystem calls")
 @pytest.mark.parametrize("stdout_mode", ["open", "buffered-pipe", "unbuffered-pipe", "absent"])
-def test_raw_json_build_stdout(tmp_path, stdout_mode):
+def test_raw_json_build_stdout(tmp_path, protected_runtime, stdout_mode):
     (tmp_path / "Dockerfile").write_text("FROM scratch\nENV A=1\n")
+    protected_runtime.mkdir(mode=0o700)
     env = {
         **os.environ,
         "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src"),
         "XDG_DATA_HOME": str(tmp_path),
         "XDG_CACHE_HOME": str(tmp_path),
+        "CD_TEST_AUTHORITY": str(protected_runtime),
     }
     command = [sys.executable]
     if stdout_mode == "unbuffered-pipe":
         command.append("-u")
     command += [
         "-c",
-        "from contextlib import nullcontext; from chroot_distro import cli, locking; "
-        "cli._ensure_root_user = lambda args: None; locking.cache_activity = lambda **kw: nullcontext(); cli.main()",
+        """
+import os
+from contextlib import contextmanager
+from chroot_distro import cli, dirfd
+from chroot_distro.helpers import holder_state
+
+@contextmanager
+def authority(*, create=False):
+    fd = dirfd.opendir(os.environ["CD_TEST_AUTHORITY"])
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+holder_state.authority = authority
+cli._ensure_root_user = lambda args: None
+cli.main()
+""",
         "build", "--progress=rawjson", "-t", "stdout-test", str(tmp_path),
     ]
     options = {"stdout": subprocess.PIPE}
