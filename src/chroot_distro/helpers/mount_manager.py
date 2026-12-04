@@ -69,7 +69,7 @@ from typing import TYPE_CHECKING
 from chroot_distro.dirfd import _chmod_fd, _mount_id
 from chroot_distro.exceptions import MountError, MountRefusedError, MountRollbackError
 from chroot_distro.helpers import mount_targets
-from chroot_distro.message import warn
+from chroot_distro.message import escape_controls, quote_path, warn
 from chroot_distro.paths import container_rootfs_exec_marker, open_container_rootfs
 from chroot_distro.syscalls._constants import (
     MS_BIND,
@@ -308,7 +308,9 @@ def safe_mount(
         except (OSError, MountError) as exc:
             # The child's exception cannot cross holder.call; stderr still
             # reaches the user, matching what the old do_bind_mount child did.
-            sys.stderr.write(f"safe_mount: {source} -> {target}: {exc}\n")
+            sys.stderr.write(
+                f"safe_mount: {quote_path(str(source))} -> {quote_path(target)}: {escape_controls(str(exc))}\n"
+            )
             raise
         return b""
 

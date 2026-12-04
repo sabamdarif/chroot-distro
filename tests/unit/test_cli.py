@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from chroot_distro import cli
 from chroot_distro.cli import _ensure_root_user, main
 from chroot_distro.exceptions import ChrootDistroError, RootRequiredError
 
@@ -279,23 +280,27 @@ ps.containers_with_active_pids = dict
 cli.main()
 """
 
+_MISSING_CONTAINER = b"container name is not specified."
+_CONFLICTING_FLAGS = b"not allowed with argument --json"
+_ABORT = b"Aborted by user."
+
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX CLI signals and pipes")
 @pytest.mark.parametrize("unbuffered", [False, True])
 @pytest.mark.parametrize(
-    "arguments",
+    ("arguments", "error"),
     [
-        pytest.param(("-m", "chroot_distro", "--version"), id="version"),
-        pytest.param(("-m", "chroot_distro", "--vers"), id="version-abbreviation"),
-        pytest.param(("-m", "chroot_distro", "diff", "--json"), id="validation"),
-        pytest.param(("-m", "chroot_distro", "ps", "--json", "--quiet"), id="parser"),
-        pytest.param(("-c", _PIPE_TEST_COMMANDS, "ps", "--json"), id="json-result"),
-        pytest.param(("-c", _PIPE_TEST_COMMANDS, "ps", "--quiet"), id="pids"),
-        pytest.param(("-c", _PIPE_TEST_COMMANDS, "list", "--quiet"), id="names"),
-        pytest.param(("-c", _PIPE_TEST_COMMANDS, "info", "--json"), id="interrupt"),
+        pytest.param(("-m", "chroot_distro", "--version"), b"", id="version"),
+        pytest.param(("-m", "chroot_distro", "--vers"), b"", id="version-abbreviation"),
+        pytest.param(("-m", "chroot_distro", "diff", "--json"), _MISSING_CONTAINER, id="validation"),
+        pytest.param(("-m", "chroot_distro", "ps", "--json", "--quiet"), _CONFLICTING_FLAGS, id="parser"),
+        pytest.param(("-c", _PIPE_TEST_COMMANDS, "ps", "--json"), b"", id="json-result"),
+        pytest.param(("-c", _PIPE_TEST_COMMANDS, "ps", "--quiet"), b"", id="pids"),
+        pytest.param(("-c", _PIPE_TEST_COMMANDS, "list", "--quiet"), b"", id="names"),
+        pytest.param(("-c", _PIPE_TEST_COMMANDS, "info", "--json"), _ABORT, id="interrupt"),
     ],
 )
-def test_cli_closed_stdout_pipe(arguments, unbuffered):
+def test_cli_closed_stdout_pipe(arguments, error, unbuffered):
     env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")}
     env.pop("PYTHONUNBUFFERED", None)
     command = [sys.executable]
@@ -309,7 +314,12 @@ def test_cli_closed_stdout_pipe(arguments, unbuffered):
         )
 
     assert result.returncode == 1, result.stderr
-    assert result.stderr == b""
+    if error:
+        assert error in result.stderr
+        assert result.stderr.strip().startswith(b"Error: ")
+        assert len(result.stderr.strip().splitlines()) == 1
+    else:
+        assert result.stderr == b""
 
 
 def test_version_abbreviation_writes_to_stdout(capsys):
@@ -323,17 +333,18 @@ def test_version_abbreviation_writes_to_stdout(capsys):
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX descriptors")
 @pytest.mark.parametrize(
-    ("arguments", "status"),
+    ("arguments", "status", "error"),
     [
-        (("-m", "chroot_distro", "--version"), 1),
-        (("-m", "chroot_distro", "diff", "--json"), 1),
-        (("-c", _PIPE_TEST_COMMANDS, "list", "--quiet"), 1),
-        (("-c", _PIPE_TEST_COMMANDS, "ps", "--quiet"), 1),
-        (("-c", _PIPE_TEST_COMMANDS, "info", "--json"), 1),
-        (("-m", "chroot_distro", "--help"), 0),
+        (("-m", "chroot_distro", "--version"), 1, b""),
+        (("-m", "chroot_distro", "diff", "--json"), 1, _MISSING_CONTAINER),
+        (("-m", "chroot_distro", "ps", "--json", "--quiet"), 1, _CONFLICTING_FLAGS),
+        (("-c", _PIPE_TEST_COMMANDS, "list", "--quiet"), 1, b""),
+        (("-c", _PIPE_TEST_COMMANDS, "ps", "--quiet"), 1, b""),
+        (("-c", _PIPE_TEST_COMMANDS, "info", "--json"), 1, _ABORT),
+        (("-m", "chroot_distro", "--help"), 0, b"USAGE"),
     ],
 )
-def test_cli_absent_stdout(arguments, status):
+def test_cli_absent_stdout(arguments, status, error):
     env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")}
     result = subprocess.run(
         [sys.executable, *arguments],
@@ -344,8 +355,53 @@ def test_cli_absent_stdout(arguments, status):
     )
     assert result.returncode == status, result.stderr
     assert result.stdout == b""
-    if status:
+    if error:
+        assert error in result.stderr
+        assert b"Traceback" not in result.stderr
+        assert b"shutdown hook ran" not in result.stderr
+    else:
         assert result.stderr == b""
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Requires POSIX CLI signals")
+def test_cli_interrupt_emits_json_and_flushes_before_immediate_exit():
+    result = subprocess.run(
+        [sys.executable, "-c", _PIPE_TEST_COMMANDS, "info", "--json"],
+        capture_output=True,
+        timeout=10,
+    )
+
+    assert result.returncode == 1
+    assert json.loads(result.stdout) == {"command": "info", "error": "Aborted by user.", "schema": 1}
+    assert result.stderr.strip() == b"Error: Aborted by user."
+
+
+@pytest.mark.parametrize(("command", "canonical"), [("copy", "copy"), ("cp", "copy"), ("sync", "sync")])
+def test_main_dispatches_literal_destination(command, canonical, monkeypatch):
+    handler = MagicMock()
+    monkeypatch.setattr(sys, "argv", ["chroot-distro", "--", command, "--", "source", "--"])
+    monkeypatch.setattr("chroot_distro.cli._ensure_root_user", lambda args: None)
+    monkeypatch.setitem(cli._COMMAND_HANDLERS, canonical, handler)
+
+    main()
+
+    handler.assert_called_once()
+    args = handler.call_args.args[0]
+    assert (args.source, args.destination) == ("source", "--")
+
+
+def test_main_help_escapes_data_directory(monkeypatch, capsys):
+    monkeypatch.setattr("chroot_distro.commands.help.RUNTIME_DIR", "/state\x1b[2J\nbox")
+    monkeypatch.setattr(sys, "argv", ["chroot-distro", "--help"])
+
+    with pytest.raises(SystemExit) as caught:
+        main()
+
+    assert caught.value.code == 0
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert r"/state\e[2J\nbox" in err
+    assert "\x1b[2J" not in err
 
 
 @pytest.mark.parametrize("command", ["list", "ps"])

@@ -6,8 +6,8 @@ The engine emits :class:`BuildEvent` records; a reporter renders them.
 Three renderers: plain one-line-per-event (today's format), a minimal
 TTY renderer that collapses finished steps, and JSON-lines for tooling.
 Selected via ``--progress {auto,plain,tty,rawjson}``; ``--quiet`` maps
-to the no-op reporter. The human reporters escape controls in event text,
-and JSON lines carry the original event fields.
+to the no-op reporter. The human reporters escape controls in event text and
+respect the terminal's interactive input. JSON lines carry the original fields.
 
 A build solving several platforms sends every solve's events to one of those
 renderers, so `PlatformReporter` wraps it and names the platform each event came
@@ -21,7 +21,7 @@ import sys
 import typing
 from contextlib import nullcontext
 
-from chroot_distro.message import C, escape_controls, log_info, msg, stdout_output
+from chroot_distro.message import C, escape_controls, log_info, stdout_output, tty_safe_for_writes
 
 # Event kinds: step_started | step_finished | cache_hit | log_line | error.
 
@@ -115,38 +115,38 @@ class TTYReporter:
     def _clear(self) -> None:
         self._stream.write("\r\033[K")
 
-    def _final(self, line: str) -> None:
-        self._clear()
-        self._stream.write(line + "\n")
-        self._stream.flush()
+    def _final(self, suffix: str, writable: bool) -> None:
+        if writable:
+            self._clear()
+            self._stream.write(self._inflight + suffix + "\n")
+            self._stream.flush()
         self._inflight = ""
 
     def emit(self, ev: BuildEvent) -> None:
         """Redraw the in-flight step for *ev* on the last terminal line."""
+        writable = tty_safe_for_writes(self._stream)
         if ev.kind == "step_started":
             self._cached = False
             self._inflight = f"{C['CYAN']}{_head(ev)}{C['RST']} {_step_preview(ev.text, 80)}"
-            self._clear()
-            self._stream.write(self._inflight)
-            self._stream.flush()
+            if writable:
+                self._clear()
+                self._stream.write(self._inflight)
+                self._stream.flush()
         elif ev.kind == "cache_hit":
             self._cached = True
-            self._final(f"{self._inflight} {C['GREEN']}CACHED{C['RST']}")
+            self._final(f" {C['GREEN']}CACHED{C['RST']}", writable)
         elif ev.kind == "step_finished":
             if self._cached:
                 self._cached = False
                 return
             dur = f" {C['GREEN']}done {ev.duration:.1f}s{C['RST']}" if ev.duration is not None else ""
-            self._final(f"{self._inflight}{dur}")
-        elif ev.kind in ("log_line", "error"):
-            # Print above the in-flight line, then restore it.
-            inflight = self._inflight
+            self._final(dur, writable)
+        elif writable and ev.kind in ("log_line", "error"):
             self._clear()
-            msg(escape_controls(ev.text))
-            if inflight:
-                self._stream.write(inflight)
-                self._stream.flush()
-                self._inflight = inflight
+            self._stream.write(escape_controls(ev.text) + "\n")
+            if self._inflight:
+                self._stream.write(self._inflight)
+            self._stream.flush()
 
 
 class JSONReporter:

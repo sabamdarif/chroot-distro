@@ -89,6 +89,7 @@ chroot-distro remove ubuntu            # delete it
 An optional standalone `--` can appear before the command name.
 Every command accepts `-h` and `--help` before its own first standalone `--`.
 These flags show help before validating command arguments.
+Warnings and errors remain visible when `--quiet` hides progress and informational output.
 Run `chroot-distro -V` or `chroot-distro --version` to print the version.
 
 ### install
@@ -159,7 +160,7 @@ the request path, credentials, or server error text.
 | `-n`, `--name NAME`         | Give the container a custom name. Needed to install the same image twice. `--override-alias` is an accepted alias. |
 | `-a`, `--architecture ARCH` | Install for a different CPU type (`aarch64`, `x86_64`, `linux/arm64`, ...). Default is your host's CPU.                                                                  |
 | `--allow-insecure`          | Permit insecure transport when downloading: an untrusted certificate, or a redirect from HTTPS to plain HTTP. Only for sources you trust; Docker Hub is always verified. |
-| `-q`, `--quiet`             | Only show errors.                                                                                                                                                        |
+| `-q`, `--quiet`             | Hide progress and informational output.                                                                                                                                                        |
 
 For private images, set `CD_DOCKER_AUTH` first:
 
@@ -399,6 +400,7 @@ Aliases: cp
 ```
 
 Copy files between the host and a container, or between two containers. Container paths use the `name:path` form.
+Both `copy` and `sync` accept a standalone `--` before a path that begins with a dash, for example `chroot-distro copy -- source --`.
 
 Ownership (numeric uid/gid), permissions and timestamps are preserved; `--chown` sets the owner by name on the destination side instead. Symlinks are copied as symlinks; hardlinks become independent copies; device nodes, FIFOs and sockets are skipped with a warning.
 
@@ -410,7 +412,7 @@ Keep the source idle during a cross-filesystem move. The command publishes a com
 | `-m`, `--move`         | Move instead of copy (source is deleted after).                                                                                                                                                                                      |
 | `--chown USER[:GROUP]` | Give every transferred entry this owner instead of the source's ids. Names are looked up on the destination side, so `--chown arif` means whatever `arif` is there. Numbers are used as they stand; `:GROUP` changes only the group. |
 | `-v`, `--verbose`      | Show each copied file.                                                                                                                                                                                                               |
-| `-q`, `--quiet`        | Only show errors.                                                                                                                                                                                                                    |
+| `-q`, `--quiet`        | Hide progress and informational output.                                                                                                                                                                                                                    |
 
 ```sh
 chroot-distro copy ./file.txt ubuntu:/root/file.txt
@@ -433,7 +435,7 @@ If a directory conflicts with another entry type, sync reports the conflict and 
 | `-d`, `--delete`       | Also delete files at the destination that no longer exist at the source.                                                                                                                                                             |
 | `--chown USER[:GROUP]` | Give every transferred entry this owner instead of the source's ids. Names are looked up on the destination side, so `--chown arif` means whatever `arif` is there. Numbers are used as they stand; `:GROUP` changes only the group. |
 | `-v`, `--verbose`      | Show each synced or deleted file.                                                                                                                                                                                                    |
-| `-q`, `--quiet`        | Only show errors.                                                                                                                                                                                                                    |
+| `-q`, `--quiet`        | Hide progress and informational output.                                                                                                                                                                                                                    |
 
 ```sh
 chroot-distro sync ./dotfiles/ ubuntu:/home/user/ --chown user:user
@@ -453,7 +455,7 @@ inspect the two locations before retrying.
 
 | Option          | Description       |
 | --------------- | ----------------- |
-| `-q`, `--quiet` | Only show errors. |
+| `-q`, `--quiet` | Hide progress and informational output. |
 
 ### unmount
 
@@ -500,7 +502,7 @@ the container incomplete and retains the registry tag for retry with `reset`.
 
 | Option          | Description       |
 | --------------- | ----------------- |
-| `-q`, `--quiet` | Only show errors. |
+| `-q`, `--quiet` | Hide progress and informational output. |
 
 ### backup
 
@@ -520,7 +522,7 @@ If stdout is unavailable or its pipe closes during the backup, the command exits
 | `-o`, `--output FILE`   | Publish a complete archive outside the container directory. Compression is inferred from extensions such as `.tar.gz`, `.tar.xz` or `.tar.zst`. Existing files are preserved. |
 | `-c`, `--compress TYPE` | Force `gzip`, `bzip2`, `xz` or `none` compression. |
 | `-v`, `--verbose`       | Show each archived file.                                                                                                    |
-| `-q`, `--quiet`         | Only show errors.                                                                                                           |
+| `-q`, `--quiet`         | Hide progress and informational output.                                                                                                           |
 
 ```sh
 chroot-distro backup ubuntu -o ubuntu.tar.xz
@@ -554,7 +556,7 @@ The tar archive must end with two zero blocks and may include zero padding. Rest
 | Option            | Description               |
 | ----------------- | ------------------------- |
 | `-v`, `--verbose` | Show each extracted file. |
-| `-q`, `--quiet`   | Only show errors.         |
+| `-q`, `--quiet`   | Hide progress and informational output.         |
 
 ```sh
 chroot-distro restore ubuntu.tar.xz
@@ -590,7 +592,7 @@ Search Docker Hub. Shows image name, stars, official status, and a short descrip
 | Option            | Description                                 |
 | ----------------- | ------------------------------------------- |
 | `-l`, `--limit N` | Show up to N results (default 25, max 100). |
-| `-q`, `--quiet`   | Only show errors.                           |
+| `-q`, `--quiet`   | Hide progress and informational output.                           |
 
 ### info
 
@@ -779,7 +781,7 @@ the multi-platform index.
 | --------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `-a`, `--architecture ARCH` | Push the image built for that CPU type. Default is your host's CPU.                                                                                        |
 | `--allow-insecure`          | Permit insecure transport: an untrusted certificate, or a redirect from HTTPS to plain HTTP. Only for registries you trust; Docker Hub is always verified. |
-| `-q`, `--quiet`             | Only show errors.                                                                                                                                          |
+| `-q`, `--quiet`             | Hide progress and informational output.                                                                                                                                          |
 
 Set `CD_DOCKER_AUTH=username:password` before pushing to a private repository. The password half can be a personal access token, which is what GHCR wants. A "too many requests" answer (HTTP 429) stops the push with a message saying whose limit it is; a short wait the registry asks for is waited out automatically.
 
@@ -797,7 +799,7 @@ Delete all cached downloads (image layers, manifests, build cache). The space es
 | `--build-cache`   | Drop the build cache index and the layer blobs only it was pinning.                             |
 | `--keep SIZE`     | With `--build-cache`, evict least-recently-used entries past `SIZE` instead of dropping it all. |
 | `-v`, `--verbose` | Show each deleted file.                                                                         |
-| `-q`, `--quiet`   | Only show errors.                                                                               |
+| `-q`, `--quiet`   | Hide progress and informational output.                                                                               |
 
 Every `RUN` a build executes is recorded against the layer it produced, so a later build with the same inputs reuses it. Without a cap nothing evicts these entries, so the build cache only grows.
 
@@ -833,7 +835,7 @@ Once container deletion starts, a partial tree appears as incomplete in
 | Option            | Description             |
 | ----------------- | ----------------------- |
 | `-v`, `--verbose` | Show each deleted file. |
-| `-q`, `--quiet`   | Only show errors.       |
+| `-q`, `--quiet`   | Hide progress and informational output.       |
 
 ## JSON output
 
@@ -858,7 +860,8 @@ escape control characters in names and other values they display. Displayed
 container names and filesystem paths also escape literal backslashes.
 JSON output and tar archives preserve the original values.
 
-The stderr diagnostic escapes control characters. If stdout is unavailable or
+Error diagnostics on stderr escape control characters and remain visible when
+the JSON error document cannot be written. If stdout is unavailable or
 its pipe closes while writing a JSON document, the version line, quiet `list`
 or `ps` output, `--get-chroot-cmd` output, or raw JSON build events,
 chroot-distro exits with status 1.

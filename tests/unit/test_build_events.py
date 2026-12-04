@@ -160,6 +160,33 @@ def test_tty_cached_collapse_swallows_finish():
     assert "done" not in text
 
 
+def test_tty_reporter_preserves_state_and_target_across_prompt(monkeypatch, capsys):
+    stream = io.StringIO()
+    renderer = TTYReporter(stream=stream)
+    writable = False
+
+    def tty_safe(target):
+        assert target is stream
+        return writable
+
+    monkeypatch.setattr("chroot_distro.helpers.build_engine.events.tty_safe_for_writes", tty_safe)
+    renderer.emit(_ev("step_started", step_no=1, text="RUN hidden"))
+    renderer.emit(_ev("cache_hit"))
+    renderer.emit(_ev("step_finished", duration=1.0))
+    renderer.emit(_ev("step_started", step_no=2, text="RUN current"))
+    assert stream.getvalue() == ""
+
+    writable = True
+    renderer.emit(_ev("log_line", text="visible\x1b[2J"))
+    renderer.emit(_ev("step_finished", duration=2.0))
+
+    assert r"visible\e[2J" in stream.getvalue()
+    assert "RUN current" in stream.getvalue()
+    assert "RUN hidden" not in stream.getvalue()
+    assert stream.getvalue().endswith("done 2.0s\n")
+    assert capsys.readouterr() == ("", "")
+
+
 @pytest.mark.parametrize(("reporter", "limit"), [(PlainReporter, 120), (TTYReporter, 80)])
 def test_build_reporters_escape_human_events(reporter, limit, monkeypatch, capsys):
     bad = "bad\x1b[2J\x9b\u202e\nnext"

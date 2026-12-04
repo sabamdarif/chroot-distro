@@ -22,6 +22,27 @@ def test_run_install_workers_log(tmp_path, monkeypatch, workers):
     assert worker_lines == ([] if workers == 4 else ["Parallel download workers: 6"])
 
 
+def test_quiet_install_suppresses_success_and_duplicate_hints(tmp_path, monkeypatch, capsys):
+    from chroot_distro import message
+    from chroot_distro.commands import install
+
+    monkeypatch.setattr(message, "_quiet", True)
+    monkeypatch.setattr("chroot_distro.paths.CONTAINERS_DIR", str(tmp_path / "containers"))
+    monkeypatch.setattr(install, "pull_image", Mock(return_value=None))
+
+    _run_install("quiet-box", "alpine", None, None, "x86_64")
+    assert capsys.readouterr() == ("", "")
+
+    with pytest.raises(SystemExit) as caught:
+        _run_install("quiet-box", "alpine", None, None, "x86_64")
+
+    assert caught.value.code == 1
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "container 'quiet-box' already exists" in err
+    assert len(err.splitlines()) == 1
+
+
 def _installed_tree(tmp_path, *, shell: bool, entrypoint=None, cmd=None):
     """A container directory holding a rootfs and a manifest.json."""
     container = tmp_path / "c"

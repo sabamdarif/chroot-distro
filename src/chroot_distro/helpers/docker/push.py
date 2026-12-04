@@ -72,13 +72,11 @@ from chroot_distro.helpers.download import (
     retry_after,
     retry_http,
 )
-from chroot_distro.message import (
-    C,
-    is_quiet,
-    log_info,
-)
+from chroot_distro.message import log_info
 from chroot_distro.progress import (
+    REDRAW_THRESHOLD_BYTES,
     clear_bar,
+    draw_bytes_bar,
     fmt_size,
 )
 
@@ -91,10 +89,6 @@ _DEFAULT_PUSH_CHUNK_SIZE = 10 * 1024 * 1024
 # become `push_denied_msg` whether or not credentials were supplied.
 _OK_RANGE = range(200, 300)
 _DENIED_CODES = (401, 403)
-
-# Redraw the upload bar at most every 256 KiB moved.
-_PROGRESS_THROTTLE_BYTES = 262144
-
 
 # Connection/transport errors worth retrying.
 def _push_chunk_size() -> int:
@@ -178,28 +172,15 @@ class _ProgressReader:
         self.total = total
         self.sent = 0
         self._label = label
-        self._tty = sys.stderr.isatty() and not is_quiet()
         self._last_shown = 0
 
     def _maybe_draw(self, final: bool = False) -> None:
-        if not self._tty:
+        if not sys.stderr.isatty():
             return
-        if not final and self.sent - self._last_shown < _PROGRESS_THROTTLE_BYTES:
+        if not final and self.sent - self._last_shown < REDRAW_THRESHOLD_BYTES:
             return
         self._last_shown = self.sent
-        pfx = f"{C['BLUE']}[{C['GREEN']}*{C['BLUE']}] {C['CYAN']}"
-        if self.total:
-            pct = min(self.sent * 100 // self.total, 100)
-            bar = "#" * (pct // 5) + "-" * (20 - pct // 5)
-            line = (
-                f"\r{pfx}{self._label}: [{bar}] {pct:3d}%  "
-                f"{fmt_size(self.sent)} / "
-                f"{fmt_size(self.total)}\033[K{C['RST']}"
-            )
-        else:
-            line = f"\r{pfx}{self._label}: {fmt_size(self.sent)} uploaded...\033[K{C['RST']}"
-        sys.stderr.write(line)
-        sys.stderr.flush()
+        draw_bytes_bar(self.sent, self.total, label=self._label, noun="uploaded")
 
     def read(self, size: int = -1) -> bytes:
         data = self._fh.read(size)

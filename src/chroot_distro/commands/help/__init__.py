@@ -20,7 +20,7 @@ from chroot_distro.commands.help.render import (
 )
 from chroot_distro.constants import PROGRAM_NAME, RUNTIME_DIR
 from chroot_distro.exceptions import ChrootDistroError
-from chroot_distro.message import C, msg
+from chroot_distro.message import C, msg, quote_path
 from chroot_distro.parser import ALIAS_TO_CANONICAL
 
 
@@ -96,7 +96,7 @@ def command_help(args=None) -> None:
     )
 
     section("DATA LOCATION")
-    msg(f"  {C['YELLOW']}{RUNTIME_DIR}{C['RST']}")
+    msg(f"  {C['YELLOW']}{quote_path(RUNTIME_DIR)}{C['RST']}")
 
     section("TROUBLESHOOTING")
     paragraph(

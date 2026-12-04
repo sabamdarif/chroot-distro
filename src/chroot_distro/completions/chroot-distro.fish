@@ -8,14 +8,19 @@
 # Fish before 3.5 needs a procfs lookup for the effective UID.
 function __chroot_distro_containers
 	set -l base
-	if __chroot_distro_is_termux
-		set -l prefix
-		if set -q TERMUX__PREFIX
-			set prefix $TERMUX__PREFIX
-		else
-			set prefix /data/data/com.termux/files/usr
+	set -l package com.termux
+	if set -q TERMUX_APP__PACKAGE_NAME
+		set package "$TERMUX_APP__PACKAGE_NAME"
+	end
+	set -l prefix "/data/data/$package/files/usr"
+	if set -q TERMUX__PREFIX
+		set prefix "$TERMUX__PREFIX"
+	end
+	if __chroot_distro_is_termux "$prefix"
+		set base var/lib
+		if test -n "$prefix"
+			set base "$prefix/var/lib"
 		end
-		set base "$prefix/var/lib"
 	else if test -n "$XDG_DATA_HOME"
 		set base "$XDG_DATA_HOME"
 	else
@@ -42,23 +47,22 @@ end
 # Returns 0 (true) when at least two of three independent indicators match.
 # ---------------------------------------------------------------------------
 function __chroot_distro_is_termux
-    set -l score 0
-    if test -f /system/build.prop; or test -d /data/app
-        set score (math $score + 1)
-    end
-    if set -q TERMUX_APP__APP_VERSION_NAME; or set -q TERMUX_VERSION
-        set score (math $score + 1)
-    end
-    set -l prefix
-    if set -q TERMUX__PREFIX
-        set prefix $TERMUX__PREFIX
-    else
-        set prefix /data/data/com.termux/files/usr
-    end
-    if test -r "$prefix" -a -x "$prefix"
-        set score (math $score + 1)
-    end
-    test $score -ge 2
+	set -l score 0
+	set -l release
+	if test -e /system/build.prop; or test -e /data/app; or begin
+		test -r /proc/sys/kernel/osrelease
+		and read release </proc/sys/kernel/osrelease
+		and string match -qi -- '*android*' "$release"
+	end
+		set score (math $score + 1)
+	end
+	if test -n "$TERMUX_APP__APP_VERSION_NAME"; or test -n "$TERMUX_VERSION"
+		set score (math $score + 1)
+	end
+	if test -r "$argv[1]"; and test -x "$argv[1]"
+		set score (math $score + 1)
+	end
+	test $score -ge 2
 end
 
 # ---------------------------------------------------------------------------
