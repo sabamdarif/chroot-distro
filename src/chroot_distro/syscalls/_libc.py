@@ -54,6 +54,19 @@ def get_libc() -> ctypes.CDLL:
         raise last_exc if last_exc is not None else OSError("no libc candidate")
 
 
+def supports_linux32_personality() -> bool:
+    """Check ARM compat support and restore the caller's personality."""
+    try:
+        personality = get_libc().personality
+        previous = personality(0x0008)
+        if previous == -1:
+            return False
+        check_syscall(personality(previous), "personality")
+        return True
+    except AttributeError:
+        return False
+
+
 def check_syscall(result: int, func_name: str) -> None:
     """Raise :class:`OSError` if *result* indicates a failed syscall.
 

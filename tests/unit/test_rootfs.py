@@ -2,6 +2,8 @@ import os
 import stat
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from chroot_distro.helpers.rootfs import (
     host_nameservers,
     host_resolv_conf_path,
@@ -25,10 +27,11 @@ def test_host_resolv_conf_path_termux(tmp_path):
         assert host_nameservers() == ["192.0.2.1"]
 
 
-def test_host_nameservers_skips_systemd_stub(tmp_path):
+@pytest.mark.parametrize("stub", ["127.0.0.53", "127.0.0.54"])
+def test_host_nameservers_skips_systemd_stub(tmp_path, stub):
     run = tmp_path / "run" / "systemd" / "resolve"
     run.mkdir(parents=True)
-    (run / "stub-resolv.conf").write_text("nameserver 127.0.0.53\n")
+    (run / "stub-resolv.conf").write_text(f"nameserver {stub}\n")
     (run / "resolv.conf").write_text("nameserver 192.0.2.2\nnameserver 192.0.2.3\n")
     resolv = tmp_path / "etc" / "resolv.conf"
     resolv.parent.mkdir(parents=True)
@@ -197,3 +200,13 @@ def test_register_android_ids_idempotent(tmp_path):
     assert group_content.count("aid_inet:x:3003:") == 1
     # Check that user group and other Android groups are also present
     assert "aid_net_raw:x:3004:" in group_content
+
+def test_dns_prepublication_failure_keeps_old_file(tmp_path):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    resolv = etc / "resolv.conf"
+    resolv.write_text("previous\n")
+    with patch("os.fsync", side_effect=OSError("write failed")):
+        write_resolv_conf(str(tmp_path))
+    assert resolv.read_text() == "previous\n"
+    assert list(etc.iterdir()) == [resolv]

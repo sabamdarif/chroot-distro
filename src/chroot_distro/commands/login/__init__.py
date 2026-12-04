@@ -433,11 +433,8 @@ def _merge_image_path(image_path: str, system_path: str) -> str:
 def _ensure_guest_arch_runnable(container_path: str, rootfs: str, *, claimed_arch: str | None = None) -> None:
     """Register a QEMU handler for a foreign-arch guest, or refuse to enter it.
 
-    Two sources, and either one alone is enough to go looking for a handler: the
-    manifest's claim, and the arch the rootfs's own ELF headers report. Only the
-    second aborts the login, because a tarball can arrive with no manifest or
-    one naming a platform its files do not match, and a manifest's word alone
-    must not lock the user out of a container that runs fine.
+    A known guest ELF takes precedence. With only a manifest claim, failure
+    to register warns because the files may still run on this host.
 
     Runs before the mounts, but the `F` flag in the registration is what makes
     that irrelevant: the kernel holds the emulator open, so it never has to be
@@ -449,14 +446,11 @@ def _ensure_guest_arch_runnable(container_path: str, rootfs: str, *, claimed_arc
 
     host_arch = get_device_cpu_arch()
     on_disk = detect_installed_arch(rootfs)
-    confirmed = on_disk not in ("", "unknown") and needs_emulation(on_disk, host_arch)
-    claimed = read_manifest_arch(container_path) if claimed_arch is None else claimed_arch
-
-    if confirmed:
-        guest_arch = on_disk
-    elif claimed and needs_emulation(claimed, host_arch):
-        guest_arch = claimed
-    else:
+    confirmed = on_disk not in ("", "unknown")
+    guest_arch = on_disk if confirmed else (
+        read_manifest_arch(container_path) if claimed_arch is None else claimed_arch
+    )
+    if not guest_arch or not needs_emulation(guest_arch, host_arch):
         return
 
     interpreter, reason = ensure_handler(guest_arch)

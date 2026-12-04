@@ -10,14 +10,9 @@ with nothing usable found, the two public defaults from `constants` stand in.
 `ensure_hosts_entry` adds the running hostname at login, which `sudo` and
 anything else that reverse-resolves needs and which install time could not know.
 
-Everything below the rootfs is image content, including `etc` itself, so the
-install-time writers use `_open_etc` plus `_replace_at`: the directory is opened
-`O_NOFOLLOW` off a pinned rootfs descriptor, an `etc` that is a symlink is
-refused rather than followed (it would aim the write at a host directory, since
-this runs outside the chroot), the old entry is unlinked instead of truncated so
-a symlink under the name goes with it, and the create is `O_EXCL` so whatever
-reappears under the name is not adopted. Mode comes from the descriptor, not the
-umask, because the guest reads both files unprivileged.
+The DNS and hosts writers open the literal etc directory off a pinned rootfs
+descriptor and publish complete files with mode 0644 by atomic rename. A
+symlink in place of etc is refused. A symlink at the leaf is replaced.
 
 `register_android_ids` is the install-time Termux fixup, adding the invoking
 account and its supplementary group ids to the four account files. Android
@@ -56,7 +51,7 @@ log = logging.getLogger(__name__)
 
 # Local stub resolvers that only work when the matching daemon runs in the
 # same network namespace (e.g. systemd-resolved on the host).
-_LOOPBACK_NAMESERVERS = frozenset({"127.0.0.1", "127.0.0.53", "::1", "0.0.0.0"})
+_LOOPBACK_NAMESERVERS = frozenset({"127.0.0.1", "127.0.0.53", "127.0.0.54", "::1", "0.0.0.0"})
 
 _SYSTEMD_UPSTREAM_RESOLV = "/run/systemd/resolve/resolv.conf"
 
@@ -98,7 +93,7 @@ def _read_resolv_nameservers(path: str) -> list[str]:
 
     # The systemd-resolved stub (127.0.0.53) is no use to a guest, so the
     # upstream servers are read instead.
-    if "127.0.0.53" in content and os.path.isfile(_SYSTEMD_UPSTREAM_RESOLV):
+    if any(line.split()[:2] in (["nameserver", "127.0.0.53"], ["nameserver", "127.0.0.54"]) for line in content.splitlines()):
         try:
             with open(_SYSTEMD_UPSTREAM_RESOLV) as fh:
                 return _parse_nameservers(fh.read())
@@ -146,31 +141,12 @@ def _open_etc(rootfs: str, root_fd: int | None, *, same_mount: bool = False) -> 
 
 
 def _replace_at(etc_fd: int, name: str, content: str) -> None:
-    """Replace <etc>/<name> with a plain file holding *content*.
-
-    The mode is set on the descriptor rather than left to the umask, since
-    the guest reads both files as an unprivileged user.
-
-    The old entry is unlinked rather than truncated, so a symlink standing
-    under the name is removed instead of written through, and the create is
-    O_EXCL, so whatever reappears under the name is not adopted either (a
-    hard link to a host file being the case nothing about the entry could
-    reveal).
-    """
-    mode = stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH
-    dirfd.unlink_quietly(etc_fd, name)
+    """Publish a complete world-readable file in the pinned etc directory."""
     try:
-        fd, _st = dirfd.open_new_at(etc_fd, name, mode)
+        with atomic_write(name, dir_fd=etc_fd, mode=0o644) as fh:
+            fh.write(content)
     except OSError as exc:
         log.warning("Failed to write /etc/%s into the rootfs: %s", name, exc)
-        return
-    try:
-        os.fchmod(fd, mode)
-        os.write(fd, content.encode())
-    except OSError as exc:
-        log.warning("Failed to write /etc/%s into the rootfs: %s", name, exc)
-    finally:
-        os.close(fd)
 
 
 def write_resolv_conf(rootfs: str, *, root_fd: int | None = None, same_mount: bool = False) -> None:

@@ -30,26 +30,32 @@ def test_get_device_cpu_arch():
         mock_uname.return_value.machine = "aarch64"
         assert get_device_cpu_arch() == "aarch64"
 
+        for machine, expected in (("i386", "i686"), ("i486", "i686"), ("i586", "i686"),
+                                  ("amd64", "x86_64"), ("arm64", "aarch64")):
+            mock_uname.return_value.machine = machine
+            assert get_device_cpu_arch() == expected
+
 
 def test_supports_32bit():
-    with patch("os.uname") as mock_uname:
-        # x86_64 always supports 32-bit (i686)
-        mock_uname.return_value.machine = "x86_64"
-        assert supports_32bit() is True
+    with patch("chroot_distro.syscalls._libc.get_libc") as libc:
+        libc.return_value.personality.side_effect = [4, 8, -1]
+        assert supports_32bit("aarch64")
+        assert not supports_32bit("aarch64")
+        assert [call.args for call in libc.return_value.personality.call_args_list] == [(8,), (4,), (8,)]
 
-        # aarch64 depends on personality syscall
-        mock_uname.return_value.machine = "aarch64"
-        with patch("ctypes.CDLL") as mock_cdll:
-            mock_libc = MagicMock()
-            mock_cdll.return_value = mock_libc
 
-            # Case: personality returns valid original (e.g. 0)
-            mock_libc.personality.return_value = 0
-            assert supports_32bit() is True
+def test_x86_compat_kernel_and_boot_override():
+    import io
 
-            # Case: personality returns -1 (unsupported)
-            mock_libc.personality.return_value = -1
-            assert supports_32bit() is False
+    for config, cmdline, expected in (
+        ("# CONFIG_IA32_EMULATION is not set", "ia32_emulation=1", False),
+        ("CONFIG_IA32_EMULATION=y", "ia32_emulation=0", False),
+        ("CONFIG_IA32_EMULATION=y", "-- ia32_emulation=0", True),
+        ("CONFIG_IA32_EMULATION=y\nCONFIG_IA32_EMULATION_DEFAULT_DISABLED=y", "", False),
+        ("CONFIG_IA32_EMULATION=y\nCONFIG_IA32_EMULATION_DEFAULT_DISABLED=y", "ia32_emulation=on", True),
+    ):
+        with patch("gzip.open", return_value=io.StringIO(config)), patch("builtins.open", return_value=io.StringIO(cmdline)):
+            assert supports_32bit("x86_64") == expected
 
 
 def test_normalize_arch():
@@ -120,7 +126,8 @@ def test_elf_arch(tmp_path):
     # ident[5] == 1 is EI_DATA LE
     header = bytearray(20)
     header[:4] = b"\x7fELF"
-    header[5] = 1  # LE
+    header[4:7] = bytes((2, 1, 1))
+    header[16] = 2
     struct.pack_into("<H", header, 18, 183)
 
     elf_file = tmp_path / "elf_aarch64"
@@ -136,7 +143,11 @@ def test_elf_arch(tmp_path):
 
     elf_file_be = tmp_path / "elf_x86_64"
     elf_file_be.write_bytes(bytes(header_be))
-    assert _elf_arch(str(elf_file_be)) == "x86_64"
+    assert _elf_arch(str(elf_file_be)) == ""
+
+    header[4] = 1
+    elf_file.write_bytes(header)
+    assert _elf_arch(str(elf_file)) == ""
 
 
 @patch("chroot_distro.paths.container_rootfs")
@@ -150,7 +161,8 @@ def test_detect_installed_arch(mock_container_rootfs, tmp_path):
 
     header = bytearray(20)
     header[:4] = b"\x7fELF"
-    header[5] = 1  # LE
+    header[4:7] = bytes((2, 1, 1))
+    header[16] = 2
     struct.pack_into("<H", header, 18, 183)  # EM_AARCH64
     bash_path.write_bytes(bytes(header))
 

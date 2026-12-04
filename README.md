@@ -183,10 +183,19 @@ the image straight from Docker Hub instead:
 chroot-distro install n8nio/n8n:latest
 ```
 
-A container for another CPU needs QEMU's user-mode emulator on the host:
-install `qemu-user-static` (Linux) or `qemu-user-ARCH` (Termux); `login`
-registers it with the kernel on first use. `chroot-distro info` lists which
-architectures are covered.
+A container for another CPU needs an enabled `binfmt_misc` dispatcher. For
+automatic registration, install a statically linked QEMU user-mode emulator for
+the guest architecture on the host. On Linux this is commonly packaged as
+`qemu-user-static`. Termux packages may supply a dynamically linked emulator
+whose Android loader and libraries are unavailable after chroot.
+
+Login and build reuse matching fixed-interpreter registrations. The kernel pins
+the interpreter at registration time, so its path may have disappeared. For an
+administrator-installed dynamic interpreter, its loader and libraries must also
+be available inside the guest. `chroot-distro info` lists architectures with
+matching handlers. Automatic registration supersedes the older project-owned
+`cd-qemu-ARCH` entry. If an administrator recreates the old entry afterward,
+remove it before retrying.
 
 ### login
 

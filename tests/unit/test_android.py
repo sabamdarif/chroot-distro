@@ -51,3 +51,16 @@ def test_configure_android_rootfs_no_apt(tmp_path):
     assert "aid_inet:x:3003:root" in group_content
     assert "aid_net_raw:x:3004:root" in group_content
     assert "_apt" not in group_content
+
+def test_android_group_edits_preserve_unrelated_lines(tmp_path):
+    etc = tmp_path / "etc"
+    etc.mkdir()
+    original = "# local groups\n\nlocal:x:5:user\nlocal:x:5:other\n+::::\n"
+    path = etc / "group"
+    path.write_text(original + "aid_inet:x:3003:alice")
+    with patch("chroot_distro.helpers.android.IS_TERMUX", True):
+        configure_android_rootfs(str(tmp_path))
+        result = path.read_text()
+        configure_android_rootfs(str(tmp_path))
+    assert result.startswith(original + "aid_inet:x:3003:alice,root\n")
+    assert path.read_text() == result

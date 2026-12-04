@@ -320,8 +320,7 @@ def _require_emulator(engine: typing.Any, stage: typing.Any) -> None:
 
     `build`'s preflight reads the Dockerfile's own RUN lines, so it cannot see a
     step a base image's ONBUILD fired; that one arrives here instead. Asked at the
-    exec itself rather than per stage, which is also what keeps a cached foreign
-    step working on a host with no emulator: nothing execs for a cache hit.
+    exec itself because cached steps never reach this check.
     """
     arch = stage.platform.to_arch()
     if not needs_emulation(arch, engine.build_platform.to_arch()):
@@ -375,7 +374,7 @@ def _exec_chroot(
 
         container_key = f"build_{os.path.basename(engine.tmp_root)}_{stage.index}"
         session = isolation.max_isolation_session if engine.isolation_mode == "max" else isolation.namespace_session
-        with session(container_key, rootfs, minimal=True) as holder:
+        with session(container_key, rootfs, minimal=True, root_fd=stage.rootfs_fd) as holder:
             if holder is not None:
                 with run_mount_session(engine, stage, mounts or [], holder=holder) as extra_env:
                     return _run_in_holder(

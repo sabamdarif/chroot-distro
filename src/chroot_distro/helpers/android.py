@@ -99,24 +99,29 @@ def configure_android_rootfs(rootfs: str, *, root_fd: int | None = None) -> None
                 log.warning("Failed to read guest /etc/passwd: %s", exc)
 
             with edit_guest_file(root_fd, "/etc/group") as fh:
-                existing_groups = {}
-                for line in fh.getvalue().splitlines():
-                    parts = line.strip().split(":")
-                    if len(parts) >= 3:
-                        existing_groups[parts[0]] = parts
-                for name, gid in ANDROID_GROUPS.items():
-                    parts = existing_groups.setdefault(name, [name, "x", str(gid), ""])
-                    if len(parts) == 3:
-                        parts.append("")
-                    users = parts[3].split(",") if parts[3] else []
-                    if "root" not in users:
-                        users.append("root")
-                    if has_apt and name in ("aid_inet", "aid_net_raw") and "_apt" not in users:
-                        users.append("_apt")
-                    parts[3] = ",".join(users)
+                pending = dict(ANDROID_GROUPS)
+                records = fh.getvalue().splitlines(keepends=True)
+                for index, record in enumerate(records):
+                    parts = record.rstrip("\n").split(":")
+                    name = parts[0]
+                    if name not in ANDROID_GROUPS:
+                        continue
+                    pending.pop(name, None)
+                    if len(parts) != 4 or parts[2] != str(ANDROID_GROUPS[name]):
+                        continue
+                    members = parts[3].split(",") if parts[3] else []
+                    required = ["root", "_apt"] if has_apt and name in ("aid_inet", "aid_net_raw") else ["root"]
+                    members.extend(user for user in required if user not in members)
+                    parts[3] = ",".join(members)
+                    records[index] = ":".join(parts) + ("\n" if record.endswith("\n") else "")
+                if pending and records and not records[-1].endswith("\n"):
+                    records.append("\n")
+                for name, gid in pending.items():
+                    members_text = "root,_apt" if has_apt and name in ("aid_inet", "aid_net_raw") else "root"
+                    records.append(f"{name}:x:{gid}:{members_text}\n")
                 fh.seek(0)
                 fh.truncate()
-                fh.write("".join(":".join(parts) + "\n" for parts in existing_groups.values()))
+                fh.writelines(records)
 
             try:
                 with edit_guest_file(root_fd, "/etc/adduser.conf") as fh:

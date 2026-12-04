@@ -503,6 +503,7 @@ def max_isolation_session(
     container_key: str,
     rootfs: str,
     *,
+    root_fd: int | None = None,
     minimal: bool = False,
     dist_type: str = "normal",
     hostname: str | None = None,
@@ -536,7 +537,7 @@ def max_isolation_session(
             finalize_holder(holder, container_key, hostname=hostname or container_key, state_fd=state_fd)
             use_userns = bool(holder.ns_flags & CLONE_NEWUSER)
 
-            write_resolv_conf(rootfs)
+            write_resolv_conf(rootfs, root_fd=root_fd)
 
             # Maximum isolation binds nothing from the host, so this set is
             # normally empty.
@@ -576,6 +577,7 @@ def namespace_session(
     container_key: str,
     rootfs: str,
     *,
+    root_fd: int | None = None,
     minimal: bool = True,
     dist_type: str = "normal",
     hostname: str | None = None,
@@ -608,7 +610,7 @@ def namespace_session(
             finalize_holder(holder, container_key, hostname=hostname or container_key, state_fd=state_fd)
             use_userns = bool(holder.ns_flags & CLONE_NEWUSER)
 
-            write_resolv_conf(rootfs)
+            write_resolv_conf(rootfs, root_fd=root_fd)
 
             resolved_binds, recursive_targets = bindings.get_bindings(
                 rootfs=rootfs,

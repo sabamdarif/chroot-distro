@@ -8,7 +8,9 @@ here calls `update-binfmts` or `qemu-binfmt-conf.sh`. The emulator is not run by
 this program either: the kernel execs it, when the guest execs a binary whose
 header matches.
 
-Three parts of the registration are deliberate.
+Automatic registration uses a static native emulator. The kernel pins its file,
+but resolves a dynamic loader and shared libraries inside the guest. Standard
+QEMU takes the guest path as argv[1], so new entries omit preserve-argv[0].
 
 `F` is required, not a nicety. It makes the kernel open the interpreter at
 registration time and keep that file, so the emulator does not have to exist
@@ -37,8 +39,8 @@ import logging
 import os
 import struct
 
-from chroot_distro.arch import ELF_MACHINE_BY_ARCH
-from chroot_distro.constants import TERMUX_PREFIX
+from chroot_distro.arch import ELF_CLASS, ELF_MACHINE_BY_ARCH, arch_from_header, needs_emulation
+from chroot_distro.constants import IS_TERMUX, TERMUX_PREFIX
 from chroot_distro.message import log_info
 
 log = logging.getLogger(__name__)
@@ -51,10 +53,6 @@ _MAX_INTERPRETER = 127
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
-# EI_CLASS per arch; the e_machine half comes from arch.py, and every arch this
-# program knows is little-endian, so EI_DATA is fixed at 1.
-_ELF_CLASS = {"aarch64": 2, "arm": 1, "i686": 1, "riscv64": 2, "x86_64": 2}
-
 # QEMU's own name for each user-mode emulator ("i686" is "i386" there).
 _QEMU_BINARY = {
     "aarch64": "qemu-aarch64",
@@ -64,15 +62,13 @@ _QEMU_BINARY = {
     "x86_64": "qemu-x86_64",
 }
 
-# Where a distro or Termux package drops the emulator. A static build wins: a
-# dynamic one (all Termux ships) only runs when its libraries are in the guest.
-_SEARCH_DIRS = (f"{TERMUX_PREFIX}/bin", "/usr/bin", "/usr/local/bin", "/bin")
+_SEARCH_DIRS = ((f"{TERMUX_PREFIX}/bin",) if IS_TERMUX else ()) + ("/usr/bin", "/usr/local/bin", "/bin")
 
 
 def _elf_signature(arch: str) -> tuple[bytes, bytes] | None:
     """Return (magic, mask) matching the first 20 bytes of *arch*'s ELF header."""
     machine = ELF_MACHINE_BY_ARCH.get(arch)
-    elf_class = _ELF_CLASS.get(arch)
+    elf_class = ELF_CLASS.get(arch)
     if machine is None or elf_class is None:
         return None
     # e_ident (16) then e_type=ET_EXEC and e_machine; EI_OSABI onwards is zero.
@@ -82,8 +78,8 @@ def _elf_signature(arch: str) -> tuple[bytes, bytes] | None:
     return magic, mask
 
 
-def _parse_entry(text: str) -> tuple[str, int, bytes, bytes] | None:
-    """Return (interpreter, offset, magic, mask) for one enabled magic entry.
+def _parse_entry(text: str) -> tuple[str, str, int, bytes, bytes] | None:
+    """Return (interpreter, flags, offset, magic, mask) for one enabled magic entry.
 
     None for anything this cannot judge: a disabled entry, an extension match,
     or a 'B' entry, whose interpreter a BPF program picks at exec time.
@@ -91,6 +87,7 @@ def _parse_entry(text: str) -> tuple[str, int, bytes, bytes] | None:
     lines = text.splitlines()
     if not lines or lines[0].strip() != "enabled":
         return None
+    flags = ""
     interpreter = ""
     offset = 0
     magic = b""
@@ -100,6 +97,8 @@ def _parse_entry(text: str) -> tuple[str, int, bytes, bytes] | None:
             key, _, value = line.partition(" ")
             if key == "interpreter":
                 interpreter = value.strip()
+            elif key == "flags:":
+                flags = value.strip()
             elif key == "offset":
                 offset = int(value)
             elif key == "magic":
@@ -110,7 +109,7 @@ def _parse_entry(text: str) -> tuple[str, int, bytes, bytes] | None:
         return None
     if not interpreter or not magic or offset < 0:
         return None
-    return interpreter, offset, magic, mask or b"\xff" * len(magic)
+    return interpreter, flags, offset, magic, mask or b"\xff" * len(magic)
 
 
 def _entry_matches(offset: int, magic: bytes, mask: bytes, header: bytes) -> bool:
@@ -126,35 +125,98 @@ def _entry_matches(offset: int, magic: bytes, mask: bytes, header: bytes) -> boo
     return all(c & m == g & m for c, g, m in zip(chunk, magic, mask, strict=False))
 
 
-def registered_interpreter(arch: str) -> str | None:
-    """Return the interpreter of an enabled entry that already answers for *arch*."""
+def dispatcher_error() -> str:
+    """Return an explanation when the mounted dispatcher cannot handle execs."""
+    try:
+        with open(f"{BINFMT_DIR}/status", encoding="ascii") as fh:
+            if fh.read().strip() == "enabled":
+                return ""
+    except FileNotFoundError:
+        return "binfmt_misc is not mounted or supported (CONFIG_BINFMT_MISC)"
+    except (OSError, UnicodeError) as exc:
+        return f"cannot read binfmt_misc status ({exc})"
+    return "binfmt_misc is disabled or has an unknown status"
+
+
+def _coverage(arch: str) -> tuple[str | None, str]:
     signature = _elf_signature(arch)
     if signature is None:
-        return None
-    header = signature[0]
+        return None, f"no ELF signature is known for '{arch}'"
+    error = dispatcher_error()
+    if error:
+        return None, error
+    header, expected_mask = signature
+    pie = header[:16] + b"\x03" + header[17:]
+    usable = None
+    replacement = None
+    legacy = False
     try:
         names = os.listdir(BINFMT_DIR)
-    except OSError:
-        return None
-    for name in names:
-        if name in ("register", "status"):
-            continue
-        try:
-            with open(f"{BINFMT_DIR}/{name}", encoding="utf-8", errors="replace") as fh:
-                parsed = _parse_entry(fh.read())
-        except OSError:
-            continue
-        if parsed is None:
-            continue
-        interpreter, offset, magic, mask = parsed
-        if _entry_matches(offset, magic, mask, header):
-            return interpreter
-    return None
+        for name in names:
+            if name in ("register", "status"):
+                continue
+            try:
+                with open(f"{BINFMT_DIR}/{name}", encoding="utf-8", errors="replace") as fh:
+                    parsed = _parse_entry(fh.read())
+            except FileNotFoundError:
+                continue
+            if parsed is None:
+                continue
+            interpreter, flags, offset, magic, mask = parsed
+            executable = _entry_matches(offset, magic, mask, header)
+            dynamic = _entry_matches(offset, magic, mask, pie)
+            if not (executable or dynamic):
+                continue
+            exact = offset == 0 and magic == header and mask == expected_mask
+            if exact and name == f"cd-qemu-{arch}" and flags == "PF":
+                legacy = True
+            elif "F" in flags and "L" not in flags and executable and dynamic:
+                usable = interpreter
+                if exact and name == f"cd-static-{arch}" and flags == "F":
+                    replacement = interpreter
+            else:
+                return None, f"binfmt_misc entry '{name}' cannot cover both guest executable formats with a fixed interpreter"
+    except OSError as exc:
+        return None, f"cannot inspect binfmt_misc entries ({exc})"
+    return replacement if legacy else usable, ""
+
+
+def registered_interpreter(arch: str) -> str | None:
+    """Return the fixed interpreter covering executables and PIEs for this CPU."""
+    return _coverage(arch)[0]
 
 
 def covered_arches() -> list[str]:
     """Return the foreign arches an enabled entry can already run, sorted."""
     return sorted(arch for arch in _QEMU_BINARY if registered_interpreter(arch))
+
+
+def _static_emulator(path: str) -> bool:
+    """Require a native executable ELF with loadable segments and no PT_INTERP."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(64)
+            arch = arch_from_header(head)
+            if not arch or len(head) < 64 or needs_emulation(arch):
+                return False
+            if head[4] == 2:
+                offset, = struct.unpack_from("<Q", head, 32)
+                size, count = struct.unpack_from("<HH", head, 54)
+                expected = 56
+            else:
+                offset, = struct.unpack_from("<I", head, 28)
+                size, count = struct.unpack_from("<HH", head, 42)
+                expected = 32
+            if size != expected or not 0 < size * count <= 65536 or offset + size * count > os.fstat(fh.fileno()).st_size:
+                return False
+            fh.seek(offset)
+            table = fh.read(size * count)
+            if len(table) != size * count:
+                return False
+            types = {struct.unpack_from("<I", table, i)[0] for i in range(0, len(table), size)}
+            return 1 in types and 3 not in types
+    except OSError:
+        return False
 
 
 def find_emulator(arch: str) -> str | None:
@@ -165,7 +227,7 @@ def find_emulator(arch: str) -> str | None:
     for candidate in (f"{name}-static", name):
         for directory in _SEARCH_DIRS:
             path = f"{directory}/{candidate}"
-            if os.access(path, os.X_OK) and os.path.isfile(path):
+            if os.access(path, os.X_OK) and os.path.isfile(path) and _static_emulator(path):
                 return path
     return None
 
@@ -182,9 +244,9 @@ def ensure_handler(arch: str) -> tuple[str | None, str]:
     root, and the registration outlives the session: an entry stands until it is
     removed or the host reboots, exactly like a distro's qemu-user-static.
     """
-    existing = registered_interpreter(arch)
-    if existing:
-        return existing, ""
+    existing, error = _coverage(arch)
+    if existing or error:
+        return existing, error
     if os.environ.get("CD_NO_BINFMT", "").strip().lower() in _TRUTHY:
         return None, "disabled via CD_NO_BINFMT"
     signature = _elf_signature(arch)
@@ -194,11 +256,11 @@ def ensure_handler(arch: str) -> tuple[str | None, str]:
         return None, "this kernel has no binfmt_misc (CONFIG_BINFMT_MISC)"
     emulator = find_emulator(arch)
     if emulator is None:
-        return None, f"no QEMU user-mode emulator for '{arch}' is installed"
+        return None, f"no static native QEMU user-mode emulator for '{arch}' is installed"
     if len(emulator.encode()) > _MAX_INTERPRETER or ":" in emulator:
         return None, f"the kernel cannot take '{emulator}' as an interpreter path"
     magic, mask = signature
-    line = f":cd-qemu-{arch}:M:0:{_escape(magic)}:{_escape(mask)}:{emulator}:PF\n"
+    line = f":cd-static-{arch}:M:0:{_escape(magic)}:{_escape(mask)}:{emulator}:F\n"
     try:
         with open(_REGISTER, "w", encoding="ascii") as fh:
             fh.write(line)
@@ -208,5 +270,8 @@ def ensure_handler(arch: str) -> tuple[str | None, str]:
         if covered:
             return covered, ""
         return None, f"binfmt_misc refused the registration ({exc})"
+    covered, error = _coverage(arch)
+    if not covered:
+        return None, error or "binfmt_misc did not activate the new entry"
     log_info(f"Registered {emulator} as the binfmt_misc interpreter for '{arch}'.")
-    return emulator, ""
+    return covered, ""
