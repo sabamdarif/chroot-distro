@@ -251,9 +251,24 @@ the regular bind set.
 
 Set `--no-new-privs` on each `login` or `run` that needs it, including when joining an active session.
 
-With `--shared-display`, an X11 cookie copied for a guest user must come from the invoking user's home or `/run/user/<uid>`. The copy contains the selected display's entries and has owner-only permissions.
+On Linux, `--shared-display` forwards X11, Wayland, PulseAudio, PipeWire and
+D-Bus. A local X11 cookie must come from the invoking user's home or runtime
+directory. Each guest session receives its own owner-only copy for the selected
+display. The copy lives on the guest's private `/dev` until its mounts are removed.
 
-On Linux, `--shared-display` uses the guest's login identity. Access to host Wayland, audio or the D-Bus session bus may require a guest account with the desktop user's UID. When also using `--shared-home`, the normal shared-home account mapping applies.
+A private `XDG_RUNTIME_DIR` is shared as a directory, so sockets recreated inside
+it remain visible. Filesystem sockets outside it are shared individually. If an
+external server recreates its socket, close or unmount the existing sessions
+and start a new one. Host permissions still apply. A guest account with the
+desktop user's UID may be needed for Wayland, audio or the D-Bus session bus.
+An explicit `--env` value controls the guest environment. Use `--bind` to expose
+an endpoint chosen only in the guest configuration.
+
+On Termux, `--shared-display` shares the Termux:X11 socket directory and forwards
+`DISPLAY` into a normal Linux guest. `--shared-tmp` also exposes the socket through
+the Termux temporary directory. When using only `--shared-tmp`, set the guest's
+display with `--env DISPLAY=:0`, using the number your server listens on. Guest
+PulseAudio defaults to the host loopback address.
 
 When matching a named guest account to a home owner, `login` and `run` update only the guest's `/etc/passwd` on the installed rootfs mount. Numeric user selections keep their specified identity. Account changes are skipped if mount IDs are unavailable or a bind covers the account file or rootfs, including a live Termux exec self-bind. Start a fresh session if a running Termux container needs a different account mapping.
 
@@ -295,7 +310,10 @@ subject to the umask. Image volumes require an existing parent. The new home
 or volume belongs to the selected user, with the group set by the filesystem's
 inheritance rules.
 
-GPU acceleration needs no flag on regular Linux: AMD/Intel render nodes (`/dev/dri/*`) and a host NVIDIA driver's devices, libraries and tools are bound in automatically. On Termux `login` binds no GPU nodes.
+Regular Linux sessions automatically share the host's DRM devices and, when
+present, NVIDIA devices and compatible driver libraries and tools. Automatic
+GPU sharing is disabled for emulated guests, Termux hosts and images, and
+minimal or isolated sessions.
 
 On WSL, automatic NVIDIA bindings add `/usr/lib/wsl/lib` to the guest loader
 search path and create missing guest loader configuration for that directory.

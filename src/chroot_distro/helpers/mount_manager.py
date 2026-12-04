@@ -219,7 +219,7 @@ def _filter_bind_options(options: str) -> str:
 
 
 def safe_mount(
-    source: str,
+    source: str | int,
     target: str,
     *,
     rootfs: str,
@@ -232,6 +232,7 @@ def safe_mount(
 ) -> None:
     """Safely bind-mount *source* onto *target* under *rootfs*.
 
+    An integer source is a descriptor the caller pins until this call returns.
     The target is resolved by descriptor (mount_targets.bind_mount_fd): every
     component is opened O_NOFOLLOW off the rootfs, and mount(2) is handed the
     leaf's procfs fd name, so a symlink the image planted on the target path
@@ -247,11 +248,14 @@ def safe_mount(
     remount pass applies them, re-resolving the leaf first: a descriptor
     opened before the bind still names the pre-bind mount.
     """
-    source_abs = os.path.realpath(source)
-    if not os.path.exists(source_abs):
-        raise MountError(f"Mount source does not exist: {source}")
-
-    source_is_dir = os.path.isdir(source_abs)
+    if isinstance(source, int):
+        source_abs = fd_path(source)
+        source_is_dir = stat.S_ISDIR(os.fstat(source).st_mode)
+    else:
+        source_abs = os.path.realpath(source)
+        if not os.path.exists(source_abs):
+            raise MountError(f"Mount source does not exist: {source}")
+        source_is_dir = os.path.isdir(source_abs)
 
     parts = mount_targets.guest_parts(rootfs, target)
     if not parts:

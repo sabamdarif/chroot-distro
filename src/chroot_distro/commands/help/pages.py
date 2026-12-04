@@ -563,12 +563,12 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
             ),
             (
                 "--shared-display",
-                "Share X11, Wayland, sound (PulseAudio/PipeWire), and D-Bus with the container. Ignored under --isolated."
-                + (
-                    " --shared-x11 accepted as alias."
+                (
+                    "Share the Termux:X11 socket directory and DISPLAY with a Linux guest."
                     if IS_TERMUX
-                    else " Forwards DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR, WAYLAND_DISPLAY, PULSE_SERVER, and DBUS_SESSION_BUS_ADDRESS. --shared-x11 accepted as a backward-compatible alias."
-                ),
+                    else "Share X11, Wayland, sound (PulseAudio/PipeWire), and D-Bus with the container."
+                )
+                + " Ignored under --isolated. --shared-x11 accepted as an alias.",
             ),
             (
                 "-b, --bind [SRC[:DEST[:OPTIONS]]]",
@@ -802,12 +802,12 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
             ),
             (
                 "--shared-display",
-                "Share X11, Wayland, sound (PulseAudio/PipeWire), and D-Bus with the container. Ignored under --isolated."
-                + (
-                    " --shared-x11 accepted as alias."
+                (
+                    "Share the Termux:X11 socket directory and DISPLAY with a Linux guest."
                     if IS_TERMUX
-                    else " Forwards DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR, WAYLAND_DISPLAY, PULSE_SERVER, and DBUS_SESSION_BUS_ADDRESS. --shared-x11 accepted as a backward-compatible alias."
-                ),
+                    else "Share X11, Wayland, sound (PulseAudio/PipeWire), and D-Bus with the container."
+                )
+                + " Ignored under --isolated. --shared-x11 accepted as an alias.",
             ),
             (
                 "-b, --bind [SRC[:DEST[:OPTIONS]]]",

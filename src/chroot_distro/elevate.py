@@ -42,6 +42,7 @@ from importlib.machinery import ModuleSpec
 
 from chroot_distro.constants import (
     ANDROID_HOST_ENV_VARS,
+    INVOKING_UID_ENV,
     IS_TERMUX,
     TERMUX_APP_PACKAGE,
     TERMUX_HOME,
@@ -84,7 +85,11 @@ _FORWARDED_DISPLAY_VARS = (
     "XDG_CURRENT_DESKTOP",
     "DESKTOP_SESSION",
     "PULSE_SERVER",
+    "PIPEWIRE_RUNTIME_DIR",
+    "PIPEWIRE_REMOTE",
     "DBUS_SESSION_BUS_ADDRESS",
+    "DBUS_SYSTEM_BUS_ADDRESS",
+    "XAUTHLOCALHOSTNAME",
 )
 
 
@@ -367,6 +372,7 @@ def elevate_or_die(args: Namespace) -> None:
         else:
             assert tool is not None
             settings = _forwarded_env()
+            settings[INVOKING_UID_ENV] = str(os.getuid())
             settings.update({"_CHROOT_DISTRO_ELEVATING": "1", HANDOFF_ENV: handoff})
             bootstrap = [
                 sys.executable,

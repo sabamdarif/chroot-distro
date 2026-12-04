@@ -25,9 +25,8 @@ that preceded it. A cookie is a secret, so `write_xauthority` creates the file
 the destination parent and supplies its descriptor; ownership is set on the
 temporary before publication. Failures before publication preserve any old file.
 
-`match_display` follows libXau: a `FAMILY_WILD` entry matches anything, a
-`FAMILY_LOCAL` one matches on hostname (or an empty address, which some systems
-write) plus display number, and the screen after the dot is ignored.
+Local copy selection checks both the display number and the host identity.
+The copied entries keep a display number even when clients use another hostname.
 """
 
 from __future__ import annotations
@@ -35,6 +34,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+import re
 import socket
 import struct
 from typing import BinaryIO, cast
@@ -43,8 +43,6 @@ from chroot_distro import dirfd
 from chroot_distro.atomic import atomic_write
 
 log = logging.getLogger(__name__)
-
-"""IPv4 connection."""
 
 FAMILY_LOCAL: int = 256
 """Local / Unix-domain socket connection."""
@@ -172,20 +170,21 @@ def write_xauthority(
     *,
     dir_fd: int | None = None,
     owner: tuple[int, int] | None = None,
+    replace: bool = True,
 ) -> None:
     """Write *entries* to an ``.Xauthority`` file at *path*.
 
     The file is created with mode ``0o600`` (owner-only read/write).
     With *dir_fd*, path is a filename under the caller's pinned parent.
     Otherwise the named parent is opened once. An existing file is replaced
-    atomically, with *owner* set through the temporary's descriptor first.
+    atomically when *replace* is true, with *owner* set through the temporary's descriptor first.
     """
     own_fd = None
     try:
         if dir_fd is None:
             own_fd = dir_fd = dirfd.opendir(os.path.dirname(path) or ".")
             path = os.path.basename(path)
-        with atomic_write(path, binary_mode=True, mode=0o600, dir_fd=dir_fd) as fp:
+        with atomic_write(path, binary_mode=True, mode=0o600, dir_fd=dir_fd, replace=replace) as fp:
             if owner is not None:
                 os.fchown(fp.fileno(), *owner)
             for entry in entries:
@@ -195,60 +194,26 @@ def write_xauthority(
             os.close(own_fd)
 
 
-def _parse_display(display: str) -> tuple[int, bytes]:
-    """Parse an X11 display string into ``(family, number_bytes)``.
-
-    Supported forms::
-
-        :0        →  FAMILY_LOCAL, b"0"
-        :0.0      →  FAMILY_LOCAL, b"0"  (screen ignored)
-        unix:0    →  FAMILY_LOCAL, b"0"
-        host:0    →  FAMILY_LOCAL, b"0"  (treated as local for matching)
-
-    The screen number (after the dot) is always stripped.
-    """
-    if display.startswith("unix:"):
-        display = display[4:]  # keep the colon → ":0"
-
-    colon = display.rfind(":")
-    if colon == -1:
-        # Malformed, so the whole string counts as display number "0".
-        return FAMILY_LOCAL, b"0"
-
-    number_part = display[colon + 1 :]
-    dot = number_part.find(".")
-    if dot != -1:
-        number_part = number_part[:dot]
-
-    number = number_part.encode("ascii", errors="replace") if number_part else b"0"
-    return FAMILY_LOCAL, number
+def local_display_number(display: str) -> bytes | None:
+    """Return the canonical number for a local socket or SSH loopback display."""
+    host, sep, suffix = display.rpartition(":")
+    if not sep or (host not in {"", "unix", "unix/", "localhost"} and not host.endswith("/unix")):
+        return None
+    if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", suffix):
+        return None
+    return (suffix.partition(".")[0].lstrip("0") or "0").encode("ascii")
 
 
-def match_display(entry: XauthEntry, display: str) -> bool:
-    """Return ``True`` if *entry* matches the X11 *display* string.
-
-    Matching rules (following ``xauth`` / libXau behaviour):
-
-    * ``FAMILY_WILD`` entries match any display.
-    * ``FAMILY_LOCAL`` entries match when the entry's address equals the
-      local hostname (from :func:`socket.gethostname`) and the display
-      number matches.
-    * The screen number portion of the display string is ignored.
-    """
+def match_display(entry: XauthEntry, display: str, hostname: bytes | None = None) -> bool:
+    """Match an Xauthority entry to the host's local display."""
+    number = local_display_number(display)
+    if number is None or entry.number not in (number, b""):
+        return False
     if entry.family == FAMILY_WILD:
         return True
-
-    family, number = _parse_display(display)
-
-    if entry.family == FAMILY_LOCAL and family == FAMILY_LOCAL:
-        hostname = socket.gethostname().encode("ascii", errors="replace")
-        if entry.address == hostname and entry.number == number:
-            return True
-        # Some systems write an empty address for local entries.
-        if entry.address == b"" and entry.number == number:
-            return True
-
-    return False
+    if hostname is None:
+        hostname = os.fsencode(socket.gethostname())
+    return entry.family == FAMILY_LOCAL and entry.address in (hostname, b"")
 
 
 def extract_entries(

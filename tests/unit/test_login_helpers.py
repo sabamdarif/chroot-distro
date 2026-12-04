@@ -51,12 +51,12 @@ def session_setup(tmp_path, monkeypatch):
         login.isolation, "probe_isolation", Mock(return_value=SimpleNamespace(missing_mandatory=False, has_userns=False))
     )
     monkeypatch.setattr(login.isolation, "apply_bind_mounts", Mock(return_value=[]))
-    monkeypatch.setattr(login.isolation, "apply_special_mounts", Mock())
+    monkeypatch.setattr(login.isolation, "apply_special_mounts", Mock(return_value=False))
     monkeypatch.setattr(login.mount_manager, "get_active_mounts", Mock(return_value=[]))
     monkeypatch.setattr(login.mount_manager, "ensure_rootfs_exec", Mock())
     monkeypatch.setattr(login.mount_manager, "unmount_all", Mock())
     monkeypatch.setattr(login.session, "get_active_chroot_pids", Mock(return_value=[]))
-    monkeypatch.setattr(login, "_ensure_guest_arch_runnable", Mock())
+    monkeypatch.setattr(login, "_ensure_guest_arch_runnable", Mock(return_value=login.arch.get_device_cpu_arch()))
     monkeypatch.setattr(login.session, "reap_chroot_processes", Mock(return_value=[]))
     monkeypatch.setattr(login, "register_session", Mock(wraps=login.register_session))
     foreground = Mock(return_value=SimpleNamespace(returncode=0))
@@ -1106,10 +1106,11 @@ def test_shared_display_preserves_guest_home_and_uid(
     display_env = {"DISPLAY": ":42", "XAUTHORITY": "/host/cookie", "XDG_RUNTIME_DIR": "/host/runtime"}
     if bus_source != "absent":
         display_env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/host/runtime/bus"
-    monkeypatch.setattr(login, "resolve_display_env", lambda: (display_env, ["/host/cookie"]))
-    monkeypatch.setattr(login, "resolve_display_socket_binds", Mock(return_value=[]))
-    monkeypatch.setattr(login, "x11_auth_bind_path", lambda _: None)
-    monkeypatch.setattr(login, "guest_can_read_auth", lambda *_: False)
+    monkeypatch.setattr(login, "resolve_display_env", lambda overrides: (
+        {key: value for key, value in display_env.items() if key not in overrides}, {},
+    ))
+    cookie_entries = [Mock()]
+    monkeypatch.setattr(login, "read_display_cookie", Mock(return_value=cookie_entries))
     cookie = Mock(return_value="/guest/cookie")
     monkeypatch.setattr(login, "provision_guest_xauthority", cookie)
     config = Mock(wraps=login.build_chroot_config)
@@ -1132,7 +1133,7 @@ def test_shared_display_preserves_guest_home_and_uid(
     assert private_file.read_text() == "keep"
     assert int(config.call_args.kwargs["login_uid"]) == uid
     cookie.assert_called_once_with(
-        ANY, host_xauthority="/host/cookie", display=":42", guest_uid=uid, guest_gid=gid
+        str(root), None, entries=cookie_entries, guest_uid=uid, guest_gid=gid
     )
     output = capsys.readouterr()
     assert ("access the host session bus" in output.err) == warns
@@ -2284,6 +2285,7 @@ def test_wsl_loader_path_follows_automatic_binds(session_setup, monkeypatch, ima
     monkeypatch.setattr(login, "is_wsl", Mock(return_value=True))
     monkeypatch.setattr(login, "setup_ldconfig_for_wsl", Mock())
     monkeypatch.setattr(login.bindings, "get_bindings", Mock(return_value=(binds, [])))
+    login.isolation.apply_bind_mounts.side_effect = lambda _, pairs, **kwargs: [target for _, target in pairs]
 
     login._command_login_inner_once("demo", args)
 
@@ -2367,3 +2369,51 @@ def test_disabled_dispatcher_refuses_foreign_login(tmp_path, monkeypatch):
     with pytest.raises(SystemExit), patch.object(login, "crit_error") as report:
         login._ensure_guest_arch_runnable(str(tmp_path), str(_aarch64_rootfs(tmp_path)))
     assert "binfmt_misc is disabled" in report.call_args.args[0]
+
+
+@pytest.mark.parametrize("mode", ["normal", "minimal", "isolated", "termux-host", "termux-guest", "emulated"])
+def test_gpu_probe_runs_only_for_native_linux_guests(session_setup, monkeypatch, mode):
+    login, args, _ = session_setup
+    args.minimal = mode == "minimal"
+    args.isolated = mode == "isolated"
+    monkeypatch.setattr(login, "IS_TERMUX", mode == "termux-host")
+    if mode == "termux-guest":
+        monkeypatch.setattr(login, "_detect_dist_type", lambda _: "termux")
+    if mode == "emulated":
+        login._ensure_guest_arch_runnable.return_value = "foreign-test"
+    if mode == "termux-guest":
+        monkeypatch.setattr(login, "_termux_guest_identity", lambda _: ("0", "0", []))
+    login._command_login_inner_once("demo", args)
+    assert login.detect_nvidia_gpu.called == (mode == "normal")
+
+
+@pytest.mark.parametrize(("shared_display", "override", "expected"), [
+    (True, None, ":12"),
+    (True, ":19", ":19"),
+    (False, None, None),
+])
+def test_termux_display_env_precedence(session_setup, monkeypatch, shared_display, override, expected):
+    login, args, _ = session_setup
+    monkeypatch.setattr(login, "IS_TERMUX", True)
+    monkeypatch.setattr(login, "resolve_host_display", Mock(return_value=":12"))
+    args.shared_display = shared_display
+    args.shared_tmp = True
+    args.env = [f"DISPLAY={override}"] if override else []
+    login._command_login_inner_once("demo", args)
+    env = login.chroot_and_run.call_args.kwargs["env"]
+    assert env.get("DISPLAY") == expected
+    assert env["PULSE_SERVER"] == "127.0.0.1"
+
+
+def test_explicit_xauthority_stays_in_guest_env(session_setup, monkeypatch):
+    login, args, _ = session_setup
+    monkeypatch.setattr(login, "resolve_display_env", Mock(return_value=({"DISPLAY": ":4"}, {})))
+    monkeypatch.setattr(login, "read_display_cookie", Mock())
+    monkeypatch.setattr(login, "provision_guest_xauthority", Mock())
+    args.shared_display = True
+    args.env = ["XAUTHORITY=/guest/cookie"]
+    login._command_login_inner_once("demo", args)
+    assert "XAUTHORITY" in login.resolve_display_env.call_args.args[0]
+    assert login.chroot_and_run.call_args.kwargs["env"]["XAUTHORITY"] == "/guest/cookie"
+    login.read_display_cookie.assert_not_called()
+    login.provision_guest_xauthority.assert_not_called()

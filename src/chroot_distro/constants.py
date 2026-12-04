@@ -32,6 +32,7 @@ import platform
 
 PROGRAM_AUTHOR = "sabamdarif"
 PROGRAM_NAME = "chroot-distro"
+INVOKING_UID_ENV = "_CHROOT_DISTRO_INVOKING_UID"
 CANONICAL_PROGRAM_NAME = "Chroot-Distro"
 
 

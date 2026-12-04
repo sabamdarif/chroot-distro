@@ -36,9 +36,8 @@ never the guest root or protected pseudo-filesystem paths. `select_custom_binds`
 the same conflict between sessions rather than within one, and there the live
 container wins: its mount is already made, so a newcomer asking for that guest
 path from another source is told its spec is ignored. `best_effort_bind_sources`
-names the sources whose failure is a warning rather than an abort, all of them
-Android integration extras: some vendor kernels reject a single-file bind, and
-losing one costs only getprop or /sdcard inside the guest.
+names optional Android integration mounts. Desktop and GPU discovery supply their
+own optional sources, which can disappear before the next mount.
 
 `dist_type == "termux"` is a guest shipping its own Termux tree, so the host's
 `/data/data/com.termux` and `$PREFIX` are withheld from it while the Android
@@ -47,6 +46,7 @@ system paths are not.
 
 import logging
 import os
+import stat
 from dataclasses import dataclass
 
 from chroot_distro.commands.login.passwd import resolve_host_home, resolve_rootfs_path
@@ -510,8 +510,7 @@ def get_bindings(
     shared_home: bool = False,
     shared_tmp: bool = False,
     shared_display: bool = False,
-    display_auth_binds: list[str] | None = None,
-    display_socket_binds: list[str] | None = None,
+    display_binds: dict[tuple[str, str], os.stat_result] | None = None,
     custom_binds: list[str] | None = None,
     resolved_custom_binds: dict[str, str] | None = None,
     login_home: str = "/root",
@@ -519,6 +518,8 @@ def get_bindings(
     dist_type: str = "normal",
     nvidia_integration: bool = False,
     mesa_integration: bool = False,
+    guest_arch: str = "",
+    optional_sources: set[str] | None = None,
 ) -> tuple[list[tuple[str, str]], list[str]]:
     """Assemble all (source, target_in_rootfs) bind mounts based on configurations.
 
@@ -601,55 +602,37 @@ def get_bindings(
             binds.append(("/tmp", "/tmp"))
 
     if IS_TERMUX:
-        if shared_display and dist_type != "termux":
+        if shared_display and dist_type != "termux" and (f"{TERMUX_PREFIX}/tmp", "/tmp") not in binds:
             host_x11 = f"{TERMUX_PREFIX}/tmp/.X11-unix"
             if os.path.exists(host_x11):
                 binds.append((host_x11, "/tmp/.X11-unix"))
     else:
-        if shared_display:
+        if shared_display and ("/tmp", "/tmp") not in binds:
             x11_path = "/tmp/.X11-unix"
             if os.path.exists(x11_path):
                 binds.append((x11_path, x11_path))
 
-    # The user's XDG_RUNTIME_DIR is bound whole and recursively so session
-    # sockets created after the mount stay visible.
-    if not IS_TERMUX and shared_display and display_socket_binds:
-        bound_srcs = {src for src, _ in binds}
-        for path in display_socket_binds:
-            if path not in bound_srcs and os.path.exists(path):
-                binds.append((path, path))
-                bound_srcs.add(path)
-                if os.path.isdir(path):
-                    rslave_targets.append(os.path.join(rootfs, path.lstrip("/")))
-
-    if not IS_TERMUX and shared_display and display_auth_binds:
-        bound_srcs = {src for src, _ in binds}
-        for path in display_auth_binds:
-            if os.path.exists(path) and path not in bound_srcs:
-                binds.append((path, path))
-                bound_srcs.add(path)
-
-    if mesa_integration and not nvidia_integration:
-        # /dev/dri render nodes (and /dev/dxg on WSL) used to arrive with the
-        # host /dev bind; the fresh tmpfs /dev does not have them.
-        for src, dst in nvidia_helper.find_mesa_device_nodes():
+    if not IS_TERMUX and shared_display and display_binds:
+        for (src, dst), info in display_binds.items():
             binds.append((src, dst))
+            if stat.S_ISDIR(info.st_mode):
+                rslave_targets.append(os.path.join(rootfs, dst.lstrip("/")))
 
-    if nvidia_integration:
-        nvidia_binds, _nvidia_env = nvidia_helper.get_nvidia_integration(rootfs)
-        # Deduplicated by destination, never by source: one host library is the
-        # file behind every one of its guest names (libfoo.so, libfoo.so.1,
-        # libfoo.so.1.2.3), and dropping the repeats loses the soname a loader
-        # actually opens.
-        bound_dsts = {"/" + dst.strip("/") for _src, dst in binds}
-        for src, dst in nvidia_binds:
-            norm_dst = "/" + dst.strip("/")
-            if norm_dst not in bound_dsts and os.path.exists(src):
-                binds.append((src, dst))
-                bound_dsts.add(norm_dst)
+    gpu_binds: list[tuple[str, str]] = []
+    if not (IS_TERMUX or isolated or dist_type == "termux"):
+        if nvidia_integration:
+            gpu_binds, _ = nvidia_helper.get_nvidia_integration(rootfs, guest_arch)
+        elif mesa_integration:
+            gpu_binds = nvidia_helper.find_mesa_device_nodes()
+
+    bound_dsts = {dst for _, dst in binds}
+    for src, dst in gpu_binds:
+        if dst not in bound_dsts and os.path.exists(src):
+            binds.append((src, dst))
+            bound_dsts.add(dst)
 
     selected = resolved_custom_binds if resolved_custom_binds is not None else select_custom_binds(rootfs, custom_binds or [])
-    resolved_binds = {}
+    resolved_binds: dict[str, str] = {}
     recursive_targets = []
     for src, dst in binds:
         try:
@@ -662,11 +645,21 @@ def get_bindings(
             continue
         if any(resolved_dst == target or resolved_dst.startswith(target + os.sep) for target in selected):
             continue
+        if display_binds and (src, dst) in display_binds and any(
+            resolved_dst == target or resolved_dst.startswith(target + os.sep) for target in resolved_binds
+        ):
+            continue
         resolved_binds[resolved_dst] = src
         if os.path.join(rootfs, dst.lstrip("/")) in rslave_targets:
             recursive_targets.append(resolved_dst)
 
+    if optional_sources is not None:
+        optional_sources.update(src for src, _ in display_binds or {})
+        optional_sources.update(src for src, _ in gpu_binds)
     for target, spec in selected.items():
-        resolved_binds[target] = _split_bind_spec(spec)[0]
+        source = _split_bind_spec(spec)[0]
+        resolved_binds[target] = source
+        if optional_sources is not None:
+            optional_sources.discard(source)
     ordered = sorted(resolved_binds, key=lambda target: target.count(os.sep))
     return [(resolved_binds[target], target) for target in ordered], recursive_targets
