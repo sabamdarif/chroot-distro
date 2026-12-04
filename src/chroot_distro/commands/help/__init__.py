@@ -99,6 +99,8 @@ def command_help(args=None) -> None:
     msg(f"  {C['YELLOW']}{quote_path(RUNTIME_DIR)}{C['RST']}")
 
     section("TROUBLESHOOTING")
+    paragraph("Set CD_JSON=1 for JSON reports and CLI diagnostics. Guest output and backup archives keep their formats.", width)
+    msg()
     paragraph(
         "If your terminal (theme) does not work well with colors, set this environment variable:",
         width,

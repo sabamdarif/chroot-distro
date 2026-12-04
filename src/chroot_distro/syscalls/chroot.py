@@ -903,8 +903,13 @@ def _wait_for_child(
 
 
 def _report_guest_launch_failure(exc: BaseException) -> None:
+    from chroot_distro.message import format_json_diagnostic, json_output_enabled
+
+    message = f"chroot-distro: {exc!a}"
+    if json_output_enabled():
+        message = format_json_diagnostic("error", message)
     with contextlib.suppress(OSError):
-        os.write(2, f"chroot-distro: {exc!a}\n".encode("ascii"))
+        os.write(2, (message + "\n").encode("ascii"))
 
 
 def _decode_status(status: int) -> int:

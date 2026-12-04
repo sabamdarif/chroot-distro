@@ -681,6 +681,7 @@ These fail with a clear error rather than being ignored:
 A `# syntax=` line naming anything but `docker/dockerfile` asks for a frontend program that this cannot fetch or run. The build warns and reads the file as an ordinary Dockerfile.
 
 For raw JSON progress, stdout contains only JSON events. Guest stdout and stderr both go to stderr.
+With `CD_JSON=1`, the other progress modes write JSON events to stderr and keep guest output on its usual streams.
 
 A missing secret or SSH agent is skipped unless its mount declares `required=true`. Secret files are read-only and are removed after the step.
 
@@ -841,6 +842,27 @@ Once container deletion starts, a partial tree appears as incomplete in
 
 `list`, `ps`, `diff` and `info` take `--json` and write one JSON document to stdout. Human output, progress and warnings stay on stderr, so `chroot-distro list --json | jq .` works without filtering.
 
+Set `CD_JSON=1` to enable JSON for output produced by chroot-distro across
+commands. Put `export CD_JSON=1` in your shell session or set it for one command.
+
+```sh
+CD_JSON=1 chroot-distro list 2>diagnostics.jsonl | jq .
+```
+
+The four reporting commands use their existing stdout schemas. Quiet `list` and
+`ps` put their results in `names` and `pids` arrays. `--version` returns `program`
+and `version`, and `--get-chroot-cmd` returns `argv` and `shell_command`.
+
+Help, messages, warnings, errors and progress are JSON lines on stderr. Each
+diagnostic has `schema`, `level` and `message`. Build events have their own
+fields, including `kind`, and go to stderr unless `--progress=rawjson` sends
+them to stdout. Other commands may only produce diagnostics or an exit status.
+
+Guest output, elevation tool output and streamed backup archives keep their
+formats. Guest output can share a descriptor with CLI diagnostics, so a combined
+stream can contain both JSON and raw bytes. To return to human output, unset
+`CD_JSON` or set it to `0`.
+
 Every document, success or failure, is an object carrying the schema version and the command that produced it:
 
 ```jsonc
@@ -950,6 +972,7 @@ All of these are optional.
 | `CD_NO_NEW_PRIVS`                 | Set to `1` to require `PR_SET_NO_NEW_PRIVS` for guest commands, including build `RUN`. Login and run also accept `--no-new-privs`. Kernel refusal stops the guest command.                                                                                |
 | `CD_NO_SECCOMP`                   | Set to `1` to skip the guest seccomp denylist. It blocks calls such as `io_uring`, `bpf`, module loading, `keyctl`, raw I/O and x32 on x86-64. Kernel refusal warns and continues. |
 | `CD_FORCE_NO_COLORS`              | Disable colored output.                                                                                                                                                                                                            |
+| `CD_JSON`                        | Set to `1` for [JSON CLI output](#json-output).                                                                                                                                                                                    |
 | `TERMUX__PREFIX`                  | Override the Termux prefix path.                                                                                                                                                                                                   |
 | `TERMUX__HOME`                    | Override the Termux home path used by `--shared-home`.                                                                                                                                                                             |
 | `TERMUX_APP__PACKAGE_NAME`        | Termux app package name (default `com.termux`).                                                                                                                                                                                    |

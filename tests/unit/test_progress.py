@@ -1,3 +1,4 @@
+import json
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -234,3 +235,21 @@ def test_quiet_suppresses_progress(capsys):
             update("updated")
 
     assert capsys.readouterr() == ("", "")
+
+
+def test_cd_json_uses_progress_records_even_on_tty(monkeypatch, capsys):
+    monkeypatch.setenv("CD_JSON", "1")
+    with patch("sys.stderr.isatty", return_value=True):
+        draw_bytes_bar(10, 10)
+        draw_count_bar(2, 2)
+        with loading_line("start") as update:
+            update("done")
+        clear_bar()
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert "\x1b" not in err
+    records = [json.loads(line) for line in err.splitlines()]
+    assert len(records) == 4
+    assert all(record["schema"] == 1 and record["level"] == "progress" for record in records)
+    assert records[-1]["message"].endswith("done")

@@ -8,6 +8,8 @@ TTY renderer that collapses finished steps, and JSON-lines for tooling.
 Selected via ``--progress {auto,plain,tty,rawjson}``; ``--quiet`` maps
 to the no-op reporter. The human reporters escape controls in event text and
 respect the terminal's interactive input. JSON lines carry the original fields.
+`CD_JSON=1` selects JSON events on stderr when raw JSON progress was not
+explicitly requested on stdout.
 
 A build solving several platforms sends every solve's events to one of those
 renderers, so `PlatformReporter` wraps it and names the platform each event came
@@ -21,7 +23,7 @@ import sys
 import typing
 from contextlib import nullcontext
 
-from chroot_distro.message import C, escape_controls, log_info, stdout_output, tty_safe_for_writes
+from chroot_distro.message import C, escape_controls, json_output_enabled, log_info, stdout_output, tty_safe_for_writes
 
 # Event kinds: step_started | step_finished | cache_hit | log_line | error.
 
@@ -150,7 +152,7 @@ class TTYReporter:
 
 
 class JSONReporter:
-    """--progress=rawjson: one JSON object per line on stdout."""
+    """Write one build event per line to the selected stream."""
 
     def __init__(self, stream: typing.TextIO | None = None) -> None:
         self._stream = stream
@@ -195,6 +197,8 @@ def _renderer(progress: str) -> Reporter:
     """The renderer --progress asks for (auto = TTY-detect on stderr)."""
     if progress == "rawjson":
         return JSONReporter()
+    if json_output_enabled():
+        return JSONReporter(sys.stderr) if sys.stderr is not None else NullReporter()
     if progress == "plain":
         return PlainReporter()
     if progress == "tty":

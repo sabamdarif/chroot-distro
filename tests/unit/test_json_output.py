@@ -10,11 +10,14 @@ itself, which is what lets a consumer check one key before reading the rest.
 
 import contextlib
 import json
+import logging
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from chroot_distro import cli
 from chroot_distro.commands import diff as diff_mod
 from chroot_distro.commands import info as info_mod
 from chroot_distro.commands import list_cmd
@@ -168,3 +171,94 @@ def test_emit_json_does_not_pass_through_the_tty_gate(capsys):
     with patch("chroot_distro.message.tty_safe_for_writes", return_value=False):
         emit_json("list", {"containers": []})
     assert json.loads(capsys.readouterr().out)["containers"] == []
+
+
+@pytest.mark.parametrize("command", sorted(_RUNNERS))
+def test_cd_json_selects_the_existing_reporting_schema(command, monkeypatch, capsys):
+    monkeypatch.setenv("CD_JSON", "1")
+    monkeypatch.setattr(cli, "_ensure_root_user", lambda _args: None)
+    monkeypatch.setattr("chroot_distro.locking.cache_activity", lambda **_kwargs: contextlib.nullcontext())
+    monkeypatch.setitem(cli._COMMAND_HANDLERS, command, _RUNNERS[command])
+    arguments = [command, "demo"] if command == "diff" else [command]
+    monkeypatch.setattr(sys, "argv", ["chroot-distro", *arguments])
+
+    cli.main()
+
+    out, err = capsys.readouterr()
+    document = json.loads(out)
+    assert document["schema"] == JSON_SCHEMA_VERSION and document["command"] == command
+    assert all(json.loads(line)["level"] == "progress" for line in err.splitlines())
+
+
+@pytest.mark.parametrize(
+    ("command", "key", "expected"), [("list", "names", ["a"]), ("ps", "pids", [42, 43])],
+)
+def test_cd_json_quiet_results(command, key, expected, monkeypatch, capsys):
+    monkeypatch.setenv("CD_JSON", "1")
+    monkeypatch.setattr("chroot_distro.message._quiet", False)
+    monkeypatch.setattr(cli, "_ensure_root_user", lambda _args: None)
+    monkeypatch.setitem(cli._COMMAND_HANDLERS, command, _RUNNERS[command])
+    monkeypatch.setattr(sys, "argv", ["chroot-distro", command, "--quiet"])
+
+    cli.main()
+
+    out, err = capsys.readouterr()
+    assert json.loads(out) == {"schema": JSON_SCHEMA_VERSION, "command": command, key: expected}
+    assert err == ""
+
+
+@pytest.mark.parametrize(
+    ("arguments", "command"), [("ps --quiet=yes", "ps"), ("diff", "diff"), ("copy", None)],
+)
+def test_cd_json_validation_and_parser_errors(arguments, command, monkeypatch, capsys):
+    monkeypatch.setenv("CD_JSON", "1")
+    monkeypatch.setattr(sys, "argv", ["chroot-distro", *arguments.split()])
+    with pytest.raises(SystemExit) as caught:
+        cli.main()
+
+    assert caught.value.code == 1
+    out, err = capsys.readouterr()
+    first, *_ = [json.loads(line) for line in err.splitlines()]
+    assert first["level"] == "error"
+    if command is None:
+        assert out == ""
+    else:
+        assert json.loads(out) == {"schema": JSON_SCHEMA_VERSION, "command": command, "error": first["message"]}
+
+
+def test_cd_json_encodes_package_logging_through_cli(monkeypatch, capsys):
+    monkeypatch.setenv("CD_JSON", "1")
+    monkeypatch.setattr(sys, "argv", ["chroot-distro", "search", "demo"])
+    logger = logging.getLogger("chroot_distro.commands.search")
+    monkeypatch.setitem(cli._COMMAND_HANDLERS, "search", lambda _args: logger.warning("bad\x1b[2J\ninput"))
+
+    cli.main()
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert json.loads(err) == {"schema": JSON_SCHEMA_VERSION, "level": "warning", "message": "bad\x1b[2J\ninput"}
+
+
+def test_cd_json_version_help_and_replay(monkeypatch, capsys):
+    monkeypatch.setenv("CD_JSON", "1")
+    monkeypatch.setattr(sys, "argv", ["chroot-distro", "--version"])
+    with pytest.raises(SystemExit) as caught:
+        cli.main()
+    assert caught.value.code == 0
+    out, err = capsys.readouterr()
+    assert json.loads(out)["command"] == "version" and err == ""
+
+    monkeypatch.setattr(sys, "argv", ["chroot-distro", "help", "list"])
+    cli.main()
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert all(json.loads(line)["level"] == "text" for line in err.splitlines())
+    assert "chroot-distro list" in err
+
+    monkeypatch.setattr(sys, "argv", ["chroot-distro", "run", "demo", "--get-chroot-cmd", "--", "echo", "one two"])
+    monkeypatch.setattr("chroot_distro.elevate.get_reexec_argv", lambda: sys.argv)
+    cli.main()
+    out, err = capsys.readouterr()
+    replay = json.loads(out)
+    assert replay["argv"] == ["chroot-distro", "run", "demo", "--", "echo", "one two"]
+    assert replay["shell_command"].endswith("echo 'one two'") and err == ""

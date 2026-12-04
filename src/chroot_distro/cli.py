@@ -30,6 +30,8 @@ also emit an error document when the command accepted `--json`. Dispatch keeps
 the messages of expected failures and unsupported operations. Other dispatch
 exceptions get an "unexpected error" prefix. The entry point flushes buffered
 stdout and handles missing stdout or pipe closure after command cleanup.
+`CD_JSON=1` selects JSON reports when the command offers them and encodes CLI
+diagnostics on stderr, including package logging.
 """
 
 import importlib
@@ -46,6 +48,10 @@ from chroot_distro.exceptions import ChrootDistroError
 from chroot_distro.message import (
     StdoutError,
     crit_error,
+    emit_json,
+    emit_json_diagnostic,
+    json_logging,
+    json_output_enabled,
     msg,
     print_version,
     report_cli_error,
@@ -165,26 +171,37 @@ def _print_session_replay(command: str, args: Namespace) -> None:
     guest = getattr(args, "login_cmd" if command == "login" else "run_args", None)
     if guest:
         argv.extend(("--", *guest))
-    with stdout_output() as stream:
-        print(join(argv), file=stream)
+    if json_output_enabled():
+        emit_json(command, {"argv": argv, "shell_command": join(argv)})
+    else:
+        with stdout_output() as stream:
+            print(join(argv), file=stream)
 
 
 def main() -> None:
     """Run the CLI and handle stdout failures before Python's shutdown flush."""
     try:
         try:
-            _run()
+            with json_logging():
+                _run()
         except SystemExit:
             _flush_stdout()
             raise
         _flush_stdout()
     except StdoutError as exc:
+        with suppress(OSError):
+            emit_json_diagnostic("error", str(exc))
         if exc.stream is not None:
             try:
                 with open(os.devnull, "wb") as sink:
                     os.dup2(sink.fileno(), exc.stream.fileno())
             except OSError:
                 os._exit(1)
+        raise SystemExit(1) from None
+    except KeyboardInterrupt:
+        if not json_output_enabled():
+            raise
+        crit_error("Aborted by user.")
         raise SystemExit(1) from None
 
 
@@ -236,6 +253,8 @@ def _run() -> None:
             command_help()
         sys.exit(0)
 
+    if hasattr(args, "json") and json_output_enabled():
+        args.json = True
     json_command = canonical if getattr(args, "json", False) else None
 
     def report_error(text: str) -> None:
@@ -308,7 +327,8 @@ def _run() -> None:
             report_error("Aborted by user.")
             msg()
             _flush_stdout()
-        sys.stderr.flush()
+        if sys.stderr is not None:
+            sys.stderr.flush()
         os._exit(1)
     except Exception as exc:
         report_error(f"unexpected error: {exc}")

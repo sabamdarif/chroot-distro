@@ -106,6 +106,7 @@ def test_forwarded_env_only_present_vars():
 def test_forwarded_linux_env_preserves_storage_and_runtime_settings(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     settings = {
+        "CD_JSON": "1",
         "CD_BUILD_CACHE_MAX": "1G",
         "CD_USER": "guest",
         "CD_WORKDIR": "/some dir",
@@ -114,6 +115,7 @@ def test_forwarded_linux_env_preserves_storage_and_runtime_settings(tmp_path, mo
     }
     with patch.dict(os.environ, {**settings, "XDG_DATA_HOME": "data", "XDG_CACHE_HOME": ""}, clear=True):
         assert _forwarded_env() == {**settings, "XDG_DATA_HOME": str(tmp_path / "data")}
+        assert _forwarded_env(termux=True)["CD_JSON"] == "1"
 
 
 def test_android_host_vars_survive_elevation():

@@ -368,3 +368,21 @@ def test_rawjson_keeps_real_child_writes_off_stdout(monkeypatch, capfd):
     stdout, stderr = capfd.readouterr()
     assert [json.loads(line)["kind"] for line in stdout.splitlines()] == ["step_started", "step_finished"]
     assert "one" in stderr and "two" in stderr
+
+
+def test_cd_json_preserves_guest_bytes_on_their_original_descriptors(monkeypatch, capfdbinary):
+    from chroot_distro.helpers.build_engine.events import BuildEvent, make_reporter
+
+    monkeypatch.setenv("CD_JSON", "1")
+    monkeypatch.setattr(run_step, "enter_chroot", lambda *args, **kwargs: None)
+    engine = SimpleNamespace(quiet=False, progress="auto")
+    child = ChrootConfig(
+        rootfs="/", command=[sys.executable, "-c", "import os; os.write(1, b'one\\xff'); os.write(2, b'two\\x00')"],
+    )
+    make_reporter(engine.progress, engine.quiet).emit(BuildEvent(kind="step_started"))
+    assert run_step._execute_step(child, dict(os.environ), quiet=True, output=run_step._step_output(engine)) == 0
+
+    stdout, stderr = capfdbinary.readouterr()
+    record, guest = stderr.split(b"\n", 1)
+    assert json.loads(record)["kind"] == "step_started"
+    assert stdout == b"one\xff" and guest == b"two\x00"

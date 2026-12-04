@@ -62,6 +62,7 @@ _FORWARDED_ENV_VARS = (
     "CD_WORKDIR",
     "CD_ENTRYPOINT",
     "CD_FORCE_NO_COLORS",
+    "CD_JSON",
     "CD_NO_BINFMT",
     "CD_NO_CAP_DROP",
     "CD_NO_NEW_PRIVS",
@@ -313,17 +314,21 @@ import os
 import sys
 
 cwd, settings, reset_home, *command = sys.argv[1:]
+settings = json.loads(settings)
 try:
     os.chdir(cwd)
     env = {key: value for key, value in os.environ.items() if not key.startswith(("PYTHON", "LD_"))}
-    env.update(json.loads(settings))
+    env.update(settings)
     if reset_home == "1":
         import pwd
 
         env["HOME"] = pwd.getpwnam("root").pw_dir
     os.execve(command[0], command, env)
 except (OSError, KeyError) as exc:
-    print(f"chroot-distro: root re-entry failed: {exc!a}", file=sys.stderr)
+    message = f"chroot-distro: root re-entry failed: {exc!a}"
+    if settings.get("CD_JSON") == "1":
+        message = json.dumps({"schema": 1, "level": "error", "message": message})
+    print(message, file=sys.stderr)
     sys.exit(1)
 """
 
