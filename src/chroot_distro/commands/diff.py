@@ -2,65 +2,49 @@
 # Copyright (C) 2025-2026 Md Arif
 """`chroot-distro diff`: what a container's rootfs holds that its image did not.
 
-The image side is reconstructed from a baseline recorded under the container
-directory, which `clear-cache` does not touch, so a diff keeps working after the
-layer tars are gone. The blobs are only read when no valid baseline exists yet,
-and a container whose layers *and* baseline are both missing is told so rather
-than shown a diff against nothing.
+The first comparison reconstructs the image from verified layers. The baseline
+is recorded under the container directory for reuse after `clear-cache`.
 
-`_EXCLUDED_TOP` drops the top-level directories that are mounts at login time and
-never image content, so the output is the user's own changes, as `docker diff`
-reads. A shared container lock pins the installed image while the command runs. The CLI
-also takes the cache activity lock before it starts.
+The shared container lock protects installed metadata while the CLI cache
+activity lock protects the blobs. The live walk skips pseudo-filesystem paths
+and mounts visible in the caller's mount namespace. The same exclusions apply
+to the cached image for this comparison only.
 
-Every failure raises a `ChrootDistroError` rather than exiting here, so `cli.main`
-turns it into both the stderr line and, under `--json`, the error document.
-Human output escapes paths from the guest. JSON preserves the original paths.
+Expected failures reach the CLI's human and JSON error paths. Human output
+escapes guest paths and JSON preserves them.
 """
 
 import contextlib
 import os
 
-from chroot_distro import dirfd
-from chroot_distro.exceptions import ChrootDistroError, ContainerNotFoundError
+from chroot_distro.exceptions import ChrootDistroError, ContainerNotFoundError, MountError
+from chroot_distro.helpers.diff_snapshot import excluded_path, snapshot_live
 from chroot_distro.helpers.docker import layer_cache_path
 from chroot_distro.helpers.docker.cache import CachedBlobError, _read_manifest_record
 from chroot_distro.helpers.docker.media import manifest_layers
 from chroot_distro.helpers.layer_diff import (
     cached_baseline_from_layers,
-    diff_against_baseline,
-    snapshot,
+    diff_snapshots,
 )
 from chroot_distro.locking import ContainerLock
 from chroot_distro.message import C, emit_json, msg, quote_path
 from chroot_distro.names import require_valid_name
-from chroot_distro.paths import container_is_installed, container_manifest, container_rootfs, open_container_dir
+from chroot_distro.paths import _container_state_at, container_manifest, container_rootfs, open_container_dir
 from chroot_distro.progress import loading_line
 
-# Top-level directories that are bind/pseudo mounts at login time and never
-# part of the image's own filesystem; excluding them keeps `diff` focused on
-# real user changes (matches the spirit of `docker diff`).
-_EXCLUDED_TOP = frozenset({"dev", "proc", "sys", "run", "tmp"})
 
-
-def _is_excluded(rel: str) -> bool:
-    top = rel.split("/", 1)[0]
-    return top in _EXCLUDED_TOP
-
-
-def _load_layer_digests(directory: int, name: str) -> tuple[list[str], dict[str, int | None]]:
+def _load_layer_digests(directory: int, name: str) -> tuple[list[str], dict[str, int | None]] | None:
     data = _read_manifest_record(directory, name)
     if not isinstance(data, dict) or "manifest" not in data:
         raise ValueError("Invalid image manifest record.")
     if data["manifest"] == {}:
-        return [], {}
+        return None
     layers, sizes = manifest_layers(data["manifest"], size_optional=True)
     return [layer["digest"] for layer in layers], sizes
 
 
 def _json_paths(paths: list[str]) -> list[str]:
-    """Absolute, sorted, exclusion-free paths, matching what the human rows show."""
-    return [f"/{p}" for p in sorted(paths) if not _is_excluded(p)]
+    return [f"/{path}" for path in paths]
 
 
 def command_diff(args) -> None:
@@ -72,42 +56,50 @@ def command_diff(args) -> None:
     manifest_path = container_manifest(container_name)
 
     with ContainerLock(container_name, exclusive=False, command="diff"), contextlib.ExitStack() as pins:
-        if not container_is_installed(container_name):
-            raise ContainerNotFoundError(f"container '{container_name}' is not installed.")
+        missing = ContainerNotFoundError(f"container '{container_name}' is not installed.")
         try:
             directory = open_container_dir(container_name)
             pins.callback(os.close, directory)
-            rootfs_fd = dirfd.opendir_at(directory, os.path.basename(rootfs))
-            pins.callback(os.close, rootfs_fd)
-            digests, sizes = _load_layer_digests(directory, os.path.basename(manifest_path))
-        except FileNotFoundError as exc:
+            if _container_state_at(directory, container_name) != "installed":
+                raise missing
+        except FileNotFoundError:
+            raise missing from None
+        except OSError as exc:
+            raise ChrootDistroError(f"cannot open container '{container_name}': {exc}") from exc
+
+        try:
+            image_layers = _load_layer_digests(directory, os.path.basename(manifest_path))
+        except FileNotFoundError:
+            image_layers = None
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise ChrootDistroError(f"failed to read manifest for '{container_name}': {exc}") from exc
+        if image_layers is None:
             raise ChrootDistroError(
                 f"container '{container_name}' has no image manifest. "
                 "Diff is available for containers installed from an OCI/Docker image."
-            ) from exc
-        except (OSError, ValueError, RuntimeError, RecursionError) as exc:
-            raise ChrootDistroError(f"failed to read manifest for '{container_name}': {exc}") from exc
-
-        if not digests:
-            raise ChrootDistroError(f"container '{container_name}' manifest lists no image layers.")
+            )
+        digests, sizes = image_layers
 
         try:
-            with loading_line("Reconstructing image baseline..."):
-                baseline = cached_baseline_from_layers(
-                    [layer_cache_path(digest) for digest in digests], digests, "diff_baseline.json",
-                    directory=directory, sizes=sizes,
-                )
+            baseline = cached_baseline_from_layers(
+                [layer_cache_path(digest) for digest in digests], digests, "diff_baseline.json",
+                directory=directory, sizes=sizes,
+            )
         except CachedBlobError as exc:
             raise ChrootDistroError(
                 f"cannot diff '{container_name}': {exc} The original image layers are needed "
                 "to reconstruct its baseline. Restore the original layers or reinstall to rebuild the cache."
             ) from exc
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, MountError) as exc:
             raise ChrootDistroError(f"cannot reconstruct the image baseline for '{container_name}': {exc}") from exc
-        with loading_line("Scanning container filesystem..."):
-            live = snapshot(rootfs, rootfs_fd=rootfs_fd)
+        try:
+            with loading_line("Scanning container filesystem..."):
+                live, mounts = snapshot_live(directory, os.path.basename(rootfs))
+        except (OSError, ValueError, MountError) as exc:
+            raise ChrootDistroError(f"cannot scan container '{container_name}': {exc}") from exc
 
-    added, modified, deleted = diff_against_baseline(baseline, live)
+    visible_baseline = {path: value for path, value in baseline.items() if not excluded_path(path, mounts)}
+    added, modified, deleted = diff_snapshots(visible_baseline, live)
 
     if getattr(args, "json", False):
         emit_json(
@@ -121,16 +113,9 @@ def command_diff(args) -> None:
         )
         return
 
-    rows: list[tuple[str, str, str]] = []
-    for path in modified:
-        if not _is_excluded(path):
-            rows.append(("C", C["YELLOW"], path))
-    for path in added:
-        if not _is_excluded(path):
-            rows.append(("A", C["GREEN"], path))
-    for path in deleted:
-        if not _is_excluded(path):
-            rows.append(("D", C["RED"], path))
+    rows = [("C", C["YELLOW"], path) for path in modified]
+    rows.extend(("A", C["GREEN"], path) for path in added)
+    rows.extend(("D", C["RED"], path) for path in deleted)
 
     if not rows:
         msg()

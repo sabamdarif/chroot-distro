@@ -1,139 +1,187 @@
-"""Tests for the diff image-baseline cache."""
+"""Verified layer reconstruction and reuse of the persisted image baseline."""
 
+import contextlib
+import hashlib
+import io
 import json
-from unittest.mock import patch
+import os
+import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
+import pytest
+
+if sys.version_info >= (3, 14):
+    import tarfile
+else:
+    from backports.zstd import tarfile
+
+from chroot_distro import dirfd
 from chroot_distro.helpers import layer_diff
+from chroot_distro.helpers.diff_snapshot import snapshot_tree
+from chroot_distro.helpers.docker.layers import apply_cached_layer
+
+pytestmark = pytest.mark.skipif(not os.path.exists("/proc/self/mountinfo"), reason="requires Linux mountinfo")
+
+CACHE = "diff_baseline.json"
 
 
-def test_cache_miss_builds_and_writes(tmp_path):
-    cache = tmp_path / "diff_baseline.json"
-    fake_baseline = {"usr/bin/foo": ("file", 10), "etc": ("dir",)}
-    digests = ["sha256:a", "sha256:b"]
-
-    with patch.object(layer_diff, "baseline_from_layers", return_value=fake_baseline) as m:
-        result = layer_diff.cached_baseline_from_layers(["/l/a", "/l/b"], digests, str(cache))
-
-    m.assert_called_once()
-    assert result == fake_baseline
-    on_disk = json.loads(cache.read_text())
-    assert on_disk["digests"] == digests
-    assert on_disk["version"] == layer_diff._BASELINE_CACHE_VERSION
+@pytest.fixture
+def directory(tmp_path):
+    fd = dirfd.opendir(str(tmp_path))
+    with contextlib.ExitStack() as stack:
+        stack.callback(os.close, fd)
+        yield fd
 
 
-def test_cache_hit_skips_rebuild(tmp_path):
-    cache = tmp_path / "diff_baseline.json"
-    digests = ["sha256:a"]
-    cache.write_text(
-        json.dumps(
-            {
-                "version": layer_diff._BASELINE_CACHE_VERSION,
-                "digests": digests,
-                "baseline": {"usr/bin/foo": ["file", 10], "etc": ["dir"]},
-            }
-        )
-    )
-
-    with patch.object(layer_diff, "baseline_from_layers") as m:
-        result = layer_diff.cached_baseline_from_layers(["/l/a"], digests, str(cache))
-
-    m.assert_not_called()
-    # Tuples restored from JSON lists
-    assert result == {"usr/bin/foo": ("file", 10), "etc": ("dir",)}
-
-
-def test_cache_digest_mismatch_rebuilds(tmp_path):
-    cache = tmp_path / "diff_baseline.json"
-    cache.write_text(
-        json.dumps(
-            {
-                "version": layer_diff._BASELINE_CACHE_VERSION,
-                "digests": ["sha256:old"],
-                "baseline": {"a": ["file", 1]},
-            }
-        )
-    )
-    rebuilt = {"b": ("file", 2)}
-
-    with patch.object(layer_diff, "baseline_from_layers", return_value=rebuilt) as m:
-        result = layer_diff.cached_baseline_from_layers(["/l/new"], ["sha256:new"], str(cache))
-
-    m.assert_called_once()
-    assert result == rebuilt
-    assert json.loads(cache.read_text())["digests"] == ["sha256:new"]
-
-
-def test_corrupt_cache_falls_back(tmp_path):
-    cache = tmp_path / "diff_baseline.json"
-    cache.write_text("{ not json")
-    rebuilt = {"x": ("file", 3)}
-
-    with patch.object(layer_diff, "baseline_from_layers", return_value=rebuilt) as m:
-        result = layer_diff.cached_baseline_from_layers(["/l/x"], ["sha256:x"], str(cache))
-
-    m.assert_called_once()
-    assert result == rebuilt
-
-
-def _image_layer(tmp_path, *, malformed=False):
-    import hashlib
-    import io
-    import sys
-
-    if sys.version_info >= (3, 14):
-        import tarfile
-    else:
-        from backports.zstd import tarfile
-
+def _layer(tmp_path, filename, entries, *, malformed=False):
     stream = io.BytesIO()
     with tarfile.open(fileobj=stream, mode="w") as archive:
-        entry = tarfile.TarInfo("etc/fixture")
-        entry.size = 3
-        archive.addfile(entry, io.BytesIO(b"new"))
+        for name, value in entries:
+            entry = tarfile.TarInfo(name)
+            entry.uid, entry.gid = os.geteuid(), os.getegid()
+            if isinstance(value, tuple):
+                entry.type, entry.linkname = value
+                archive.addfile(entry)
+            else:
+                entry.size = len(value)
+                archive.addfile(entry, io.BytesIO(value))
     data = stream.getvalue()
     if malformed:
         data = data[:1024] + b"X" * 512 + data[1536:]
-    path = tmp_path / "blob"
+    path = tmp_path / filename
     path.write_bytes(data)
     return path, "sha256:" + hashlib.sha256(data).hexdigest()
 
 
-def test_old_baseline_is_rebuilt_and_remains_available_without_the_layer(tmp_path):
-    layer, digest = _image_layer(tmp_path)
-    cache = tmp_path / "baseline.json"
-    cache.write_text(json.dumps({"version": 1, "digests": [digest], "baseline": {}}))
-
-    baseline = layer_diff.cached_baseline_from_layers([str(layer)], [digest], str(cache))
-    assert baseline == {"etc/fixture": ("file", 3)}
-    assert json.loads(cache.read_text())["version"] == 2
-    layer.unlink()
-    assert layer_diff.cached_baseline_from_layers([str(layer)], [digest], str(cache)) == baseline
+def _baseline(directory, *layers):
+    paths, digests = zip(*layers)
+    return layer_diff.cached_baseline_from_layers(
+        list(map(str, paths)), list(digests), CACHE, directory=directory,
+    )
 
 
-def test_unverified_and_incomplete_layers_do_not_produce_baselines(tmp_path):
-    import pytest
+def _write_cache(path, record):
+    path.write_text(json.dumps(record))
+    path.chmod(0o600)
 
-    layer, digest = _image_layer(tmp_path, malformed=True)
-    cache = tmp_path / "baseline.json"
-    with pytest.raises(RuntimeError, match="invalid tar header"):
-        layer_diff.cached_baseline_from_layers([str(layer)], [digest], str(cache))
-    assert not cache.exists()
 
-    layer.write_bytes(b"x" * layer.stat().st_size)
+def test_layer_baseline_matches_fresh_install(tmp_path, directory):
+    layers = [
+        _layer(tmp_path, "base", [("obsolete", b"old"), ("bin/tool", b"before")]),
+        _layer(tmp_path, "update", [
+            (".hidden", b"keep"),
+            ("etc/target", b"xyz"),
+            ("etc/alias", (tarfile.LNKTYPE, "etc/target")),
+            ("etc/link", (tarfile.SYMTYPE, "target")),
+            ("etc/remove", b"old"),
+            ("etc/replace/child", b"old"),
+            (".wh..wh..opq", b""),
+            (".wh..hidden", b""),
+        ]),
+        _layer(tmp_path, "last", [("etc/.wh.remove", b""), ("etc/replace", b"new")]),
+    ]
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    fresh_fd = dirfd.opendir(str(fresh))
+    try:
+        for path, digest in layers:
+            apply_cached_layer(str(path), digest, path.stat().st_size, fresh_fd)
+        expected = snapshot_tree(fresh_fd)
+    finally:
+        os.close(fresh_fd)
+
+    baseline = _baseline(directory, *layers)
+
+    assert set(baseline) == {".hidden", "etc", "etc/target", "etc/alias", "etc/link", "etc/replace"}
+    assert baseline["etc/alias"] == baseline["etc/target"]
+    assert baseline["etc/link"][:2] == ("symlink", "target")
+    assert baseline == expected
+
+
+@pytest.mark.parametrize("old_version", [1, 2])
+def test_old_baseline_is_rebuilt_and_reused_after_layer_cleanup(tmp_path, directory, old_version):
+    layer = _layer(tmp_path, "blob", [("etc/fixture", b"new")])
+    cache = tmp_path / CACHE
+    _write_cache(cache, {"version": old_version, "digests": [layer[1]], "baseline": {}})
+
+    baseline = _baseline(directory, layer)
+
+    assert baseline["etc/fixture"][:3] == ("file", 3, hashlib.sha256(b"new").hexdigest())
+    record = json.loads(cache.read_text())
+    assert record["version"] == 3
+    assert record["digests"] == [layer[1]]
+    layer[0].unlink()
+    assert _baseline(directory, layer) == baseline
+
+
+@pytest.mark.parametrize("bad_baseline", [
+    {"/etc/fixture": ["dir", 0o755, 0, 0]},
+    {"etc/../fixture": ["dir", 0o755, 0, 0]},
+    {"etc/fixture": ["dir", True, 0, 0]},
+    {"etc/fixture": ["file", 3, "bad hash", 0o644, 0, 0]},
+])
+def test_invalid_matching_cache_is_rebuilt(tmp_path, directory, bad_baseline):
+    layer = _layer(tmp_path, "blob", [("etc/fixture", b"new")])
+    cache = tmp_path / CACHE
+    _write_cache(cache, {"version": 3, "digests": [layer[1]], "baseline": bad_baseline})
+
+    assert _baseline(directory, layer)["etc/fixture"][0] == "file"
+
+
+def test_unverified_or_incomplete_layers_do_not_publish_a_baseline(tmp_path, directory):
+    good = _layer(tmp_path, "good", [("first/fixture", b"valid")])
+    bad = _layer(tmp_path, "bad", [("second/fixture", b"new")], malformed=True)
+    with pytest.raises(OSError, match="invalid tar header"):
+        _baseline(directory, good, bad)
+    assert not (tmp_path / CACHE).exists()
+    assert not list(tmp_path.glob(".cd-transfer-*"))
+
+    bad[0].write_bytes(b"x" * bad[0].stat().st_size)
     with pytest.raises(RuntimeError, match="digest mismatch"):
-        layer_diff.cached_baseline_from_layers([str(layer)], [digest], str(cache))
-    assert not cache.exists()
+        _baseline(directory, good, bad)
+    assert not (tmp_path / CACHE).exists()
+    assert not list(tmp_path.glob(".cd-transfer-*"))
 
 
-def test_planted_baseline_symlink_cannot_supply_or_receive_a_baseline(tmp_path):
-    layer, digest = _image_layer(tmp_path)
+@pytest.mark.parametrize("link", [os.symlink, os.link])
+def test_planted_baseline_link_cannot_supply_or_receive_a_baseline(tmp_path, directory, link):
+    layer = _layer(tmp_path, "blob", [("etc/fixture", b"new")])
     outside = tmp_path / "other.json"
-    outside.write_text(json.dumps({"version": 2, "digests": [digest], "baseline": {"fake": ["dir"]}}))
-    cache = tmp_path / "baseline.json"
-    cache.symlink_to(outside)
+    _write_cache(outside, {"version": 3, "digests": [layer[1]], "baseline": {"fake": ["dir", 0o755, 0, 0]}})
+    cache = tmp_path / CACHE
+    link(outside, cache)
 
-    result = layer_diff.cached_baseline_from_layers([str(layer)], [digest], str(cache))
+    assert "etc/fixture" in _baseline(directory, layer)
+    assert not cache.samefile(outside)
+    assert "fake" in json.loads(outside.read_text())["baseline"]
 
-    assert result == {"etc/fixture": ("file", 3)}
-    assert not cache.is_symlink()
-    assert "fake" in outside.read_text()
+
+def test_concurrent_misses_publish_a_complete_baseline(tmp_path, directory, monkeypatch):
+    layer = _layer(tmp_path, "blob", [("etc/fixture", b"new")])
+    build = layer_diff.baseline_from_layers
+    barrier = threading.Barrier(2, timeout=10)
+
+    def simultaneous_rebuild(*args, **kwargs):
+        barrier.wait()
+        return build(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(layer_diff, "baseline_from_layers", simultaneous_rebuild)
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(_baseline, directory, layer)
+            second = pool.submit(_baseline, directory, layer)
+            assert first.result() == second.result()
+
+    layer[0].unlink()
+    assert _baseline(directory, layer) == first.result()
+    assert not list(tmp_path.glob(".cd-transfer-*"))
+
+
+def test_oversized_baseline_is_not_published(tmp_path, directory, monkeypatch, capsys):
+    layer = _layer(tmp_path, "blob", [("etc/fixture", b"new")])
+    monkeypatch.setattr(layer_diff, "_BASELINE_CACHE_LIMIT", 16)
+
+    assert "etc/fixture" in _baseline(directory, layer)
+    assert not (tmp_path / CACHE).exists()
+    assert "Could not save the image baseline" in capsys.readouterr().err
