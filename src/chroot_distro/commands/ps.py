@@ -13,6 +13,7 @@ third form: one document on stdout, built from the registry records themselves
 rather than from the table cells, so uptime stays a number of seconds and
 `detached` stays a boolean instead of the `*` the table appends.
 The table escapes controls before measuring and truncating cells.
+With `CD_JSON=1`, the quiet result is a JSON array of PIDs inside the envelope.
 """
 
 from __future__ import annotations
@@ -41,14 +42,14 @@ def command_ps(args) -> None:
     # Fallback: scan /proc/*/root for container processes not in the registry.
     # Group by container so the table shows one row per container, not per PID.
     untracked_rows: list[tuple[str, str, str, str, str, str]] = []
-    all_untracked_pids: list[str] = []  # flat list for --quiet mode
+    all_untracked_pids: list[int] = []  # flat list for --quiet mode
     untracked_by_container: dict[str, list[int]] = {}  # kept for --json
     for cname, pids in containers_with_active_pids().items():
         if cname in tracked_containers:
             continue
         orphan_pids = [pid for pid in pids if pid not in tracked_pids or not matches_process(pid, tracked_pids[pid])]
         if orphan_pids:
-            all_untracked_pids.extend(str(p) for p in orphan_pids)
+            all_untracked_pids.extend(orphan_pids)
             untracked_by_container[cname] = orphan_pids
             count = len(orphan_pids)
             pid_label = str(orphan_pids[0]) if count == 1 else f"{orphan_pids[0]}+{count - 1}"
@@ -64,12 +65,14 @@ def command_ps(args) -> None:
             )
 
     if quiet:
-        if sessions or all_untracked_pids:
+        if getattr(args, "json", False):
+            emit_json("ps", {"pids": [sess["pid"] for sess in sessions] + all_untracked_pids})
+        elif sessions or all_untracked_pids:
             with stdout_output() as stream:
                 for sess in sessions:
                     print(sess.get("pid", ""), file=stream)
-                for pid_str in all_untracked_pids:
-                    print(pid_str, file=stream)
+                for pid in all_untracked_pids:
+                    print(pid, file=stream)
         return
 
     if getattr(args, "json", False):

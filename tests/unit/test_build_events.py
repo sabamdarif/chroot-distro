@@ -396,6 +396,18 @@ def test_auto_is_tty_on_terminal():
         assert isinstance(make_reporter("auto", quiet=False), TTYReporter)
 
 
+@pytest.mark.parametrize("progress", ["auto", "plain", "tty", "rawjson"])
+def test_cd_json_build_event_streams(progress, monkeypatch, capsys):
+    monkeypatch.setenv("CD_JSON", "1")
+    make_reporter(progress, quiet=False).emit(_ev("log_line", text="one\ntwo"))
+
+    out, err = capsys.readouterr()
+    stream, other = (out, err) if progress == "rawjson" else (err, out)
+    assert other == ""
+    assert stream.count("\n") == 1
+    assert json.loads(stream)["text"] == "one\ntwo"
+
+
 def test_engine_quiet_defaults_to_null_reporter(tmp_path):
     engine = BuildEngine(
         build_dir=str(tmp_path),

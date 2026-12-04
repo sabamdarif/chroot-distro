@@ -10,11 +10,11 @@ password prompt or a full-screen UI, and a progress bar drawn over one loses the
 prompt. `termios` is imported behind a guard because the test suite runs where
 there is none.
 
-`emit_json` is the one exception to the stderr rule, since a `--json` document is
-the command's own output rather than a line about it. It writes to stdout and
-skips the TTY gate for the same reason: a caller parsing the document never sees
-the prompt the gate protects. Both envelopes it builds carry `JSON_SCHEMA_VERSION`,
-so every document a consumer can receive says which schema it speaks.
+`emit_json` writes the command's result or error document to stdout without the
+TTY gate. Each document carries `JSON_SCHEMA_VERSION`.
+
+`CD_JSON=1` also encodes CLI diagnostics as JSON lines on stderr. Callers keep
+using their original descriptors for guest and archive streams.
 
 Colours are resolved once at import (`C`) using a TTY check and `CD_FORCE_NO_COLORS`.
 `log_info` goes silent under quiet mode. Warnings and errors stay visible and
@@ -95,8 +95,13 @@ _COLORS = {
 _EMPTY = dict.fromkeys(_COLORS, "")
 
 
+def json_output_enabled() -> bool:
+    """Return whether CLI output should use JSON."""
+    return os.environ.get("CD_JSON") == "1"
+
+
 def _init_colors() -> dict:
-    if sys.stderr.isatty() and not os.environ.get("CD_FORCE_NO_COLORS"):
+    if sys.stderr and sys.stderr.isatty() and not (json_output_enabled() or os.environ.get("CD_FORCE_NO_COLORS")):
         return _COLORS
     return _EMPTY
 
@@ -173,6 +178,10 @@ def print_version() -> None:
     """Write the version without loading package metadata before it is needed."""
     from chroot_distro.constants import PROGRAM_NAME, PROGRAM_VERSION
 
+    if json_output_enabled():
+        emit_json("version", {"program": PROGRAM_NAME, "version": PROGRAM_VERSION})
+        return
+
     with stdout_output() as stream:
         print(f"{PROGRAM_NAME} {PROGRAM_VERSION}", file=stream)
 
@@ -205,8 +214,54 @@ def report_cli_error(text: str, json_command: str | None = None) -> None:
         crit_error(text)
 
 
+def format_json_diagnostic(level: str, message: str) -> str:
+    """Encode one stderr record without its line ending."""
+    return json.dumps({"schema": JSON_SCHEMA_VERSION, "level": level, "message": message})
+
+
+def emit_json_diagnostic(level: str, text: str) -> bool:
+    """Handle a diagnostic in JSON mode and tell the caller whether to render text."""
+    if not json_output_enabled():
+        return False
+    if sys.stderr is not None and tty_safe_for_writes():
+        sys.stderr.write(format_json_diagnostic(level, text) + "\n")
+        sys.stderr.flush()
+    return True
+
+
+@contextmanager
+def json_logging() -> Iterator[None]:
+    """Route package warnings from the standard logging module through JSON output."""
+    if not json_output_enabled() or sys.stderr is None:
+        yield
+        return
+
+    import logging
+
+    class _JsonFormatter(logging.Formatter):
+        def format(self, record: logging.LogRecord) -> str:
+            return format_json_diagnostic(record.levelname.lower(), record.getMessage())
+
+    logger = logging.getLogger("chroot_distro")
+    handler = logging.StreamHandler()
+    handler.setFormatter(_JsonFormatter())
+    handler.addFilter(lambda _record: tty_safe_for_writes())
+    propagate = logger.propagate
+    logger.addHandler(handler)
+    logger.propagate = False
+    try:
+        yield
+    finally:
+        logger.propagate = propagate
+        logger.removeHandler(handler)
+
+
 def msg(*args):
     """Print *args* to stderr after clearing any partial progress line."""
+    if json_output_enabled():
+        if args:
+            emit_json_diagnostic("text", " ".join(map(str, args)))
+        return
     if not tty_safe_for_writes():
         return
     if sys.stderr.isatty():
@@ -217,24 +272,27 @@ def msg(*args):
 
 def log_info(text: str) -> None:
     """Emit a `[*] text` info line. No-op under --quiet."""
-    if _quiet:
+    if _quiet or emit_json_diagnostic("info", text):
         return
     msg(f"{C['BLUE']}[{C['GREEN']}*{C['BLUE']}] {C['CYAN']}{text}{C['RST']}")
 
 
 def log_error(text: str) -> None:
     """Emit a `[!] text` error line. Always shown, even under --quiet."""
-    msg(f"{C['BLUE']}[{C['RED']}!{C['BLUE']}] {C['CYAN']}{escape_controls(text)}{C['RST']}")
+    if not emit_json_diagnostic("error", text):
+        msg(f"{C['BLUE']}[{C['RED']}!{C['BLUE']}] {C['CYAN']}{escape_controls(text)}{C['RST']}")
 
 
 def warn(text: str) -> None:
     """Emit a 'Warning: text' line in yellow."""
-    msg(f"{C['BYELLOW']}Warning: {C['YELLOW']}{escape_controls(text)}{C['RST']}")
+    if not emit_json_diagnostic("warning", text):
+        msg(f"{C['BYELLOW']}Warning: {C['YELLOW']}{escape_controls(text)}{C['RST']}")
 
 
 def crit_error(text: str) -> None:
     """Emit an 'Error: text' line in red."""
-    msg(f"{C['BRED']}Error: {C['RED']}{escape_controls(text)}{C['RST']}")
+    if not emit_json_diagnostic("error", text):
+        msg(f"{C['BRED']}Error: {C['RED']}{escape_controls(text)}{C['RST']}")
 
 
 _CONTROL_ESCAPES = {

@@ -28,6 +28,7 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass
 
+from chroot_distro.message import emit_json_diagnostic
 from chroot_distro.syscalls._constants import (
     CLONE_NEWCGROUP,
     CLONE_NEWIPC,
@@ -173,11 +174,14 @@ def emit_isolation_warnings(
 
     lines = format_isolation_warnings(missing_recommended, enhancements)
     if lines:
-        sys.stderr.write("\n".join(lines) + "\n")
-    if not userns_mounts_ok:
+        text = "\n".join(lines)
+        if not emit_json_diagnostic("text", text):
+            sys.stderr.write(text + "\n")
+    if not userns_mounts_ok and not emit_json_diagnostic("warning", USERNS_MOUNTS_REJECTED_WARNING):
         sys.stderr.write(USERNS_MOUNTS_REJECTED_WARNING + "\n")
     summary = format_isolation_summary(supported)
-    sys.stderr.write(summary + "\n")
+    if not emit_json_diagnostic("info", summary):
+        sys.stderr.write(summary + "\n")
 
 
 USERNS_MOUNTS_REJECTED_WARNING = (

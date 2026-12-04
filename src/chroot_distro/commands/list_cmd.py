@@ -18,6 +18,7 @@ field cannot drift. Older manifests may store a download URL as their image
 reference. Both outputs describe those as URL archives. `--json` carries the
 detail `-v` prints. The human output escapes controls in names and metadata
 at display time.
+With `CD_JSON=1`, quiet mode puts the names in a JSON document.
 """
 
 import errno
@@ -225,7 +226,9 @@ def command_list(args) -> None:
     entries, incomplete = _iter_container_names()
 
     if quiet:
-        if entries:
+        if json_mode:
+            emit_json("list", {"names": entries})
+        elif entries:
             with stdout_output() as stream:
                 for name in entries:
                     print(name, file=stream)

@@ -6,6 +6,7 @@ Every drawing function starts by asking `progress_active` (not quiet) and
 `message.tty_safe_for_writes`, and returns having written nothing when either
 says no. A running spinner checks again before each frame. Labels, units and
 status text are escaped before they reach the terminal.
+JSON mode uses whole progress records on stderr and skips terminal redraws.
 
 A TTY gets the `[####----] NN%` line, redrawn in place. Anything else gets
 throttled whole lines instead, every 10% or every 10 MiB, because a redirected
@@ -29,7 +30,14 @@ import time
 import typing
 from collections import deque
 
-from chroot_distro.message import C, escape_controls, is_quiet, tty_safe_for_writes
+from chroot_distro.message import (
+    C,
+    emit_json_diagnostic,
+    escape_controls,
+    is_quiet,
+    json_output_enabled,
+    tty_safe_for_writes,
+)
 
 REDRAW_THRESHOLD_BYTES = 262144
 
@@ -85,7 +93,17 @@ _last_non_tty_bytes: dict[tuple[str, str], int] = {}
 
 def progress_active() -> bool:
     """Return True when progress output should be written to stderr."""
-    return not is_quiet()
+    return sys.stderr is not None and not is_quiet()
+
+
+def _tty_progress() -> bool:
+    return not json_output_enabled() and sys.stderr.isatty()
+
+
+def _write_progress(line: str) -> None:
+    if not emit_json_diagnostic("progress", line.removesuffix("\n")):
+        sys.stderr.write(line)
+        sys.stderr.flush()
 
 
 def draw_bytes_bar(
@@ -102,15 +120,14 @@ def draw_bytes_bar(
     pfx = f"{C['BLUE']}[{C['GREEN']}*{C['BLUE']}] {C['CYAN']}"
     head = f"{escape_controls(label)}: " if label else ""
     speed_str = f"  {_fmt_speed(speed)}" if speed > 0 else ""
-    if sys.stderr.isatty():
+    if _tty_progress():
         if total:
             pct = min(done * 100 // total, 100)
             bar = "#" * (pct // 5) + "-" * (20 - pct // 5)
             line = f"\r{pfx}{head}[{bar}] {pct:3d}%  {fmt_size(done)} / {fmt_size(total)}{speed_str}\033[K{C['RST']}"
         else:
             line = f"\r{pfx}{head}{fmt_size(done)} {escape_controls(noun)}...{speed_str}\033[K{C['RST']}"
-        sys.stderr.write(line)
-        sys.stderr.flush()
+        _write_progress(line)
     else:
         key = (label, noun)
         action = escape_controls(noun.capitalize())
@@ -120,8 +137,7 @@ def draw_bytes_bar(
             if last_pct is None or done == 0 or done == total or (pct - last_pct) >= 10:
                 _last_non_tty_pct[key] = pct
                 line = f"{pfx}{head}{action} {fmt_size(done)} / {fmt_size(total)}{C['RST']}\n"
-                sys.stderr.write(line)
-                sys.stderr.flush()
+                _write_progress(line)
             if done == total:
                 _last_non_tty_pct.pop(key, None)
         else:
@@ -129,8 +145,7 @@ def draw_bytes_bar(
             if last_bytes is None or done == 0 or (done - last_bytes) >= 10485760:
                 _last_non_tty_bytes[key] = done
                 line = f"{pfx}{head}{action} {fmt_size(done)}{C['RST']}\n"
-                sys.stderr.write(line)
-                sys.stderr.flush()
+                _write_progress(line)
 
 
 def draw_count_bar(
@@ -146,12 +161,11 @@ def draw_count_bar(
     pfx = f"{C['BLUE']}[{C['GREEN']}*{C['BLUE']}] {C['CYAN']}"
     head = f"{escape_controls(label)}: " if label else ""
     shown_unit = escape_controls(unit)
-    if sys.stderr.isatty():
+    if _tty_progress():
         pct = (done * 100 // total) if total else 100
         bar = "#" * (pct // 5) + "-" * (20 - pct // 5)
         line = f"\r{pfx}{head}[{bar}] {pct:3d}%  {done} / {total} {shown_unit}\033[K{C['RST']}"
-        sys.stderr.write(line)
-        sys.stderr.flush()
+        _write_progress(line)
     else:
         key = (label, unit)
         pct = (done * 100 // total) if total else 100
@@ -159,8 +173,7 @@ def draw_count_bar(
         if last_pct is None or done == 0 or done == total or (pct - last_pct) >= 10:
             _last_non_tty_pct[key] = pct
             line = f"{pfx}{head}Processed {done} / {total} {shown_unit}{C['RST']}\n"
-            sys.stderr.write(line)
-            sys.stderr.flush()
+            _write_progress(line)
         if done == total:
             _last_non_tty_pct.pop(key, None)
 
@@ -169,7 +182,7 @@ def clear_bar() -> None:
     """Erase the current progress line. No-op when output is inactive."""
     if not progress_active() or not tty_safe_for_writes():
         return
-    if sys.stderr.isatty():
+    if _tty_progress():
         sys.stderr.write("\r\033[K")
         sys.stderr.flush()
 
@@ -193,17 +206,15 @@ def loading_line(
 
     pfx = f"{C['BLUE']}[{C['GREEN']}*{C['BLUE']}] {C['CYAN']}"
 
-    if not sys.stderr.isatty():
-        sys.stderr.write(f"{pfx}{escape_controls(initial)}{C['RST']}\n")
-        sys.stderr.flush()
+    if not _tty_progress():
+        _write_progress(f"{pfx}{escape_controls(initial)}{C['RST']}\n")
 
         last_text = initial
 
         def _update_non_tty(text: str) -> None:
             nonlocal last_text
             if text != last_text:
-                sys.stderr.write(f"{pfx}{escape_controls(text)}{C['RST']}\n")
-                sys.stderr.flush()
+                _write_progress(f"{pfx}{escape_controls(text)}{C['RST']}\n")
                 last_text = text
 
         yield _update_non_tty

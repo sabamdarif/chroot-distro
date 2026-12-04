@@ -29,7 +29,7 @@ from collections.abc import Iterable
 from typing import Any, NoReturn, TypeVar, cast, overload
 
 from chroot_distro.constants import PROGRAM_NAME
-from chroot_distro.message import msg, print_version, report_cli_error
+from chroot_distro.message import json_output_enabled, msg, print_version, report_cli_error
 
 _NamespaceT = TypeVar("_NamespaceT")
 
@@ -83,8 +83,9 @@ class _CdArgumentParser(argparse.ArgumentParser):
         split_guest = self._cd_command in ("login", "run") and sep_idx < len(argv)
         before_separator = argv[:sep_idx]
         previous_json = self._json_requested
-        self._json_requested = self.get_default("json") is not None and any(
-            token.partition("=")[0] in ("--j", "--js", "--jso", "--json") for token in before_separator
+        self._json_requested = self.get_default("json") is not None and (
+            json_output_enabled()
+            or any(token.partition("=")[0] in ("--j", "--js", "--jso", "--json") for token in before_separator)
         )
         host_args = before_separator if split_guest else argv
         # Python 3.10 removes a literal `--` from each positional action's slice.

@@ -89,11 +89,11 @@ def backup_cli(tmp_path):
     env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")}
     env.pop("PYTHONUNBUFFERED", None)
 
-    def run(*args, unbuffered=False, **kwargs):
+    def run(*args, unbuffered=False, json_output=False, **kwargs):
         flags = ["-u"] if unbuffered else []
         return subprocess.run(
             [sys.executable, *flags, "-c", _BACKUP_CLI, str(tmp_path), "backup", "testcont", *args],
-            env=env,
+            env={**env, "CD_JSON": "1"} if json_output else env,
             stderr=subprocess.PIPE,
             timeout=10,
             **kwargs,
@@ -136,11 +136,15 @@ def test_backup_absent_stdout(backup_cli, tmp_path):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Requires POSIX CLI signals")
-def test_backup_stdout_gzip(backup_cli):
+@pytest.mark.parametrize("json_output", [False, True])
+def test_backup_stdout_gzip(backup_cli, json_output):
     _, run = backup_cli
-    result = run("-c", "gzip", stdout=subprocess.PIPE)
+    result = run("-c", "gzip", stdout=subprocess.PIPE, json_output=json_output)
     assert result.returncode == 0, result.stderr
     assert b"Finished backing up" in result.stderr
+    if json_output:
+        diagnostics = [json.loads(line) for line in result.stderr.splitlines()]
+        assert any(entry["level"] == "progress" for entry in diagnostics)
     with tarfile.open(fileobj=io.BytesIO(gzip.decompress(result.stdout))) as tf:
         assert tf.extractfile("testcont/rootfs/hello").read() == b"hi"
 
