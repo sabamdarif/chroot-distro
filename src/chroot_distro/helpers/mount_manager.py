@@ -515,11 +515,14 @@ def _has_exec_marker(marker: str) -> bool:
     return True
 
 
-def _rootfs_mount(rootfs: str, *, require_self_bind: bool = False) -> MountInfo | None:
-    try:
-        mounts = read_mountinfo()
-    except OSError as exc:
-        raise MountError(f"Cannot read mount table for {rootfs}: {exc}") from exc
+def _rootfs_mount(
+    rootfs: str, *, require_self_bind: bool = False, mounts: dict[int, MountInfo] | None = None,
+) -> MountInfo | None:
+    if mounts is None:
+        try:
+            mounts = read_mountinfo()
+        except OSError as exc:
+            raise MountError(f"Cannot read mount table for {rootfs}: {exc}") from exc
     exact = [entry for entry in mounts.values() if entry.target == rootfs]
     if not exact:
         return None

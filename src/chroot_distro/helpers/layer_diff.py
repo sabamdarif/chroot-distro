@@ -1,15 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2025-2026 Md Arif
-"""Decide what a build step changed, and pack the change into an OCI layer.
+"""Fingerprint build changes, pack OCI layers and cache verified image baselines.
 
-Two ways of asking what changed, and they are not interchangeable. `snapshot` walks a
-live rootfs and fingerprints a file as (size, mtime_ns, mode, crc32), where the CRC is
-only ever a tie-breaker: tuple equality short-circuits on size and mtime, so the hash is
-read for the cases those miss, a `touch -r` and a sub-second double write.
-`baseline_from_layers` instead replays cached layer tars, and a tar preserves nothing
-finer than a size and a symlink target, which is why `diff_against_baseline` compares
-conservatively. Handing a replayed baseline to `diff_snapshots` would report the whole
-image as modified.
+`snapshot` fingerprints build files by size, mtime, mode, CRC32 and ownership.
+The diff command uses the same comparison with its own content and metadata
+fingerprints, taken from the live rootfs and an image rebuilt by the installer.
 
 A deletion leaves no file to pack, so it becomes an OCI whiteout: `.wh.<name>` for one
 entry, `.wh..wh..opq` for a directory that survived with its contents gone. The replay
@@ -59,10 +54,11 @@ else:
 
 from chroot_distro import dirfd
 from chroot_distro.atomic import atomic_write
-from chroot_distro.helpers.docker.cache import verified_blob
-from chroot_distro.helpers.tar_stream import open_tar
+from chroot_distro.helpers.diff_snapshot import Fingerprint, Snapshot, snapshot_tree
+from chroot_distro.helpers.docker.layers import apply_cached_layer
+from chroot_distro.helpers.mount_manager import rootfs_mount_check
+from chroot_distro.message import log_info, warn
 from chroot_distro.progress import (
-    ByteCounter,
     clear_bar,
     draw_bytes_bar,
     progress_active,
@@ -345,59 +341,26 @@ def snapshot(
 
 
 def baseline_from_layers(
-    layer_paths: list[str], digests: list[str], sizes: dict[str, int | None],
-) -> dict[str, tuple[typing.Any, ...]]:
-    """Reconstruct the image's path set by replaying cached layer tars.
-
-    Reads each gzipped/zstd layer tar in order (oldest first) and applies its
-    members and OCI whiteouts (``.wh.<name>`` deletes one entry,
-    ``.wh..wh..opq`` clears a directory's contents) to build the set of paths
-    the image shipped. Returns ``{rel_path: fingerprint}`` matching the tuple
-    shapes produced by :func:`snapshot`, but with a coarse fingerprint:
-
-        ("dir",)
-        ("symlink", target)
-        ("file", size)
-
-    Only fields that survive tar round-tripping are recorded, so callers should
-    compare conservatively (e.g. flag a file modified only when its size
-    differs) to avoid false positives on mtime/crc that tars do not preserve.
-    """
-    state: dict[str, tuple[typing.Any, ...]] = {}
-    for path, digest in zip(layer_paths, digests, strict=True):
+    layer_paths: list[str], digests: list[str], sizes: dict[str, int | None], *, directory: int,
+) -> Snapshot:
+    """Apply verified layers as install does, in scratch on the container filesystem."""
+    with dirfd.scratch_dir_at(directory) as (_, root_fd):
+        st = os.fstat(root_fd)
+        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) & ~stat.S_ISGID != 0o700:
+            raise OSError(errno.EPERM, "image baseline scratch directory is not private")
+        rootfs_mount_check(root_fd)
         try:
-            with verified_blob(path, digest, sizes.get(digest)) as layer, open_tar(ByteCounter(layer)) as tf:
-                for member in tf:
-                    name = member.name.lstrip("./")
-                    if not name:
-                        continue
-                    base = os.path.basename(name)
-                    parent = os.path.dirname(name)
-                    if base == ".wh..wh..opq":
-                        prefix = (parent + "/") if parent else ""
-                        for key in [k for k in state if parent and (k == parent or k.startswith(prefix))]:
-                            if key != parent:
-                                state.pop(key, None)
-                        continue
-                    if base.startswith(".wh."):
-                        target = base[len(".wh.") :]
-                        deleted = (parent + "/" + target) if parent else target
-                        prefix = deleted + "/"
-                        for key in [k for k in state if k == deleted or k.startswith(prefix)]:
-                            state.pop(key, None)
-                        continue
-                    if member.isdir():
-                        state[name] = ("dir",)
-                    elif member.issym() or member.islnk():
-                        state[name] = ("symlink", member.linkname)
-                    elif member.isreg():
-                        state[name] = ("file", member.size)
-        except (tarfile.TarError, EOFError, OSError) as exc:
-            raise RuntimeError(f"Cannot read image layer {digest}: {exc}") from exc
-    return state
+            for path, digest in zip(layer_paths, digests, strict=True):
+                apply_cached_layer(path, digest, sizes.get(digest), root_fd)
+            return snapshot_tree(root_fd)
+        finally:
+            check_mount = rootfs_mount_check(root_fd)
+            for child in dirfd.listdir_at(root_fd):
+                dirfd.rmtree_at(root_fd, child, force=True, check_mount=check_mount)
 
 
-_BASELINE_CACHE_VERSION = 2
+_BASELINE_CACHE_VERSION = 3
+_BASELINE_CACHE_LIMIT = 128 * 1024 * 1024
 
 
 def cached_baseline_from_layers(
@@ -405,93 +368,85 @@ def cached_baseline_from_layers(
     digests: list[str],
     cache_path: str,
     *,
-    directory: int | None = None,
+    directory: int,
     sizes: dict[str, int | None] | None = None,
-) -> dict[str, tuple[typing.Any, ...]]:
+) -> Snapshot:
     """Use a matching baseline or verify all layers before recording one."""
-    with contextlib.ExitStack() as stack:
-        if directory is None:
-            with contextlib.suppress(OSError):
-                directory = dirfd.opendir(os.path.dirname(cache_path) or ".")
-                stack.callback(os.close, directory)
-        name = os.path.basename(cache_path)
-        if directory is not None:
-            cached = _read_baseline_cache(directory, name, digests)
-            if cached is not None:
-                return cached
+    cached = _read_baseline_cache(directory, cache_path, digests)
+    if cached is not None:
+        return cached
+    log_info("Reconstructing image baseline...")
+    baseline = baseline_from_layers(layer_paths, digests, sizes or {}, directory=directory)
+    try:
+        with atomic_write(cache_path, dir_fd=directory) as out:
+            json.dump({"version": _BASELINE_CACHE_VERSION, "digests": digests, "baseline": baseline}, out)
+            if out.tell() > _BASELINE_CACHE_LIMIT:
+                raise OSError(errno.EFBIG, "image baseline exceeds the cache size limit")
+    except OSError as exc:
+        if exc.errno != errno.ESTALE or _read_baseline_cache(directory, cache_path, digests) != baseline:
+            warn(f"Could not save the image baseline for reuse: {exc.strerror or exc}")
+    return baseline
 
-        baseline = baseline_from_layers(layer_paths, digests, sizes or {})
-        if directory is not None:
-            with contextlib.suppress(OSError), atomic_write(name, dir_fd=directory) as out:
-                json.dump({"version": _BASELINE_CACHE_VERSION, "digests": digests, "baseline": baseline}, out)
-        return baseline
+
+def _decode_fingerprint(value: object) -> Fingerprint | None:
+    if not isinstance(value, list):
+        return None
+    match value:
+        case ["dir", mode, uid, gid] if type(mode) is int and 0 <= mode <= 0o7777:
+            fingerprint: Fingerprint = ("dir", mode, uid, gid)
+        case ["symlink", str() as target, uid, gid] if target and "\0" not in target:
+            fingerprint = ("symlink", target, uid, gid)
+        case ["file", size, str() as digest, mode, uid, gid] if (
+            type(size) is int and size >= 0 and type(mode) is int and 0 <= mode <= 0o7777
+            and len(digest) == 64 and all(char in "0123456789abcdef" for char in digest)
+        ):
+            fingerprint = ("file", size, digest, mode, uid, gid)
+        case _:
+            return None
+    if type(uid) is not int or type(gid) is not int or not (0 <= uid < 0xFFFFFFFF and 0 <= gid < 0xFFFFFFFF):
+        return None
+    return fingerprint
 
 
 def _read_baseline_cache(
     directory: int, name: str, digests: list[str]
-) -> dict[str, tuple[typing.Any, ...]] | None:
+) -> Snapshot | None:
     try:
-        fd, _ = dirfd.open_regular_at(directory, name, os.O_RDONLY)
+        fd, st = dirfd.open_regular_at(directory, name, os.O_RDONLY)
         with os.fdopen(fd, "rb") as stream:
-            data = json.load(stream)
+            if (
+                st.st_uid != os.geteuid()
+                or st.st_nlink != 1
+                or stat.S_IMODE(st.st_mode) != 0o600
+                or st.st_size > _BASELINE_CACHE_LIMIT
+            ):
+                return None
+            raw = stream.read(st.st_size + 1)
+            if len(raw) != st.st_size or dirfd.source_version(os.fstat(fd)) != dirfd.source_version(st):
+                return None
+        data = json.loads(raw)
     except (OSError, ValueError, RecursionError):
         return None
     if (
         not isinstance(data, dict)
+        or type(data.get("version")) is not int
         or data.get("version") != _BASELINE_CACHE_VERSION
         or data.get("digests") != digests
         or not isinstance(data.get("baseline"), dict)
     ):
         return None
 
-    result: dict[str, tuple[typing.Any, ...]] = {}
+    result: Snapshot = {}
     for path, fingerprint in data["baseline"].items():
-        if not isinstance(fingerprint, list):
+        decoded = _decode_fingerprint(fingerprint)
+        if decoded is None or "\0" in path or any(part in ("", ".", "..") for part in path.split("/")):
             return None
-        match fingerprint:
-            case ["dir"]:
-                pass
-            case ["symlink", str()]:
-                pass
-            case ["file", size] if type(size) is int and size >= 0:
-                pass
-            case _:
-                return None
-        result[path] = tuple(fingerprint)
+        result[path] = decoded
     return result
 
 
-def diff_against_baseline(
-    baseline: dict[str, tuple[typing.Any, ...]], live: dict[str, tuple[typing.Any, ...]]
-) -> tuple[list[str], list[str], list[str]]:
-    """Compare a coarse layer *baseline* against a live rootfs snapshot.
-
-    Returns (added, modified, deleted) sorted rel-path lists. A path is
-    "modified" only when a comparable field actually differs (regular-file size
-    or symlink target); mtime/crc are ignored because the baseline derived from
-    tar members cannot preserve them.
-    """
-    added: list[str] = []
-    modified: list[str] = []
-    for path, live_fp in live.items():
-        base_fp = baseline.get(path)
-        if base_fp is None:
-            added.append(path)
-            continue
-        live_kind = live_fp[0]
-        base_kind = base_fp[0]
-        if (
-            live_kind != base_kind
-            or (live_kind == "file" and live_fp[1] != base_fp[1])
-            or (live_kind == "symlink" and live_fp[1] != base_fp[1])
-        ):
-            modified.append(path)
-    deleted = [k for k in baseline if k not in live]
-    return sorted(added), sorted(modified), sorted(deleted)
-
-
 def diff_snapshots(
-    before: dict[str, tuple[typing.Any, ...]], after: dict[str, tuple[typing.Any, ...]]
+    before: typing.Mapping[str, tuple[typing.Any, ...]], after: typing.Mapping[str, tuple[typing.Any, ...]]
 ) -> tuple[list[str], list[str], list[str]]:
     """Return (added, modified, deleted), each a sorted list of rel paths."""
     added = []

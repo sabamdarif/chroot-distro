@@ -549,7 +549,11 @@ gpg -d ubuntu.tar.gpg | chroot-distro restore
 chroot-distro diff [OPTIONS] CONTAINER
 ```
 
-Show what changed inside a container compared to its original image, like `docker diff`. `A` means added, `C` changed, `D` deleted. The first successful `diff` needs the original layers in the cache and records a baseline for later comparisons. Baselines made by older versions are rebuilt once from the original layers.
+Show what changed inside a container compared to its original image, like `docker diff`. `A` means added, `C` changed, `D` deleted. The comparison checks regular file contents, file and directory permissions, ownership and symlink targets. It ignores timestamps, extended attributes and special files. Files written during install or login can appear as differences.
+
+The first comparison needs the original layers in the cache and temporary space on the container filesystem to rebuild the image. A saved baseline still works after `clear-cache`. Baselines made by older versions need a one-time rebuild from the original layers.
+
+`diff` skips `/dev`, `/proc`, `/sys`, `/run`, `/tmp` and any other mounts visible in its mount namespace. It reads a live filesystem one entry at a time. Stop guest processes before comparing if you need a stable result.
 The text output escapes backslashes and nonprintable characters in paths. The JSON document preserves the original paths.
 
 | Option   | Description                                                                                                           |

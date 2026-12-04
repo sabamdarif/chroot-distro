@@ -903,9 +903,9 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
             "  C  a file or directory was changed\n"
             "  D  a file or directory was deleted"
             "\n\n"
-            "Pseudo-filesystem mount points (/dev, /proc, /sys, /run, /tmp) "
-            "are excluded. The first comparison needs the image layers "
-            "in the cache and records a baseline for later comparisons."
+            "Skips /dev, /proc, /sys, /run, /tmp and other mounts visible "
+            "to this command. The first comparison rebuilds the original image "
+            "from cached layers and records a baseline for later comparisons."
         ),
         "options": [
             ("-h, --help", "Show this help."),
