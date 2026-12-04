@@ -6,11 +6,10 @@ Ported from the NVIDIA integration in distrobox's `distrobox-init`
 (https://github.com/89luca89/distrobox), created by Luca Di Maio and licensed
 GPL-3.0, then rewritten for chroot-distro's bind lists and path mapping.
 
-A proprietary NVIDIA userspace has to match the kernel module exactly, so the
-guest cannot ship its own: the host's libraries, ICD descriptors and CLI tools
-are bound in, and `_host_lib_to_guest_path` remaps each one onto the library
-directory `_detect_guest_lib_dirs` found in the image (multiarch, lib64, or plain
-lib) for the file's own ELF class. The class comes from the file because no host
+A proprietary NVIDIA userspace has to match the kernel module. The host's
+libraries, ICD descriptors and CLI tools are bound in where needed, and `_host_lib_to_guest_path` remaps each one onto the library
+directory `_guest_library_dirs` found in the image (multiarch, lib64, or plain
+lib) for the file's own ELF machine and class. The ELF header is needed because no host
 layout puts it in the directory name the same way: Debian keeps both in
 `/usr/lib/<triplet>`, Fedora keeps 64-bit in `/usr/lib64` and 32-bit in
 `/usr/lib`, Arch keeps 64-bit in `/usr/lib` and 32-bit in `/usr/lib32`. WSL2 is
@@ -27,8 +26,7 @@ Three exclusions are the load-bearing part, and each one is a guest that broke:
   belong to the container's own stack and are never bound, since the host copies
   are usually symlinks into vendor-specific targets and shadowing the guest's
   real file corrupts its loader;
-* a zero-byte source is skipped, because binding one leaves a stub `ldconfig`
-  rejects, and a symlink is resolved so what lands in the guest is the file and
+* a source without a matching ELF header is skipped, and a symlink is resolved so what lands in the guest is the file and
   not a dangling name;
 * configuration is bound from an explicit list of known ICD and Xorg paths, never
   from a walk of `/etc` matching the name "nvidia", which would carry unrelated
@@ -50,11 +48,14 @@ import glob
 import logging
 import os
 import re
+import stat
 from collections.abc import Iterator
 
 from chroot_distro import dirfd
+from chroot_distro.arch import ELF_CLASS, arch_from_header, get_device_cpu_arch
 from chroot_distro.atomic import atomic_write
 from chroot_distro.helpers.tar_extract import safe_resolve_parts_at
+from chroot_distro.paths import open_guest_regular
 
 log = logging.getLogger(__name__)
 
@@ -71,94 +72,50 @@ def is_wsl() -> bool:
         return False
 
 
+def _is_character_device(path: str) -> bool:
+    try:
+        return stat.S_ISCHR(os.stat(path, follow_symlinks=False).st_mode)
+    except OSError:
+        return False
+
+
+def _numbered_devices(prefix: str) -> Iterator[str]:
+    for path in sorted(glob.glob(prefix + "[0-9]*")):
+        suffix = path.removeprefix(prefix)
+        if suffix.isascii() and suffix.isdecimal() and _is_character_device(path):
+            yield path
+
+
 def detect_nvidia_gpu() -> bool:
-    """Return True when the host exposes an NVIDIA GPU.
-
-    Checks (in order, short-circuits on first hit):
-    1. ``/dev/nvidia0`` exists (native Linux proprietary driver)
-    2. ``/dev/dxg`` exists **and** NVIDIA libraries in ``/usr/lib/wsl/lib/`` (WSL2)
-    3. Any ``libcuda*.so*`` or ``libnvidia*.so*`` found under ``/usr/lib*/``
-    """
-    if os.path.exists("/dev/nvidia0"):
-        log.debug("NVIDIA detected: /dev/nvidia0 exists")
-        return True
-
-    if os.path.exists("/dev/dxg"):
-        wsl_lib = f"{WSL_LIB_ROOT}/lib"
-        if os.path.isdir(wsl_lib) and any(f.startswith(("libcuda", "libnvidia")) for f in os.listdir(wsl_lib)):
-            log.debug("NVIDIA detected: /dev/dxg + WSL libs present")
-            return True
-
-    for lib_dir in ("/usr/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib"):
-        if not os.path.isdir(lib_dir):
-            continue
-        try:
-            entries = os.listdir(lib_dir)
-        except OSError:
-            continue
-        for entry in entries:
-            lower = entry.lower()
-            if ("libcuda" in lower or "libnvidia" in lower) and ".so" in lower:
-                log.debug("NVIDIA detected: found %s in %s", entry, lib_dir)
-                return True
-
-    return False
+    """Require a native GPU node or WSL's GPU node and NVIDIA userspace."""
+    if is_wsl():
+        return _is_character_device("/dev/dxg") and any(
+            _is_wsl_nvidia_library(path)
+            for path in glob.glob(f"{WSL_LIB_ROOT}/lib/libcuda.so*")
+        )
+    return next(_numbered_devices("/dev/nvidia"), None) is not None
 
 
-_NATIVE_NVIDIA_DEVICES = (
-    "/dev/nvidia0",
-    "/dev/nvidia1",
-    "/dev/nvidia2",
-    "/dev/nvidia3",
-    "/dev/nvidiactl",
-    "/dev/nvidia-uvm",
-    "/dev/nvidia-uvm-tools",
-    "/dev/nvidia-modeset",
-)
-
-_DRI_DEVICE_PATTERNS = (
-    "/dev/dri/card*",
-    "/dev/dri/renderD*",
-)
+def _is_wsl_nvidia_library(path: str) -> bool:
+    return os.path.isfile(path) and _library_arch(path) == get_device_cpu_arch()
 
 
 def find_mesa_device_nodes() -> list[tuple[str, str]]:
-    """Return ``(host_path, guest_path)`` pairs for non-NVIDIA GPU nodes.
-
-    ``/dev/dri/*`` render nodes for Mesa (AMD/Intel) and ``/dev/dxg`` on
-    WSL2. These used to arrive with the host /dev bind; with the fresh tmpfs
-    /dev they are bound individually.
-    """
-    binds: list[tuple[str, str]] = []
-
-    if os.path.exists("/dev/dxg"):
-        binds.append(("/dev/dxg", "/dev/dxg"))
-
-    for pattern in _DRI_DEVICE_PATTERNS:
-        for dev in sorted(glob.glob(pattern)):
-            if os.path.exists(dev):
-                binds.append((dev, dev))
-
-    return binds
+    """Return DRM device nodes and WSL's /dev/dxg when present."""
+    devices = [*_numbered_devices("/dev/dri/card"), *_numbered_devices("/dev/dri/renderD")]
+    if _is_character_device("/dev/dxg"):
+        devices.append("/dev/dxg")
+    return [(dev, dev) for dev in devices]
 
 
 def find_nvidia_device_nodes() -> list[tuple[str, str]]:
-    """Return ``(host_path, guest_path)`` pairs for GPU device nodes.
-
-    Includes:
-    - ``/dev/nvidia*`` (native Linux)
-    - ``/dev/dxg`` (WSL2)
-    - ``/dev/dri/*`` (DRM render nodes for Mesa)
-    """
-    binds: list[tuple[str, str]] = []
-
-    for dev in _NATIVE_NVIDIA_DEVICES:
-        if os.path.exists(dev):
-            binds.append((dev, dev))
-
-    binds.extend(find_mesa_device_nodes())
-
-    return binds
+    """Return native NVIDIA devices and the Mesa devices on hybrid hosts."""
+    devices = [*_numbered_devices("/dev/nvidia")]
+    devices.extend(
+        path for path in ("/dev/nvidiactl", "/dev/nvidia-uvm", "/dev/nvidia-uvm-tools", "/dev/nvidia-modeset")
+        if _is_character_device(path)
+    )
+    return [(dev, dev) for dev in devices] + find_mesa_device_nodes()
 
 
 _NVIDIA_LIB_PATTERNS = (
@@ -197,173 +154,128 @@ def _is_glvnd_neutral(path: str) -> bool:
     return any(base == name or base.startswith(name + ".") for name in _GLVND_NEUTRAL_BASENAMES)
 
 
-def _detect_guest_lib_dirs(rootfs: str) -> tuple[str, str | None]:
-    """Determine the guest's 64-bit and 32-bit library directories.
-
-    Returns ``(lib64_dir, lib32_dir)`` as absolute guest paths
-    (e.g. ``"/usr/lib/x86_64-linux-gnu/"``). *lib32_dir* is None when the image
-    has no 32-bit directory of its own: a host 32-bit library would otherwise
-    either land in a multiarch tree the guest never had or collide with its
-    64-bit namesake in a merged /usr/lib.
-    """
-    # Multi-arch layout (Debian/Ubuntu)
-    if os.path.isdir(os.path.join(rootfs, "usr/lib/x86_64-linux-gnu")):
-        lib64 = "/usr/lib/x86_64-linux-gnu/"
-        lib32 = "/usr/lib/i386-linux-gnu/"
-    # Red Hat / Arch layout
-    elif os.path.isdir(os.path.join(rootfs, "usr/lib64")):
-        lib64 = "/usr/lib64/"
-        lib32 = "/usr/lib/"
-    else:
-        lib64 = "/usr/lib/"
-        lib32 = "/usr/lib/"
-
-    if os.path.isdir(os.path.join(rootfs, "usr/lib32")):
-        lib32 = "/usr/lib32/"
-
-    if lib32 == lib64 or not os.path.isdir(os.path.join(rootfs, lib32.strip("/"))):
-        return lib64, None
-
-    return lib64, lib32
+_MULTIARCH = {
+    "x86_64": "x86_64-linux-gnu",
+    "i686": "i386-linux-gnu",
+    "aarch64": "aarch64-linux-gnu",
+    "arm": "arm-linux-gnueabihf",
+    "riscv64": "riscv64-linux-gnu",
+}
+_COMPAT32 = {"x86_64": "i686", "aarch64": "arm"}
+_HOST_LIB_DIRS = (
+    *(f"/usr/lib/{name}/" for name in _MULTIARCH.values()),
+    "/usr/lib64/", "/usr/lib32/", "/usr/lib/",
+)
+_HOST_LIB_ROOTS = ("/usr/lib", "/usr/lib32", "/usr/lib64")
 
 
-def _is_elf64(path: str) -> bool:
-    """Return True when *path* is a 64-bit object (ELF ``EI_CLASS`` is ELFCLASS64).
+def _guest_directory_exists(root_fd: int, path: str) -> bool:
+    try:
+        parts = safe_resolve_parts_at(root_fd, path.split("/"))
+        if not parts:
+            return False
+        os.close(dirfd.descend_at(root_fd, parts))
+        return True
+    except OSError:
+        return False
 
-    Anything that is not a readable ELF file counts as 64-bit: the guest's
-    primary library directory is where an unrecognised file does the least harm.
-    """
+
+def _guest_library_dirs(root_fd: int, guest_arch: str) -> dict[str, str]:
+    """Map the primary and installed compatibility ABIs to guest directories."""
+    triplet = _MULTIARCH.get(guest_arch)
+    multiarch = f"/usr/lib/{triplet}/"
+    primary = multiarch if triplet and _guest_directory_exists(root_fd, multiarch) else "/usr/lib/"
+    if primary == "/usr/lib/" and ELF_CLASS.get(guest_arch) == 2 and _guest_directory_exists(root_fd, "/usr/lib64"):
+        primary = "/usr/lib64/"
+    dirs = {guest_arch: primary}
+    if compat := _COMPAT32.get(guest_arch):
+        choices: tuple[str, ...] = (f"/usr/lib/{_MULTIARCH[compat]}/", "/usr/lib32/")
+        if primary == "/usr/lib64/":
+            choices = (*choices, "/usr/lib/")
+        for path in choices:
+            if _guest_directory_exists(root_fd, path):
+                dirs[compat] = path
+                break
+    return dirs
+
+
+def _library_arch(path: str) -> str:
     try:
         with open(path, "rb") as fh:
-            header = fh.read(5)
+            return arch_from_header(fh.read(20))
     except OSError:
-        return True
-    if len(header) < 5 or header[:4] != b"\x7fELF":
-        return True
-    return header[4] == 2
+        return ""
 
 
-# Host library directories, most specific first so /usr/lib/ stays the catch-all.
-_HOST_LIB_DIRS = (
-    "/usr/lib/x86_64-linux-gnu/",
-    "/usr/lib/i386-linux-gnu/",
-    "/usr/lib64/",
-    "/usr/lib32/",
-    "/usr/lib/",
-)
-
-# Where the search starts. A multiarch directory gets no entry of its own because
-# it sits under /usr/lib and the walk reaches it; only a sibling tree needs one.
-_HOST_LIB_ROOTS = (
-    "/usr/lib",
-    "/usr/lib32",
-    "/usr/lib64",
-)
-
-
-def _host_lib_to_guest_path(host_path: str, lib64: str, lib32: str | None) -> str | None:
-    """Map a host library path to the equivalent guest library path.
-
-    The destination directory follows the file's ELF class, not the name of the
-    host directory holding it, and everything below that directory is kept so a
-    ``vdpau/`` or ``nvidia/xorg/`` subdirectory survives the move. None means the
-    guest has nowhere to put it; a path under no known library directory is
-    returned unchanged.
-    """
-    guest_dir = lib64 if _is_elf64(host_path) else lib32
-    if guest_dir is None:
-        return None
+def _host_lib_to_guest_path(host_path: str, guest_dir: str) -> str:
     for host_dir in _HOST_LIB_DIRS:
         if host_path.startswith(host_dir):
-            return guest_dir + host_path[len(host_dir) :]
+            return guest_dir + host_path[len(host_dir):]
     return host_path
 
 
-def _guest_ships_library(guest_abs: str) -> bool:
-    """Return True when the guest already holds a real library at *guest_abs*.
-
-    A zero-byte file is not one: `mount_manager` creates an empty file as the
-    target of a single-file bind and the unmount leaves it behind, so the stub
-    (or a soname symlink the guest's ldconfig pointed at one) has to be bound
-    over rather than mistaken for the image's own library.
-    """
+def _guest_ships_library(root_fd: int, guest_path: str) -> bool:
+    """Empty bind placeholders do not count as guest libraries."""
     try:
-        return os.stat(guest_abs).st_size > 0
+        fd = open_guest_regular(root_fd, guest_path)
+        try:
+            return os.fstat(fd).st_size > 0
+        finally:
+            os.close(fd)
     except OSError:
         return False
 
 
 def _walk_host_libraries() -> Iterator[str]:
-    """Yield every path under `_HOST_LIB_ROOTS` whose basename names an NVIDIA library.
-
-    A root that is another name for one already walked is skipped, since /usr/lib64
-    is a symlink to /usr/lib on an Arch-family host. Symlinked subdirectories are
-    followed, because a distro may keep the libraries behind one.
-    """
+    """Yield vendor library names once per real directory in the library trees."""
+    roots = tuple(dict.fromkeys(os.path.realpath(root) for root in _HOST_LIB_ROOTS))
     walked: set[str] = set()
     for root in _HOST_LIB_ROOTS:
-        if not os.path.isdir(root):
-            continue
-        real_root = os.path.realpath(root)
-        if real_root in walked:
-            continue
-        walked.add(real_root)
-        for dirpath, _dirnames, filenames in os.walk(root, followlinks=True):
-            for name in filenames:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=True):
+            canonical = os.path.realpath(dirpath)
+            if canonical in walked or not any(
+                canonical == base or canonical.startswith(base + "/") for base in roots
+            ):
+                dirnames.clear()
+                continue
+            walked.add(canonical)
+            dirnames.sort()
+            for name in sorted(filenames):
                 if _NVIDIA_LIB_RE.match(name):
                     yield os.path.join(dirpath, name)
 
 
-def find_nvidia_libraries(rootfs: str) -> list[tuple[str, str]]:
-    """Find NVIDIA ``.so`` files on the host and map them to guest paths.
-
-    Returns ``(host_path, guest_path)`` pairs for bind-mounting.
-    """
-    lib64, lib32 = _detect_guest_lib_dirs(rootfs)
+def find_nvidia_libraries(rootfs: str, guest_arch: str) -> list[tuple[str, str]]:
+    """Bind each vendor soname to the directory for its ELF machine and class."""
     binds: list[tuple[str, str]] = []
     seen_guests: set[str] = set()
+    architectures: dict[str, str] = {}
 
-    for lib_path in _walk_host_libraries():
-        if not os.path.isfile(lib_path):
-            continue
-
-        # The container's own GLVND stack owns these; see
-        # _GLVND_NEUTRAL_BASENAMES.
-        if _is_glvnd_neutral(lib_path):
-            continue
-
-        real_path = lib_path
-        if os.path.islink(lib_path):
-            real_path = os.path.realpath(lib_path)
-            if not os.path.isfile(real_path):
-                continue
-
-        # Skip zero-byte sources: a real library is never empty, and
-        # binding one leaves an empty stub that ldconfig rejects.
+    with contextlib.ExitStack() as stack:
         try:
-            if os.path.getsize(real_path) == 0:
-                continue
+            root_fd = dirfd.opendir(rootfs)
         except OSError:
-            continue
-
-        guest_path = _host_lib_to_guest_path(lib_path, lib64, lib32)
-        if guest_path is None:
-            continue
-
-        if guest_path in seen_guests:
-            continue
-        seen_guests.add(guest_path)
-
-        # A parent bind mount or the image's own package may provide it.
-        if _guest_ships_library(os.path.join(rootfs, guest_path.lstrip("/"))):
-            continue
-
-        binds.append((real_path, guest_path))
-
+            return binds
+        stack.callback(os.close, root_fd)
+        guest_dirs = _guest_library_dirs(root_fd, guest_arch)
+        for lib_path in _walk_host_libraries():
+            if _is_glvnd_neutral(lib_path):
+                continue
+            real_path = os.path.realpath(lib_path)
+            if real_path not in architectures:
+                architectures[real_path] = _library_arch(real_path) if os.path.isfile(real_path) else ""
+            guest_dir = guest_dirs.get(architectures[real_path])
+            if guest_dir is None:
+                continue
+            guest_path = _host_lib_to_guest_path(lib_path, guest_dir)
+            if guest_path in seen_guests or _guest_ships_library(root_fd, guest_path):
+                continue
+            seen_guests.add(guest_path)
+            binds.append((real_path, guest_path))
     return binds
 
 
-def find_wsl_libraries(rootfs: str) -> list[tuple[str, str]]:
+def find_wsl_libraries() -> list[tuple[str, str]]:
     """Find WSL-specific NVIDIA/D3D12 libraries to bind-mount.
 
     On WSL2, the critical GPU libraries live under ``/usr/lib/wsl/lib/``
@@ -488,6 +400,7 @@ def setup_ldconfig_for_wsl(root_fd: int) -> None:
 
 def get_nvidia_integration(
     rootfs: str,
+    guest_arch: str = "",
 ) -> tuple[list[tuple[str, str]], dict[str, str]]:
     """Return everything needed to integrate host NVIDIA drivers into the chroot.
 
@@ -504,10 +417,10 @@ def get_nvidia_integration(
     binds.extend(find_nvidia_device_nodes())
 
     if is_wsl():
-        wsl_binds = find_wsl_libraries(rootfs)
+        wsl_binds = find_wsl_libraries()
         binds.extend(wsl_binds)
     else:
-        binds.extend(find_nvidia_libraries(rootfs))
+        binds.extend(find_nvidia_libraries(rootfs, guest_arch or get_device_cpu_arch()))
 
     binds.extend(find_nvidia_configs())
 

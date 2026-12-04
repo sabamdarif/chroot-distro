@@ -19,9 +19,8 @@ Two rules every caller relies on:
 - A descriptor opened before a mount on the same leaf still names the mount it
   was opened on, so a remount or a mount stacked on top re-resolves the leaf.
 - Mount *sources* are host paths this program chose, so they stay names; only
-  the target side is untrusted. The one exception is the /dev/null a mask
-  binds over a file: it is opened and inode-verified first, so nothing can be
-  swapped in between.
+  the target side is untrusted for static sources. Automatic desktop sources
+  and the /dev/null used for a mask are validated and held by descriptor.
 """
 
 from __future__ import annotations
@@ -32,6 +31,7 @@ import os
 import stat
 from collections.abc import Sequence
 
+from chroot_distro import dirfd
 from chroot_distro.exceptions import MountError, MountRefusedError, MountRollbackError
 from chroot_distro.syscalls._constants import MS_BIND, MS_PRIVATE, MS_RDONLY, MS_REC, MS_SLAVE
 from chroot_distro.syscalls.mount import (
@@ -47,6 +47,17 @@ from chroot_distro.syscalls.umount import native_umount
 log = logging.getLogger(__name__)
 
 O_PATH = getattr(os, "O_PATH", 0) or os.O_RDONLY
+
+
+def open_bind_source(path: str) -> int:
+    """Open an already canonical host source without following symlinks."""
+    with contextlib.ExitStack() as stack:
+        root = dirfd.opendir("/")
+        stack.callback(os.close, root)
+        *parents, name = path.strip("/").split("/")
+        parent = dirfd.descend_at(root, parents)
+        stack.callback(os.close, parent)
+        return dirfd.open_entry_at(parent, name)
 
 
 def guest_parts(rootfs: str, target: str) -> list[str]:

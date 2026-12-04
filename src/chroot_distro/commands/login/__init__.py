@@ -67,7 +67,7 @@ from dataclasses import dataclass, replace
 import chroot_distro.helpers.mount_manager as mount_manager
 import chroot_distro.helpers.namespace as namespace
 import chroot_distro.helpers.session as session
-from chroot_distro import dirfd
+from chroot_distro import arch, dirfd
 from chroot_distro.commands.login import bindings
 from chroot_distro.commands.login.chroot_cmd import (
     ChrootConfig,
@@ -113,10 +113,7 @@ from chroot_distro.constants import (
 from chroot_distro.exceptions import ChrootDistroError, MountError, MountRollbackError
 from chroot_distro.helpers import isolation, session_stop
 from chroot_distro.helpers.android import termux_home_owner_ids
-from chroot_distro.helpers.display import (
-    resolve_display_env,
-    resolve_display_socket_binds,
-)
+from chroot_distro.helpers.display import _source_info, resolve_display_env
 from chroot_distro.helpers.isolation import resolve_isolated, safe_hostname
 from chroot_distro.helpers.namespace import NamespaceError, NamespaceHolder
 from chroot_distro.helpers.nvidia import (
@@ -130,11 +127,13 @@ from chroot_distro.helpers.rootfs import ensure_hosts_entry, write_resolv_conf
 from chroot_distro.helpers.session_registry import SessionHandle, register_session, storage_identity
 from chroot_distro.helpers.tar_extract import safe_resolve_parts_at
 from chroot_distro.helpers.x11 import (
-    guest_can_read_auth,
     provision_guest_xauthority,
+    read_display_cookie,
+    remote_xauthority_source,
+    resolve_host_display,
     resolve_invoking_uid,
-    x11_auth_bind_path,
 )
+from chroot_distro.helpers.xauthority import XauthEntry, local_display_number
 from chroot_distro.locking import ContainerLock
 from chroot_distro.message import StdoutError, crit_error, log_info, quote_path, warn
 from chroot_distro.names import require_valid_name
@@ -430,7 +429,7 @@ def _merge_image_path(image_path: str, system_path: str) -> str:
     return ":".join(merged)
 
 
-def _ensure_guest_arch_runnable(container_path: str, rootfs: str, *, claimed_arch: str | None = None) -> None:
+def _ensure_guest_arch_runnable(container_path: str, rootfs: str, *, claimed_arch: str | None = None) -> str:
     """Register a QEMU handler for a foreign-arch guest, or refuse to enter it.
 
     A known guest ELF takes precedence. With only a manifest claim, failure
@@ -440,23 +439,22 @@ def _ensure_guest_arch_runnable(container_path: str, rootfs: str, *, claimed_arc
     that irrelevant: the kernel holds the emulator open, so it never has to be
     reachable from inside the rootfs.
     """
-    from chroot_distro.arch import detect_installed_arch, get_device_cpu_arch, needs_emulation
     from chroot_distro.helpers.binfmt import ensure_handler
     from chroot_distro.message import quote_path
 
-    host_arch = get_device_cpu_arch()
-    on_disk = detect_installed_arch(rootfs)
+    host_arch = arch.get_device_cpu_arch()
+    on_disk = arch.detect_installed_arch(rootfs)
     confirmed = on_disk not in ("", "unknown")
     guest_arch = on_disk if confirmed else (
         read_manifest_arch(container_path) if claimed_arch is None else claimed_arch
     )
-    if not guest_arch or not needs_emulation(guest_arch, host_arch):
-        return
+    if not guest_arch or not arch.needs_emulation(guest_arch, host_arch):
+        return guest_arch or host_arch
 
     interpreter, reason = ensure_handler(guest_arch)
     if interpreter:
         log.debug("%s runs '%s' binaries for this session", interpreter, guest_arch)
-        return
+        return guest_arch or host_arch
 
     detail = (
         f"Container architecture '{quote_path(guest_arch)}' does not match host "
@@ -467,6 +465,7 @@ def _ensure_guest_arch_runnable(container_path: str, rootfs: str, *, claimed_arc
         crit_error(f"{detail} Its binaries cannot execute.")
         sys.exit(1)
     warn(f"{detail} Binaries may fail to execute.")
+    return guest_arch
 
 
 def _build_termux_env(rootfs, image_env, extra_env, minimal, isolated, container_name=""):
@@ -794,7 +793,7 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
     default_workdir = not login_wd
     image_workdir = runtime_string(image_config, "WorkingDir") if default_workdir else None
     image_shell = next(iter(runtime_string_list(image_config, "Shell")), None) if run_inner is None else None
-    _ensure_guest_arch_runnable(container_path, rootfs, claimed_arch=manifest_arch(manifest))
+    guest_arch = _ensure_guest_arch_runnable(container_path, rootfs, claimed_arch=manifest_arch(manifest))
     use_shared_home = getattr(args, "shared_home", False)
     shared_tmp = getattr(args, "shared_tmp", False)
     shared_display = getattr(args, "shared_display", False)
@@ -855,7 +854,7 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
     # name its drivers.
     has_nvidia = False
     want_mesa = False
-    if not IS_TERMUX and not minimal and not skip_extra_mounts:
+    if not (IS_TERMUX or minimal or skip_extra_mounts or dist_type == "termux") and not arch.needs_emulation(guest_arch):
         has_nvidia = detect_nvidia_gpu()
         want_mesa = not has_nvidia
 
@@ -965,54 +964,35 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
                     append_termux_bin=append_termux_bin and dist_type == "normal",
                 )
 
-    x11_auth_binds: list[str] = []
-    display_socket_binds: list[str] = []
-    if not IS_TERMUX and dist_type == "normal" and not minimal and shared_display:
-        display_env, resolved_x11_binds = resolve_display_env()
-        for key, val in display_env.items():
-            if key not in user_keys:
-                child_env[key] = val
-
-        if (
-            login_uid is not None
-            and display_env.get("DBUS_SESSION_BUS_ADDRESS")
-            and "DBUS_SESSION_BUS_ADDRESS" not in user_keys
-        ):
-            invoking_uid = resolve_invoking_uid()
-            if int(login_uid) != invoking_uid:
-                warn(
-                    f"Guest UID {login_uid} differs from desktop UID {invoking_uid}. "
-                    f"Use a guest account with UID {invoking_uid} to access the host session bus."
-                )
-
-        # Only specific runtime sockets are bound, not the whole host /run.
-        display_socket_binds = resolve_display_socket_binds(child_env)
-
-        x11_auth_binds = list(resolved_x11_binds)
-        xauth = child_env.get("XAUTHORITY", "")
-        bind_path = x11_auth_bind_path(xauth)
-        if bind_path and bind_path not in x11_auth_binds:
-            x11_auth_binds.append(bind_path)
-
-        if xauth and login_uid is not None and not guest_can_read_auth(int(login_uid), xauth):
-            with _open_setup_rootfs(container_name) as root_fd:
-                guest_xauth = provision_guest_xauthority(
-                    root_fd,
-                    host_xauthority=xauth,
-                    display=child_env.get("DISPLAY", ""),
-                    guest_uid=int(login_uid),
-                    guest_gid=int(login_gid),
-                ) if root_fd is not None else None
-            if guest_xauth and "XAUTHORITY" not in user_keys:
-                child_env["XAUTHORITY"] = guest_xauth
-                x11_auth_binds = [p for p in x11_auth_binds if os.path.realpath(p) != os.path.realpath(xauth)]
-            else:
-                warn(
-                    f"X authority file '{xauth}' is not readable by guest UID "
-                    f"{login_uid}; could not copy cookie with xauth. GUI apps may "
-                    f"fail. Install xauth on the host, or try --shared-home, "
-                    f"'xhost +SI:localuser:{login_user}', or a UID-matched user."
-                )
+    display_binds: dict[tuple[str, str], os.stat_result] = {}
+    cookie: list[XauthEntry] = []
+    if shared_display and dist_type == "normal" and not minimal:
+        if IS_TERMUX:
+            if "DISPLAY" not in user_keys and (display := resolve_host_display(f"{TERMUX_PREFIX}/tmp/.X11-unix")):
+                child_env["DISPLAY"] = display
+        else:
+            display_env, display_binds = resolve_display_env(user_keys)
+            xauth = display_env.pop("XAUTHORITY", "")
+            x_display = child_env.get("DISPLAY") if "DISPLAY" in user_keys else display_env.get("DISPLAY")
+            if xauth and x_display:
+                runtime = next((src for (src, _), info in display_binds.items() if stat.S_ISDIR(info.st_mode)), "")
+                if local_display_number(x_display) is not None:
+                    cookie = read_display_cookie(xauth, runtime, x_display)
+                    if not cookie:
+                        warn(f"Could not read an X11 cookie for display {quote_path(x_display)}.")
+                elif source := remote_xauthority_source(xauth, runtime):
+                    info = _source_info(source)
+                    if info is not None and stat.S_ISREG(info.st_mode):
+                        display_binds[(source, source)] = info
+                        display_env["XAUTHORITY"] = source
+            child_env.update(display_env)
+            if display_env.get("DBUS_SESSION_BUS_ADDRESS") and login_uid is not None:
+                invoking_uid = resolve_invoking_uid()
+                if int(login_uid) != invoking_uid:
+                    warn(
+                        f"Guest UID {login_uid} differs from desktop UID {invoking_uid}. "
+                        f"Use a guest account with UID {invoking_uid} to access the host session bus."
+                    )
 
     # Decide the effective namespace state up front: only the mount namespace
     # is mandatory; everything else warns and proceeds.
@@ -1037,6 +1017,7 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
         else:
             has_userns = probe_result.has_userns
 
+    optional_sources = set(bindings.best_effort_bind_sources())
     resolved_binds, recursive_targets = bindings.get_bindings(
         rootfs=rootfs,
         minimal=minimal,
@@ -1047,38 +1028,20 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
         shared_home=use_shared_home,
         shared_tmp=shared_tmp,
         shared_display=shared_display,
-        display_auth_binds=x11_auth_binds,
-        display_socket_binds=display_socket_binds,
+        display_binds=display_binds,
         resolved_custom_binds=custom_binds,
         login_home=login_home or "/root",
         login_user=login_user,
         dist_type=dist_type,
         nvidia_integration=has_nvidia,
         mesa_integration=want_mesa,
+        guest_arch=guest_arch,
+        optional_sources=optional_sources,
     )
+    display_source_stats = {src: info for (src, _), info in display_binds.items()}
 
     if login_wd:
         login_wd = _translate_host_path_to_guest(login_wd, rootfs, resolved_binds)
-
-    if has_nvidia:
-        for key, val in nvidia_env_vars().items():
-            if key not in user_keys:
-                child_env[key] = val
-
-        if is_wsl():
-            try:
-                wsl_target = resolve_rootfs_path(rootfs, WSL_LIB_ROOT)
-            except OSError:
-                wsl_target = None
-            if (WSL_LIB_ROOT, wsl_target) in resolved_binds:
-                with _open_setup_rootfs(container_name) as root_fd:
-                    if root_fd is not None:
-                        setup_ldconfig_for_wsl(root_fd)
-                if "LD_LIBRARY_PATH" not in user_keys:
-                    current = child_env.get("LD_LIBRARY_PATH", "")
-                    wsl_lib = f"{WSL_LIB_ROOT}/lib"
-                    if wsl_lib not in current.split(":"):
-                        child_env["LD_LIBRARY_PATH"] = f"{current}:{wsl_lib}" if current else wsl_lib
 
     fallback_workdir = None
     if run_inner is None:
@@ -1135,6 +1098,7 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
 
     added: list[str] = []
     retained: set[str] = set()
+    active_mounts: set[str] = set()
     if mount_state is None:
         session.save_mount_state(container_name, state_fd, session.MountState(generation, None, None, pending=True))
     else:
@@ -1157,11 +1121,10 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
             non_dev_binds, dev_binds = isolation.split_dev_binds(resolved_binds, rootfs)
             if holder is None:
                 mount_manager.ensure_rootfs_exec(rootfs)
-            optional_sources = bindings.best_effort_bind_sources()
             added.extend(isolation.apply_bind_mounts(
                 rootfs, non_dev_binds, holder=holder, use_userns=has_userns,
-                bind_options=resolved_bind_options, best_effort_sources=optional_sources,
-                recursive_targets=tuple(recursive_targets),
+                bind_options=resolved_bind_options, best_effort_sources=frozenset(optional_sources),
+                source_stats=display_source_stats, recursive_targets=tuple(recursive_targets),
             ))
 
             if IS_TERMUX and shared_tmp and dist_type != "termux" and login_user != "root" and not skip_extra_mounts and not minimal:
@@ -1177,7 +1140,7 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
             try:
                 host_dev = isolation.apply_special_mounts(
                     rootfs, holder, max_isolation=isolated, minimal=minimal, use_userns=has_userns
-                ) is True
+                )
             except (OSError, RuntimeError) as exc:
                 if _can_fall_back_to_old_isolated(max_isolation, args):
                     raise _MaxIsolationFallback(str(exc)) from exc
@@ -1185,7 +1148,8 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
             if dev_binds:
                 added.extend(isolation.apply_bind_mounts(
                     rootfs, dev_binds, holder=holder, use_userns=has_userns,
-                    bind_options=resolved_bind_options, best_effort_sources=optional_sources, host_dev=host_dev,
+                    bind_options=resolved_bind_options, best_effort_sources=frozenset(optional_sources), host_dev=host_dev is not False,
+                    source_stats=display_source_stats,
                 ))
         else:
             stored = live_opts or {}
@@ -1215,6 +1179,10 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
             retained = active_mounts.intersection(live_custom_binds)
             host_dev = stored.get("host_dev") is not False
             for src, dst in resolved_binds:
+                if src in display_source_stats and dst not in custom_binds and any(
+                    dst.startswith(target + os.sep) for target in active_mounts
+                ):
+                    continue
                 if dst in active_mounts:
                     if dst in custom_binds and dst not in retained:
                         warn(f"An active session already mounts {quote_path(dst)}. The requested bind was ignored.")
@@ -1226,15 +1194,45 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
                     added.extend(isolation.apply_bind_mounts(
                         rootfs, [(src, dst)], holder=holder, use_userns=has_userns, host_dev=host_dev,
                         bind_options=resolved_bind_options, recursive_targets=tuple(recursive_targets),
-                        best_effort_sources=frozenset({src}),
+                        best_effort_sources=frozenset({src}), source_stats=display_source_stats,
                     ))
                 except MountRollbackError:
                     added.append(dst)
                     raise
 
+        if has_nvidia:
+            mounted = active_mounts.union(added)
+            if is_wsl():
+                wsl_is_mounted = any(src == WSL_LIB_ROOT and dst in mounted for src, dst in resolved_binds)
+                if wsl_is_mounted:
+                    with _open_setup_rootfs(container_name) as root_fd:
+                        if root_fd is not None:
+                            setup_ldconfig_for_wsl(root_fd)
+                    if "LD_LIBRARY_PATH" not in user_keys:
+                        current = child_env.get("LD_LIBRARY_PATH", "")
+                        wsl_lib = f"{WSL_LIB_ROOT}/lib"
+                        if wsl_lib not in current.split(":"):
+                            child_env["LD_LIBRARY_PATH"] = f"{current}:{wsl_lib}" if current else wsl_lib
+                enable_nvidia = wsl_is_mounted
+            else:
+                enable_nvidia = any(src.startswith("/dev/nvidia") and dst in mounted for src, dst in resolved_binds)
+            if enable_nvidia:
+                for key, val in nvidia_env_vars().items():
+                    if key not in user_keys:
+                        child_env[key] = val
+
+        if cookie and login_uid is not None:
+            guest_xauth = provision_guest_xauthority(
+                rootfs, holder, entries=cookie, guest_uid=int(login_uid), guest_gid=int(login_gid),
+            ) if host_dev is False else None
+            if guest_xauth:
+                child_env["XAUTHORITY"] = guest_xauth
+            else:
+                warn("Could not copy the X11 cookie into the guest's private /dev.")
+
         if mount_state is None and image_ports:
             log_info(f"Image declares exposed ports: {quote_path(', '.join(image_ports))}")
-        current_opts["host_dev"] = host_dev
+        current_opts["host_dev"] = host_dev is not False
         saved = retained.union(added)
         current_opts["custom_binds"] = [spec for dst, spec in custom_binds.items() if dst in saved]
     except BaseException as exc:

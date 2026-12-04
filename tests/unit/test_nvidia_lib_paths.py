@@ -1,5 +1,8 @@
 from unittest.mock import patch
 
+import os
+import struct
+
 import pytest
 
 from chroot_distro.commands.login import bindings
@@ -25,124 +28,81 @@ def test_is_glvnd_neutral_matches_known_names():
 
 
 # ── _detect_guest_lib_dirs ────────────────────────────────────────────────────
-def test_detect_guest_lib_dirs_multiarch(tmp_path):
-    (tmp_path / "usr/lib/x86_64-linux-gnu").mkdir(parents=True)
-    (tmp_path / "usr/lib/i386-linux-gnu").mkdir(parents=True)
-    assert nvidia._detect_guest_lib_dirs(str(tmp_path)) == (
-        "/usr/lib/x86_64-linux-gnu/",
-        "/usr/lib/i386-linux-gnu/",
-    )
+@pytest.mark.parametrize(("arch", "dirs", "expected"), [
+    ("x86_64", ["x86_64-linux-gnu", "i386-linux-gnu"], {
+        "x86_64": "/usr/lib/x86_64-linux-gnu/", "i686": "/usr/lib/i386-linux-gnu/",
+    }),
+    ("aarch64", ["aarch64-linux-gnu"], {"aarch64": "/usr/lib/aarch64-linux-gnu/"}),
+    ("i686", [], {"i686": "/usr/lib/"}),
+])
+def test_guest_abi_layout(tmp_path, arch, dirs, expected):
+    for directory in dirs:
+        (tmp_path / "usr/lib" / directory).mkdir(parents=True)
+    fd = os.open(tmp_path, os.O_DIRECTORY)
+    try:
+        assert nvidia._guest_library_dirs(fd, arch) == expected
+    finally:
+        os.close(fd)
 
 
-def test_detect_guest_lib_dirs_multiarch_without_i386(tmp_path):
-    # A pure 64-bit image: no 32-bit tree is invented for it.
-    (tmp_path / "usr/lib/x86_64-linux-gnu").mkdir(parents=True)
-    assert nvidia._detect_guest_lib_dirs(str(tmp_path)) == ("/usr/lib/x86_64-linux-gnu/", None)
+def elf(bits, machine):
+    return b"\x7fELF" + bytes([bits, 1, 1]) + bytes(9) + struct.pack("<HH", 3, machine)
 
 
-def test_detect_guest_lib_dirs_lib64(tmp_path):
-    (tmp_path / "usr/lib64").mkdir(parents=True)
-    (tmp_path / "usr/lib").mkdir(parents=True)
-    assert nvidia._detect_guest_lib_dirs(str(tmp_path)) == ("/usr/lib64/", "/usr/lib/")
+@pytest.mark.parametrize("guest_arch", ["x86_64", "i686"])
+def test_native_library_selection_checks_machine_and_keeps_sonames(tmp_path, monkeypatch, guest_arch):
+    host = tmp_path / "host"
+    host.mkdir()
+    guest = tmp_path / "guest"
+    lib = guest / "usr/lib"
+    (lib / "i386-linux-gnu").mkdir(parents=True)
+    (lib / "x86_64-linux-gnu/vdpau").mkdir(parents=True)
+    host_files = {
+        "libcuda.so.123": elf(2, 62),
+        "libnvoptix.so.1": elf(2, 183),
+        "libnvcuvid.so": elf(1, 3),
+        "libnvidia-empty.so": b"",
+        "libGLX_nvidia.so.0": elf(2, 62),
+    }
+    files = []
+    for name, header in host_files.items():
+        path = host / name
+        path.write_bytes(header)
+        files.append(str(path))
+    (host / "libcuda.so.1").symlink_to("libcuda.so.123")
+    (host / "libcuda.so.0").symlink_to("missing")
+    files.extend(str(host / name) for name in ("libcuda.so.1", "libcuda.so.0"))
+    (lib / "x86_64-linux-gnu/libcuda.so.1").touch()
+    (lib / "x86_64-linux-gnu/libGLX_nvidia.so.0").write_bytes(elf(2, 62))
+    monkeypatch.setattr(nvidia, "_HOST_LIB_DIRS", (str(host) + "/",))
+    monkeypatch.setattr(nvidia, "_walk_host_libraries", lambda: iter(files))
+    mapped = {destination: source for source, destination in nvidia.find_nvidia_libraries(str(guest), guest_arch)}
+    assert mapped["/usr/lib/i386-linux-gnu/libnvcuvid.so"] == str(host / "libnvcuvid.so")
+    if guest_arch == "x86_64":
+        assert mapped["/usr/lib/x86_64-linux-gnu/libcuda.so.1"] == str(host / "libcuda.so.123")
+        assert mapped["/usr/lib/x86_64-linux-gnu/libcuda.so.123"] == str(host / "libcuda.so.123")
+        assert len(mapped) == 3
+    else:
+        assert len(mapped) == 1
 
 
-def test_detect_guest_lib_dirs_fallback(tmp_path):
-    # Merged /usr/lib: the same directory cannot hold both word sizes.
-    (tmp_path / "usr/lib").mkdir(parents=True)
-    assert nvidia._detect_guest_lib_dirs(str(tmp_path)) == ("/usr/lib/", None)
+def test_native_detection_requires_numbered_character_device(monkeypatch):
+    candidates = ["/dev/nvidia10-other", "/dev/nvidia2"]
+    monkeypatch.setattr(nvidia, "is_wsl", lambda: False)
+    monkeypatch.setattr(nvidia.glob, "glob", lambda pattern: candidates if pattern.startswith("/dev/nvidia") else [])
+    monkeypatch.setattr(nvidia, "_is_character_device", lambda path: path in {"/dev/nvidia10-other", "/dev/nvidia8"})
+    assert not nvidia.detect_nvidia_gpu()
+    candidates.append("/dev/nvidia8")
+    assert nvidia.detect_nvidia_gpu()
+    assert nvidia.find_nvidia_device_nodes() == [("/dev/nvidia8", "/dev/nvidia8")]
 
 
-def test_detect_guest_lib_dirs_lib32_override(tmp_path):
-    (tmp_path / "usr/lib64").mkdir(parents=True)
-    (tmp_path / "usr/lib32").mkdir(parents=True)
-    assert nvidia._detect_guest_lib_dirs(str(tmp_path)) == ("/usr/lib64/", "/usr/lib32/")
-
-
-# ── _is_elf64 ─────────────────────────────────────────────────────────────────
-def test_is_elf64_reads_ei_class(tmp_path):
-    elf64 = tmp_path / "lib64.so"
-    elf64.write_bytes(b"\x7fELF\x02\x01\x01")
-    elf32 = tmp_path / "lib32.so"
-    elf32.write_bytes(b"\x7fELF\x01\x01\x01")
-    assert nvidia._is_elf64(str(elf64)) is True
-    assert nvidia._is_elf64(str(elf32)) is False
-
-
-def test_is_elf64_non_elf_or_missing_counts_as_64(tmp_path):
-    script = tmp_path / "libc.so"
-    script.write_text("GROUP ( libc.so.6 )")
-    assert nvidia._is_elf64(str(script)) is True
-    assert nvidia._is_elf64(str(tmp_path / "gone.so")) is True
-
-
-# ── _host_lib_to_guest_path ───────────────────────────────────────────────────
-def test_host_lib_remap_multiarch(monkeypatch):
-    monkeypatch.setattr(nvidia, "_is_elf64", lambda path: "i386" not in path)
-    lib64, lib32 = "/usr/lib64/", "/usr/lib32/"
-    assert (
-        nvidia._host_lib_to_guest_path("/usr/lib/x86_64-linux-gnu/libcuda.so", lib64, lib32) == "/usr/lib64/libcuda.so"
-    )
-    assert nvidia._host_lib_to_guest_path("/usr/lib/i386-linux-gnu/libcuda.so", lib64, lib32) == "/usr/lib32/libcuda.so"
-
-
-def test_host_lib_remap_rpm():
-    assert nvidia._host_lib_to_guest_path("/usr/lib64/libcuda.so", "/L64/", "/L32/") == "/L64/libcuda.so"
-
-
-def test_host_lib_remap_merged_usr_lib_follows_elf_class(monkeypatch):
-    # Arch-family host: 64-bit objects in /usr/lib, 32-bit in /usr/lib32, so the
-    # directory name is no guide and the ELF class decides.
-    monkeypatch.setattr(nvidia, "_is_elf64", lambda path: "/usr/lib32/" not in path)
-    assert nvidia._host_lib_to_guest_path("/usr/lib/libGLX_nvidia.so.0", "/L64/", "/L32/") == "/L64/libGLX_nvidia.so.0"
-    assert (
-        nvidia._host_lib_to_guest_path("/usr/lib32/libGLX_nvidia.so.0", "/L64/", "/L32/") == "/L32/libGLX_nvidia.so.0"
-    )
-
-
-def test_host_lib_remap_keeps_subdirectory(monkeypatch):
-    monkeypatch.setattr(nvidia, "_is_elf64", lambda path: True)
-    assert (
-        nvidia._host_lib_to_guest_path("/usr/lib/vdpau/libvdpau_nvidia.so.1", "/L64/", "/L32/")
-        == "/L64/vdpau/libvdpau_nvidia.so.1"
-    )
-
-
-def test_host_lib_remap_dropped_without_guest_lib32(monkeypatch):
-    monkeypatch.setattr(nvidia, "_is_elf64", lambda path: False)
-    assert nvidia._host_lib_to_guest_path("/usr/lib32/libcuda.so", "/L64/", None) is None
-
-
-def test_host_lib_remap_unrelated_path_unchanged(monkeypatch):
-    monkeypatch.setattr(nvidia, "_is_elf64", lambda path: True)
-    assert nvidia._host_lib_to_guest_path("/opt/cuda/libcuda.so", "/L64/", "/L32/") == "/opt/cuda/libcuda.so"
-
-
-# ── _guest_ships_library ──────────────────────────────────────────────────────
-def test_guest_ships_library_ignores_leftover_bind_stub(tmp_path):
-    stub = tmp_path / "libGLX_nvidia.so.610"
-    stub.write_bytes(b"")
-    soname_link = tmp_path / "libGLX_nvidia.so.0"
-    soname_link.symlink_to(stub)
-    dangling = tmp_path / "libEGL_nvidia.so.0"
-    dangling.symlink_to(tmp_path / "gone.so")
-    real = tmp_path / "libcuda.so.1"
-    real.write_bytes(b"\x7fELF\x02")
-
-    # An empty file and a symlink into one are this program's own bind targets,
-    # left behind by an earlier session's unmount.
-    assert nvidia._guest_ships_library(str(stub)) is False
-    assert nvidia._guest_ships_library(str(soname_link)) is False
-    assert nvidia._guest_ships_library(str(dangling)) is False
-    assert nvidia._guest_ships_library(str(tmp_path / "absent.so")) is False
-    assert nvidia._guest_ships_library(str(real)) is True
-
-
-# ── _walk_host_libraries ──────────────────────────────────────────────────────
 def test_walk_host_libraries_covers_subdirectories_once(tmp_path, monkeypatch):
     lib = tmp_path / "lib"
     (lib / "vdpau").mkdir(parents=True)
     (lib / "libnvidia-ml.so.1").write_bytes(b"\x7fELF\x02")
     (lib / "vdpau" / "libvdpau_nvidia.so.1").write_bytes(b"\x7fELF\x02")
+    (lib / "vdpau" / "cycle").symlink_to(lib)
     (lib / "libpng16.so.16").write_bytes(b"\x7fELF\x02")
     (tmp_path / "lib64").symlink_to(lib)
     monkeypatch.setattr(nvidia, "_HOST_LIB_ROOTS", (str(lib), str(tmp_path / "lib64")))
@@ -221,3 +181,19 @@ def test_is_wsl_missing_proc(monkeypatch):
 
     monkeypatch.setattr(builtins, "open", boom)
     assert nvidia.is_wsl() is False
+
+
+def test_wsl_nvidia_detection_requires_dxg_and_a_matching_driver(tmp_path, monkeypatch):
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    cuda = lib / "libcuda.so.1"
+    cuda.write_bytes(elf(2, 183))
+    monkeypatch.setattr(nvidia, "WSL_LIB_ROOT", str(tmp_path))
+    monkeypatch.setattr(nvidia, "is_wsl", lambda: True)
+    monkeypatch.setattr(nvidia, "get_device_cpu_arch", lambda: "x86_64")
+    monkeypatch.setattr(nvidia, "_is_character_device", lambda path: path == "/dev/dxg")
+    assert not nvidia.detect_nvidia_gpu()
+    cuda.write_bytes(elf(2, 62))
+    assert nvidia.detect_nvidia_gpu()
+    monkeypatch.setattr(nvidia, "_is_character_device", lambda path: False)
+    assert not nvidia.detect_nvidia_gpu()

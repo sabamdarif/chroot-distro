@@ -145,6 +145,7 @@ def apply_bind_mounts(
     bind_options: dict[str, str] | None = None,
     best_effort_sources: frozenset[str] = frozenset(),
     recursive_targets: tuple[str, ...] = (),
+    source_stats: dict[str, os.stat_result] | None = None,
     host_dev: bool = False,
 ) -> list[str]:
     """Mount every (source, resolved_target) bind, in order.
@@ -154,7 +155,8 @@ def apply_bind_mounts(
     source is in *best_effort_sources* (warn + skip).
 
     *bind_options* maps resolved targets to mount option strings. Return the
-    targets applied, skipping optional failures.
+    targets applied, skipping optional failures. Reopen and pin the validated
+    desktop sources in *source_stats* before mounting them.
     """
     opts_map = bind_options or {}
     run_root = os.path.join(rootfs, "run")
@@ -164,16 +166,27 @@ def apply_bind_mounts(
         holder_state.refuse_shared_authority(src)
         create = not (host_dev and dst.startswith(dev_root + os.sep))
         try:
-            mount_manager.safe_mount(
-                src,
-                dst,
-                rootfs=rootfs,
-                holder=holder,
-                recursive=dst in recursive_targets or bind_is_recursive(src, dst, run_root, use_userns=use_userns),
-                options=opts_map.get(dst, ""),
-                create=create,
-                replace_existing=dst in opts_map,
-            )
+            with contextlib.ExitStack() as stack:
+                source: str | int = src
+                expected = source_stats.get(src) if source_stats is not None and dst not in opts_map else None
+                if expected is not None:
+                    source = mount_targets.open_bind_source(src)
+                    stack.callback(os.close, source)
+                    info = os.fstat(source)
+                    if not os.path.samestat(expected, info) or (expected.st_mode, expected.st_uid, expected.st_gid) != (
+                        info.st_mode, info.st_uid, info.st_gid
+                    ):
+                        raise MountError("Desktop bind source changed before mounting")
+                mount_manager.safe_mount(
+                    source,
+                    dst,
+                    rootfs=rootfs,
+                    holder=holder,
+                    recursive=dst in recursive_targets or bind_is_recursive(src, dst, run_root, use_userns=use_userns),
+                    options=opts_map.get(dst, ""),
+                    create=create,
+                    replace_existing=dst in opts_map,
+                )
         except MountRollbackError:
             raise
         except (OSError, MountError) as exc:

@@ -1,151 +1,176 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2025-2026 Md Arif
-"""One display environment for a session, and the host paths it needs bound.
+"""Discover the invoking user's desktop environment and the host paths it needs.
 
-`resolve_display_env` merges X11, Wayland, sound and D-Bus into a single dict,
-first writer winning with X11 written first, so a variable a real X11 session
-resolved is never overwritten by a Wayland or PulseAudio fallback. Nothing here
-decides whether a passthrough is wanted; `login` asks for it.
-
-`resolve_display_socket_binds` binds the invoking user's whole
-`XDG_RUNTIME_DIR` (`/run/user/<uid>`) as one directory rather than the host
-`/run`, which would expose NetworkManager, systemd-notify and every other
-unrelated runtime socket, and rather than the individual socket files, which are
-recreated by their servers and would leave a stale bind behind. The directory's
-own ownership and modes come along, so the guest uid can traverse it, and the
-caller binds it recursively with rslave so a socket created later still appears.
-
-A D-Bus session socket living outside the runtime dir is added on its own, and
-the system bus socket is bound at its real path with the usual `/var/run -> /run`
-symlink resolved, so it lands at `/run/dbus/system_bus_socket` in the guest. Only
-paths that exist are returned, runtime dir first so a nested fallback is bound
-after the directory that contains it.
+Bind the private XDG runtime directory as a whole so socket replacements inside
+it stay visible. Outside it, share only individual socket inodes. The mount
+caller reopens each selected source without following links and verifies its
+identity before mounting. Guest environment overrides never select host sources.
 """
 
 from __future__ import annotations
 
 import os
+import re
+import stat
+from collections.abc import Callable, Collection
+from urllib.parse import quote_from_bytes, unquote_to_bytes
 
+from chroot_distro.helpers.mount_targets import open_bind_source
 from chroot_distro.helpers.sound import resolve_sound_env
 from chroot_distro.helpers.wayland import resolve_wayland_env
 from chroot_distro.helpers.x11 import (
     get_host_env_var,
     resolve_host_x11_env,
     resolve_invoking_uid,
+    socket_exists,
 )
 
-
-def _runtime_dir(uid: int) -> str:
-    """Return the XDG_RUNTIME_DIR path for *uid*."""
-    return f"/run/user/{uid}"
+_SYSTEM_BUS = "/run/dbus/system_bus_socket"
+_DBUS_PATH = re.compile(r"(?:[-0-9A-Za-z_/.*]|%[0-9A-Fa-f]{2})+")
 
 
-def _resolve_dbus_env() -> dict[str, str]:
-    """Return D-Bus session bus env vars from the host.
+def _source_info(path: str) -> os.stat_result | None:
+    try:
+        fd = open_bind_source(path)
+        try:
+            return os.fstat(fd)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError):
+        return None
 
-    Resolved variables:
-    - ``DBUS_SESSION_BUS_ADDRESS``: from host ``$DBUS_SESSION_BUS_ADDRESS``,
-      fallback ``unix:path=/run/user/<uid>/bus`` if the socket exists.
-    """
-    uid = resolve_invoking_uid()
-    runtime = get_host_env_var("XDG_RUNTIME_DIR") or _runtime_dir(uid)
-    env: dict[str, str] = {}
 
-    dbus_addr = get_host_env_var("DBUS_SESSION_BUS_ADDRESS")
-    if dbus_addr:
-        env["DBUS_SESSION_BUS_ADDRESS"] = dbus_addr
-    else:
-        bus_socket = os.path.join(runtime, "bus")
-        if os.path.exists(bus_socket):
-            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_socket}"
+def _encode_dbus_path(path: str) -> str:
+    return quote_from_bytes(os.fsencode(path), safe="/.*").replace("~", "%7E")
 
+
+def _resolve_dbus_env(runtime: str) -> dict[str, str]:
+    env = {}
+    session = get_host_env_var("DBUS_SESSION_BUS_ADDRESS")
+    if not session and runtime and socket_exists(path := os.path.join(runtime, "bus")):
+        session = f"unix:path={_encode_dbus_path(path)}"
+    if session:
+        env["DBUS_SESSION_BUS_ADDRESS"] = session
+    system = get_host_env_var("DBUS_SYSTEM_BUS_ADDRESS")
+    if not system:
+        for path in (_SYSTEM_BUS, "/var" + _SYSTEM_BUS):
+            if socket_exists(path):
+                system = f"unix:path={path}"
+                break
+    if system:
+        env["DBUS_SYSTEM_BUS_ADDRESS"] = system
     return env
 
 
-def _socket_from_dbus_address(dbus_addr: str) -> str | None:
-    """Extract a unix socket path from a DBUS_SESSION_BUS_ADDRESS value."""
-    if "unix:path=" not in dbus_addr:
-        return None
-    after = dbus_addr.split("unix:path=", 1)[1]
-    return after.split(",", 1)[0] or None
+def _map_dbus_paths(address: str, expose: Callable[[str], str]) -> str:
+    addresses = address.split(";")
+    for index, part in enumerate(addresses):
+        transport, _, fields = part.partition(":")
+        if transport != "unix":
+            continue
+        options = fields.split(",")
+        for item, option in enumerate(options):
+            key, _, value = option.partition("=")
+            if key != "path" or not _DBUS_PATH.fullmatch(value):
+                continue
+            path = os.fsdecode(unquote_to_bytes(value))
+            if path.startswith("/") and "\0" not in path:
+                target = expose(path)
+                if target != path:
+                    options[item] = f"path={_encode_dbus_path(target)}"
+        addresses[index] = transport + ":" + ",".join(options)
+    return ";".join(addresses)
 
 
-def resolve_display_socket_binds(env: dict[str, str]) -> list[str]:
-    """Return host paths to bind for --shared-display.
+def _map_pulse_paths(server: str, expose: Callable[[str], str]) -> str:
+    def replace(endpoint: re.Match[str]) -> str:
+        value = endpoint[0]
+        tag, close, address = value.partition("}") if value.startswith("{") else ("", "", value)
+        prefix = "unix:" if address.startswith("unix:") else ""
+        path = address.removeprefix(prefix)
+        if path.startswith("/"):
+            return tag + close + prefix + expose(path)
+        return value
 
-    Rather than bind-mounting the whole host /run (which exposes
-    NetworkManager, systemd-notify and other unrelated runtime sockets) OR
-    binding fragile individual socket files, bind the user's whole
-    XDG_RUNTIME_DIR (``/run/user/<uid>``) as a single directory. That
-    preserves the host directory's ownership/permissions (so the guest UID
-    can traverse it) and exposes every session socket the GUI needs
-    (Wayland, PulseAudio, PipeWire, D-Bus) while still keeping the host's
-    broad /run hidden. The caller binds this recursively with rslave so
-    sockets created after mount stay visible.
+    return re.sub(r"[^ \t\r\n]+", replace, server)
 
-    A D-Bus session socket that lives *outside* the runtime dir is added
-    individually as a fallback. Only paths that exist are returned, runtime
-    dir first so it is bound before any nested fallback.
-    """
+
+def _runtime_source(uid: int) -> tuple[str, str, os.stat_result] | None:
+    for value in (get_host_env_var("XDG_RUNTIME_DIR"), f"/run/user/{uid}"):
+        if not value.startswith("/") or "\0" in value:
+            continue
+        target = os.path.normpath("/" + value.lstrip("/"))
+        source = os.path.realpath(value)
+        if source.count("/") < 2 or target.count("/") < 2:
+            continue
+        info = _source_info(source)
+        if info is not None and stat.S_ISDIR(info.st_mode) and info.st_uid == uid and stat.S_IMODE(info.st_mode) == 0o700:
+            return source, target, info
+    return None
+
+
+def resolve_display_env(
+    overrides: Collection[str] = (),
+) -> tuple[dict[str, str], dict[tuple[str, str], os.stat_result]]:
+    """Return forwarded host defaults and validated (source, guest target) binds."""
     uid = resolve_invoking_uid()
-    runtime = env.get("XDG_RUNTIME_DIR") or get_host_env_var("XDG_RUNTIME_DIR") or _runtime_dir(uid)
-    runtime = runtime.rstrip("/")
+    runtime = _runtime_source(uid)
+    source_dir, runtime_dir = runtime[:2] if runtime is not None else ("", "")
+    binds = {}
+    if runtime is not None:
+        binds[(source_dir, runtime_dir)] = runtime[2]
 
-    binds: list[str] = []
-    if os.path.isdir(runtime):
-        binds.append(runtime)
+    def expose(path: str, *, system: bool = False) -> str:
+        if not path.startswith("/") or "\0" in path:
+            return path
+        target = os.path.normpath("/" + path.lstrip("/"))
+        source = os.path.realpath(path)
+        if source_dir and source.startswith(source_dir + "/"):
+            return runtime_dir + source[len(source_dir):]
+        info = _source_info(source)
+        if info is None or not stat.S_ISSOCK(info.st_mode) or (not system and info.st_uid != uid):
+            return path
+        if target.startswith(runtime_dir + "/") and runtime_dir:
+            target = source
+        binds[(source, target)] = info
+        return target
 
-    # D-Bus session socket outside the runtime dir (rare, but possible).
-    dbus_addr = env.get("DBUS_SESSION_BUS_ADDRESS", "")
-    dbus_socket = _socket_from_dbus_address(dbus_addr) if dbus_addr else None
-    if dbus_socket and os.path.exists(dbus_socket):
-        in_runtime = runtime and (dbus_socket == runtime or dbus_socket.startswith(runtime + os.sep))
-        if not in_runtime and dbus_socket not in binds:
-            binds.append(dbus_socket)
+    env = resolve_host_x11_env(source_dir, include_auth="XAUTHORITY" not in overrides)
+    if runtime_dir:
+        env["XDG_RUNTIME_DIR"] = runtime_dir
+    env.update(resolve_wayland_env(runtime_dir))
+    env.update(resolve_sound_env(runtime_dir))
+    env.update(_resolve_dbus_env(runtime_dir))
+    for key in overrides:
+        env.pop(key, None)
 
-    # System D-Bus socket: lives outside the runtime dir at a well-known
-    # path. Needed by apps/daemons that talk to system services (UPower,
-    # notification daemons, NetworkManager, ...). Bind it at its host path
-    # (resolving the common /var/run -> /run symlink) so it is reachable as
-    # /run/dbus/system_bus_socket inside the container.
-    for system_bus in ("/run/dbus/system_bus_socket", "/var/run/dbus/system_bus_socket"):
-        if os.path.exists(system_bus):
-            real = os.path.realpath(system_bus)
-            if real not in binds:
-                binds.append(real)
-            break
+    if wayland := env.get("WAYLAND_DISPLAY"):
+        path = os.path.join(runtime_dir, wayland)
+        mapped = expose(path)
+        if wayland.startswith("/") or (runtime_dir and (mapped != path or "XDG_RUNTIME_DIR" in overrides)):
+            env["WAYLAND_DISPLAY"] = mapped
+    if pulse := env.get("PULSE_SERVER"):
+        env["PULSE_SERVER"] = _map_pulse_paths(pulse, expose)
+    if bus := env.get("DBUS_SESSION_BUS_ADDRESS"):
+        env["DBUS_SESSION_BUS_ADDRESS"] = _map_dbus_paths(bus, expose)
+    if bus := env.get("DBUS_SYSTEM_BUS_ADDRESS"):
+        env["DBUS_SYSTEM_BUS_ADDRESS"] = _map_dbus_paths(bus, lambda path: expose(path, system=path in {
+            _SYSTEM_BUS, "/var" + _SYSTEM_BUS,
+        }))
 
-    return binds
-
-
-def resolve_display_env() -> tuple[dict[str, str], list[str]]:
-    """Return all display/sound/dbus env vars and bind paths for auth files.
-
-    Combines:
-    - X11 env (DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR) + auth bind paths
-    - Wayland env (WAYLAND_DISPLAY, XDG_SESSION_TYPE, XDG_CURRENT_DESKTOP, DESKTOP_SESSION)
-    - Sound env (PULSE_SERVER)
-    - D-Bus env (DBUS_SESSION_BUS_ADDRESS)
-
-    Returns:
-        (env_dict, bind_paths): env_dict maps var names to values,
-        bind_paths lists host paths that must be bind-mounted for X11 auth.
-    """
-    env, bind_paths = resolve_host_x11_env()
-
-    wayland_env = resolve_wayland_env()
-    for key, val in wayland_env.items():
-        if key not in env:
-            env[key] = val
-
-    sound_env = resolve_sound_env()
-    for key, val in sound_env.items():
-        if key not in env:
-            env[key] = val
-
-    dbus_env = _resolve_dbus_env()
-    for key, val in dbus_env.items():
-        if key not in env:
-            env[key] = val
-
-    return env, bind_paths
+    if not {"PIPEWIRE_RUNTIME_DIR", "PIPEWIRE_REMOTE"}.intersection(overrides):
+        remote = get_host_env_var("PIPEWIRE_REMOTE")
+        pipewire_runtime = get_host_env_var("PIPEWIRE_RUNTIME_DIR") or runtime_dir
+        if remote == "internal":
+            env["PIPEWIRE_REMOTE"] = remote
+        elif pipewire_runtime or remote.startswith("/"):
+            path = os.path.join(pipewire_runtime, remote or "pipewire-0")
+            mapped = expose(path)
+            if remote.startswith("/") or mapped != path:
+                env["PIPEWIRE_REMOTE"] = mapped
+            elif remote:
+                env["PIPEWIRE_REMOTE"] = remote
+            if pipewire_runtime and (pipewire_runtime != runtime_dir or "XDG_RUNTIME_DIR" in overrides):
+                env["PIPEWIRE_RUNTIME_DIR"] = pipewire_runtime
+    return env, binds

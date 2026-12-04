@@ -1,260 +1,182 @@
 import os
-from unittest.mock import patch
+import socket
+from types import SimpleNamespace
 
-from chroot_distro.helpers.x11 import (
-    GUEST_XAUTHORITY_PATH,
-    guest_can_read_auth,
-    provision_guest_xauthority,
-    resolve_host_x11_env,
-    resolve_invoking_uid,
-    x11_auth_bind_path,
-)
+import pytest
+
+from chroot_distro.helpers import x11, xauthority
 
 
-def test_resolve_invoking_uid_sudo():
-    with patch.dict(os.environ, {"SUDO_UID": "1000"}, clear=False):
-        assert resolve_invoking_uid() == 1000
+def entry(number=b"1", address=b"", data=b"fixture", family=xauthority.FAMILY_LOCAL):
+    return xauthority.XauthEntry(family, address, number, b"MIT-MAGIC-COOKIE-1", data)
 
 
-def test_resolve_invoking_uid_fallback():
-    with patch.dict(os.environ, {}, clear=True), patch("os.getuid", return_value=1001):
-        assert resolve_invoking_uid() == 1001
+@pytest.fixture
+def credentials(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    path = home / ".Xauthority"
+    monkeypatch.setattr(x11, "_invoking_home", lambda uid: str(home))
+    monkeypatch.setattr(x11, "get_invoking_env", lambda: {})
+    monkeypatch.delenv("XAUTHLOCALHOSTNAME", raising=False)
+    return path
 
 
-def test_resolve_host_x11_env_from_environ(tmp_path):
-    home = tmp_path / "home" / "alice"
-    home.mkdir(parents=True)
-    xauth = home / ".Xauthority"
-    xauth.write_text("cookie")
-
-    with (
-        patch.dict(
-            os.environ,
-            {
-                "DISPLAY": ":1",
-                "XAUTHORITY": str(xauth),
-                "XDG_RUNTIME_DIR": "/run/user/1000",
-            },
-            clear=True,
-        ),
-        patch("chroot_distro.helpers.x11.resolve_invoking_uid", return_value=1000),
-        patch("chroot_distro.helpers.x11._invoking_home", return_value=str(home)),
-    ):
-        env, binds = resolve_host_x11_env()
-
-    assert env["DISPLAY"] == ":1"
-    assert env["XAUTHORITY"] == str(xauth)
-    assert env["XDG_RUNTIME_DIR"] == "/run/user/1000"
-    assert binds == [str(xauth)]
+def test_resolve_invoking_uid(monkeypatch):
+    monkeypatch.setenv("SUDO_UID", "1310")
+    assert x11.resolve_invoking_uid() == 1310
+    monkeypatch.setenv(x11.INVOKING_UID_ENV, "1850")
+    assert x11.resolve_invoking_uid() == 1850
 
 
-def test_resolve_host_x11_env_runtime_xauthority_no_extra_bind():
-    xauth = "/run/user/1000/.mutter-Xwaylandauth.ABC"
-
-    with (
-        patch.dict(os.environ, {"DISPLAY": ":1", "XAUTHORITY": xauth}, clear=True),
-        patch("chroot_distro.helpers.x11.resolve_invoking_uid", return_value=1000),
-        patch("chroot_distro.helpers.x11._invoking_home", return_value="/home/alice"),
-        patch("os.path.isfile", return_value=True),
-        patch("os.path.isdir", side_effect=lambda p: p == "/run/user/1000"),
-    ):
-        env, binds = resolve_host_x11_env()
-
-    assert env["XAUTHORITY"] == xauth
-    assert env["XDG_RUNTIME_DIR"] == "/run/user/1000"
-    assert binds == []
+def test_sudo_recovers_display_and_explicit_xauthority(credentials, monkeypatch):
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("XAUTHORITY", raising=False)
+    monkeypatch.setattr(x11, "get_invoking_env", lambda: {"DISPLAY": ":7", "XAUTHORITY": str(credentials)})
+    assert x11.resolve_host_x11_env("") == {"DISPLAY": ":7", "XAUTHORITY": str(credentials)}
+    assert x11.resolve_host_x11_env("", include_auth=False) == {"DISPLAY": ":7"}
 
 
-def test_resolve_host_x11_env_sudo_fallback(tmp_path):
-    home = tmp_path / "home" / "alice"
-    home.mkdir(parents=True)
-    xauth = home / ".Xauthority"
-    xauth.write_text("cookie")
-    runtime = tmp_path / "run" / "user" / "1000"
-    runtime.mkdir(parents=True)
-
-    with (
-        patch.dict(os.environ, {"SUDO_UID": "1000"}, clear=True),
-        patch("chroot_distro.helpers.x11.get_invoking_env", return_value={}),
-        patch("chroot_distro.helpers.x11.resolve_invoking_uid", return_value=1000),
-        patch("chroot_distro.helpers.x11._invoking_home", return_value=str(home)),
-        patch("os.path.isdir", side_effect=lambda p: p == "/run/user/1000" or str(p).endswith("1000")),
-        patch("os.path.isfile", side_effect=lambda p: str(p).endswith(".Xauthority")),
-    ):
-        env, _binds = resolve_host_x11_env()
-
-    assert env["XDG_RUNTIME_DIR"] == "/run/user/1000"
-    assert env["XAUTHORITY"] == os.path.join(str(home), ".Xauthority")
+def test_fallback_display_requires_socket(monkeypatch):
+    monkeypatch.setattr(x11, "get_host_env_var", lambda var: "")
+    monkeypatch.setattr(x11, "socket_exists", lambda path: path == "/x11/X0")
+    assert x11.resolve_host_display("/missing") == ""
+    assert x11.resolve_host_display("/x11") == ":0"
 
 
-def test_x11_auth_bind_path_rejects_unsafe(tmp_path):
-    unsafe = tmp_path / "etc" / "shadow"
-    unsafe.parent.mkdir(parents=True)
-    unsafe.write_text("nope")
-
-    with (
-        patch("chroot_distro.helpers.x11.resolve_invoking_uid", return_value=1000),
-        patch("chroot_distro.helpers.x11._invoking_home", return_value=str(tmp_path / "home")),
-    ):
-        assert x11_auth_bind_path(str(unsafe)) is None
-
-
-def test_guest_can_read_auth_owner():
-    with patch("os.stat") as mock_stat:
-        mock_stat.return_value.st_uid = 1000
-        mock_stat.return_value.st_mode = 0o600
-        assert guest_can_read_auth(1000, "/home/user/.Xauthority") is True
+def test_selected_cookie_matches_display_and_host(credentials):
+    xauthority.write_xauthority(str(credentials), [
+        entry(number=b"2", family=xauthority.FAMILY_WILD),
+        entry(number=b"", data=b"any", family=xauthority.FAMILY_WILD),
+        entry(address=b"another-host"),
+        entry(address=os.fsencode(socket.gethostname()), data=b"exact"),
+    ])
+    entries = x11.read_display_cookie(str(credentials), "", "unix:1.2")
+    assert [(item.family, item.address, item.number, item.data) for item in entries] == [
+        (xauthority.FAMILY_WILD, b"", b"1", b"exact"),
+        (xauthority.FAMILY_WILD, b"", b"1", b"any"),
+    ]
+    assert not x11.read_display_cookie(str(credentials), "", "broken")
+    assert not x11.read_display_cookie(str(credentials), "", "remote:1")
 
 
-def test_guest_can_read_auth_world_readable():
-    with patch("os.stat") as mock_stat:
-        mock_stat.return_value.st_uid = 0
-        mock_stat.return_value.st_mode = 0o604
-        assert guest_can_read_auth(1000, "/tmp/.Xauthority") is True
+def test_xwayland_discovery_uses_matching_display(tmp_path, credentials, monkeypatch):
+    runtime = tmp_path / "run"
+    runtime.mkdir(mode=0o700)
+    older = runtime / ".mutter-Xwaylandauth.older"
+    newer = runtime / ".mutter-Xwaylandauth.newer"
+    xauthority.write_xauthority(str(older), [entry(b"1")])
+    xauthority.write_xauthority(str(newer), [entry(b"2")])
+    os.utime(older, (2, 2))
+    os.utime(newer, (5, 5))
+    monkeypatch.setattr(x11, "get_host_env_var", lambda var: ":1.0" if var == "DISPLAY" else "")
+    assert x11.resolve_host_x11_env(str(runtime))["XAUTHORITY"] == str(older)
 
 
-def test_guest_can_read_auth_denied():
-    with patch("os.stat") as mock_stat:
-        mock_stat.return_value.st_uid = 1000
-        mock_stat.return_value.st_mode = 0o600
-        assert guest_can_read_auth(1001, "/home/user/.Xauthority") is False
+@pytest.mark.parametrize("kind", ["external", "fifo", "directory", "loop"])
+def test_unauthorized_or_nonregular_source_is_ignored(credentials, tmp_path, kind):
+    if kind == "external":
+        outside = tmp_path / "outside"
+        xauthority.write_xauthority(str(outside), [entry()])
+        credentials.symlink_to(outside)
+    elif kind == "fifo":
+        os.mkfifo(credentials)
+    elif kind == "directory":
+        credentials.mkdir()
+    else:
+        credentials.symlink_to(credentials.name)
+    assert x11.read_display_cookie(str(credentials), "", ":1") == []
 
 
-def test_get_bindings_x11_auth_binds():
-    from chroot_distro.commands.login.bindings import get_bindings
+def test_source_replacement_is_not_followed(credentials, tmp_path, monkeypatch):
+    xauthority.write_xauthority(str(credentials), [entry()])
+    outside = tmp_path / "outside"
+    xauthority.write_xauthority(str(outside), [entry()])
+    source_check = x11._is_safe_auth_path
 
-    xauth = "/home/alice/.Xauthority"
-    with patch("os.path.exists", return_value=True), patch("chroot_distro.commands.login.bindings.IS_TERMUX", False):
-        binds, _ = get_bindings(
-            rootfs="/fake/rootfs",
-            shared_display=True,
-            display_auth_binds=[xauth],
-        )
-    srcs = {src for src, _ in binds}
-    assert xauth in srcs
-    assert "/tmp/.X11-unix" in srcs
+    def check(*args):
+        allowed = source_check(*args)
+        credentials.unlink()
+        credentials.symlink_to(outside)
+        return allowed
+
+    monkeypatch.setattr(x11, "_is_safe_auth_path", check)
+    assert not x11.read_display_cookie(str(credentials), "", ":1")
 
 
-def test_provision_guest_xauthority(tmp_path):
-    import socket
-    import struct
+def test_opened_cookie_is_read_before_source_replacement(credentials, monkeypatch):
+    xauthority.write_xauthority(str(credentials), [entry()])
+    read = x11.read_xauthority
 
-    rootfs = tmp_path / "rootfs"
-    rootfs.mkdir()
-    host_xauth = tmp_path / "host.xauth"
+    def replace(fd):
+        credentials.unlink()
+        xauthority.write_xauthority(str(credentials), [entry(data=b"replacement")])
+        return read(fd)
 
-    # Build a real .Xauthority binary entry for display :1
-    # Format: family(uint16) + len-prefixed address + len-prefixed number
-    #         + len-prefixed name + len-prefixed data
-    hostname = socket.gethostname().encode("ascii", errors="replace")
-    number = b"1"
-    name = b"MIT-MAGIC-COOKIE-1"
-    data = b"\xde\xad\xbe\xef" * 4  # 16-byte cookie
+    monkeypatch.setattr(x11, "read_xauthority", replace)
+    assert x11.read_display_cookie(str(credentials), "", ":1")[0].data == b"fixture"
 
-    entry = (
-        struct.pack(">H", 256)  # FAMILY_LOCAL
-        + struct.pack(">H", len(hostname))
-        + hostname
-        + struct.pack(">H", len(number))
-        + number
-        + struct.pack(">H", len(name))
-        + name
-        + struct.pack(">H", len(data))
-        + data
-    )
-    host_xauth.write_bytes(entry)
 
-    guest_file = rootfs / "var" / "tmp" / ".chroot-distro-xauthority"
+@pytest.fixture
+def dev_tmpfs(tmp_path, monkeypatch):
+    root = tmp_path / "guest"
+    dev = root / "dev"
+    dev.mkdir(parents=True)
+    monkeypatch.setattr(x11.mount_manager, "_mount_fs_and_options", lambda path: ("tmpfs", ""))
+    fstat = x11.os.fstat
+    owners = []
 
-    with (
-        patch("os.fchown"),
-        patch("chroot_distro.helpers.x11._invoking_home", return_value=str(tmp_path)),
-        patch("os.path.isfile", return_value=True),
-    ):
-        root_fd = os.open(rootfs, os.O_DIRECTORY)
+    def stat_fd(fd):
+        info = fstat(fd)
+        if info.st_ino != dev.stat().st_ino:
+            return info
+        return SimpleNamespace(st_dev=-19, st_ino=info.st_ino, st_mode=info.st_mode)
+
+    monkeypatch.setattr(x11.os, "fstat", stat_fd)
+    monkeypatch.setattr(x11.os, "fchown", lambda fd, uid, gid: owners.append((fstat(fd).st_ino, uid, gid)))
+    return root, owners
+
+
+@pytest.mark.parametrize("namespaced", [False, True])
+def test_overlapping_sessions_keep_separate_cookies(dev_tmpfs, namespaced):
+    root, owners = dev_tmpfs
+
+    def in_holder(callback, *, prepare):
+        fd = prepare()
         try:
-            result = provision_guest_xauthority(
-                root_fd,
-                host_xauthority=str(host_xauth),
-                display=":1",
-                guest_uid=1001,
-                guest_gid=1001,
-            )
+            return callback(fd)
         finally:
-            os.close(root_fd)
+            os.close(fd)
 
-    assert result == GUEST_XAUTHORITY_PATH
-    assert guest_file.is_file()
-    assert oct(guest_file.stat().st_mode & 0o777) == "0o600"
-
-
-def test_provision_guest_xauthority_no_xauth(tmp_path):
-    """When the host .Xauthority file has no matching entries, return None."""
-    rootfs = tmp_path / "rootfs"
-    rootfs.mkdir()
-    host_xauth = tmp_path / "host.xauth"
-    # Write an empty file, no entries to extract.
-    host_xauth.write_bytes(b"")
-
-    with (
-        patch("os.path.isfile", return_value=True),
-        patch("chroot_distro.helpers.x11._invoking_home", return_value=str(tmp_path)),
-    ):
-        root_fd = os.open(rootfs, os.O_DIRECTORY)
-        try:
-            assert provision_guest_xauthority(
-                root_fd,
-                host_xauthority=str(host_xauth),
-                display=":1",
-                guest_uid=1001,
-                guest_gid=1001,
-            ) is None
-        finally:
-            os.close(root_fd)
+    holder = SimpleNamespace(call=in_holder) if namespaced else None
+    one = x11.provision_guest_xauthority(str(root), holder, entries=[entry(data=b"one")], guest_uid=123, guest_gid=314)
+    two = x11.provision_guest_xauthority(str(root), holder, entries=[entry(data=b"two")], guest_uid=456, guest_gid=271)
+    assert one and two and one != two
+    for path, data, ids in ((one, b"one", (123, 314)), (two, b"two", (456, 271))):
+        dest = root / path.lstrip("/")
+        assert dest.stat().st_mode & 0o777 == 0o600
+        assert (dest.stat().st_ino, *ids) in owners
+        assert xauthority.read_xauthority(str(dest))[0].data == data
 
 
-def test_discover_runtime_xauthority(tmp_path):
-    from chroot_distro.helpers.x11 import _discover_runtime_xauthority
-
-    runtime = tmp_path / "run" / "user" / "1000"
-    runtime.mkdir(parents=True)
-    older = runtime / ".mutter-Xwaylandauth.old"
-    newer = runtime / ".mutter-Xwaylandauth.new"
-    older.write_text("a")
-    newer.write_text("b")
-
-    with (
-        patch("chroot_distro.helpers.x11.os.path.isdir", return_value=True),
-        patch(
-            "chroot_distro.helpers.x11.glob.glob",
-            side_effect=lambda pattern: [str(older), str(newer)] if "mutter-Xwaylandauth" in pattern else [],
-        ),
-        patch("chroot_distro.helpers.x11.os.path.isfile", return_value=True),
-        patch(
-            "chroot_distro.helpers.x11.os.path.getmtime",
-            side_effect=lambda p: 1.0 if str(p).endswith("old") else 2.0,
-        ),
-    ):
-        assert _discover_runtime_xauthority(1000) == str(newer)
+@pytest.mark.parametrize("symlink", [False, True])
+def test_cookie_requires_private_dev_mount(tmp_path, symlink):
+    root = tmp_path / "guest"
+    root.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if symlink:
+        (root / "dev").symlink_to(outside)
+    else:
+        (root / "dev").mkdir()
+    assert x11.provision_guest_xauthority(str(root), None, entries=[entry()], guest_uid=1, guest_gid=1) is None
+    assert not list(outside.iterdir())
+    if not symlink:
+        assert not list((root / "dev").iterdir())
 
 
-def test_get_host_env_var():
-    from chroot_distro.helpers.x11 import get_host_env_var
-
-    # 1. Variable is in os.environ
-    with patch.dict(os.environ, {"TEST_VAR": "env_val"}, clear=True):
-        assert get_host_env_var("TEST_VAR", "fallback") == "env_val"
-
-    # 2. Variable is in invoking_env
-    with (
-        patch.dict(os.environ, {}, clear=True),
-        patch("chroot_distro.helpers.x11.get_invoking_env", return_value={"TEST_VAR": "invoking_val"}),
-    ):
-        assert get_host_env_var("TEST_VAR", "fallback") == "invoking_val"
-
-    # 3. Variable is in neither, returns fallback
-    with (
-        patch.dict(os.environ, {}, clear=True),
-        patch("chroot_distro.helpers.x11.get_invoking_env", return_value={}),
-    ):
-        assert get_host_env_var("TEST_VAR", "fallback") == "fallback"
+def test_host_settings_recovered_from_invoking_environment(monkeypatch):
+    monkeypatch.delenv("DISPLAY", raising=False)
+    monkeypatch.delenv("XAUTHORITY", raising=False)
+    monkeypatch.setattr(x11, "get_invoking_env", lambda: {"DISPLAY": ":24", "XAUTHORITY": "/desktop/auth"})
+    assert x11.resolve_host_x11_env("") == {"DISPLAY": ":24", "XAUTHORITY": "/desktop/auth"}
