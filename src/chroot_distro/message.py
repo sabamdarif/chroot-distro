@@ -16,11 +16,10 @@ skips the TTY gate for the same reason: a caller parsing the document never sees
 the prompt the gate protects. Both envelopes it builds carry `JSON_SCHEMA_VERSION`,
 so every document a consumer can receive says which schema it speaks.
 
-Colours are resolved once at import (`C`), off a TTY check and `CD_FORCE_NO_COLORS`,
-so no caller has to ask; the tables are keyed by name so `C['BLUE']` is either the
-escape or the empty string. Quiet mode splits the two log levels: `log_info` goes
-silent under it, `log_error` never does. `msg` clears a partial progress line
-first, since `progress.py` leaves the cursor mid-line.
+Colours are resolved once at import (`C`) using a TTY check and `CD_FORCE_NO_COLORS`.
+`log_info` goes silent under quiet mode. Warnings and errors stay visible and
+escape their text before adding colour. `msg` accepts formatted text and clears a
+partial progress line first, since `progress.py` leaves the cursor mid-line.
 
 `quote_path` is the escaping boundary for text this program did not choose, and
 its own docstring says what it defends against. Pass the untrusted name through
@@ -105,7 +104,7 @@ def _init_colors() -> dict:
 C = _init_colors()
 
 
-def tty_safe_for_writes() -> bool:
+def tty_safe_for_writes(stream: TextIO | None = None) -> bool:
     """Return False when stderr's TTY is currently being used by another
     process for interactive input (a password prompt or a full-screen
     curses UI). Return True otherwise.
@@ -113,7 +112,7 @@ def tty_safe_for_writes() -> bool:
     if termios is None:
         return True
     try:
-        fd = sys.stderr.fileno()
+        fd = (sys.stderr if stream is None else stream).fileno()
     except (AttributeError, OSError, ValueError):
         return True
     try:
@@ -196,6 +195,16 @@ def emit_json_error(command: str, text: str) -> None:
     emit_json(command, {"error": text})
 
 
+def report_cli_error(text: str, json_command: str | None = None) -> None:
+    """Report the error on stderr even if its JSON document cannot be written."""
+    try:
+        if json_command is not None:
+            emit_json_error(json_command, text)
+    finally:
+        msg()
+        crit_error(text)
+
+
 def msg(*args):
     """Print *args* to stderr after clearing any partial progress line."""
     if not tty_safe_for_writes():
@@ -215,17 +224,17 @@ def log_info(text: str) -> None:
 
 def log_error(text: str) -> None:
     """Emit a `[!] text` error line. Always shown, even under --quiet."""
-    msg(f"{C['BLUE']}[{C['RED']}!{C['BLUE']}] {C['CYAN']}{text}{C['RST']}")
+    msg(f"{C['BLUE']}[{C['RED']}!{C['BLUE']}] {C['CYAN']}{escape_controls(text)}{C['RST']}")
 
 
 def warn(text: str) -> None:
     """Emit a 'Warning: text' line in yellow."""
-    msg(f"{C['BYELLOW']}Warning: {C['YELLOW']}{text}{C['RST']}")
+    msg(f"{C['BYELLOW']}Warning: {C['YELLOW']}{escape_controls(text)}{C['RST']}")
 
 
 def crit_error(text: str) -> None:
     """Emit an 'Error: text' line in red."""
-    msg(f"{C['BRED']}Error: {C['RED']}{text}{C['RST']}")
+    msg(f"{C['BRED']}Error: {C['RED']}{escape_controls(text)}{C['RST']}")
 
 
 _CONTROL_ESCAPES = {

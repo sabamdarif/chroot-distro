@@ -166,6 +166,24 @@ def test_guest_argument_cannot_fill_a_host_option_value(capsys):
     assert "expected one argument" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("command", ["copy", "cp", "sync"])
+@pytest.mark.parametrize(
+    ("tokens", "paths", "extra"),
+    [
+        (["--", "source", "--"], ("source", "--"), []),
+        (["source", "--", "--"], ("source", "--"), []),
+        (["--", "--", "--"], ("--", "--"), []),
+        (["--", "source", "--help", "--"], ("source", "--help"), ["--"]),
+    ],
+)
+def test_parser_keeps_literal_positional_separators(command, tokens, paths, extra):
+    args, unknown = build_parser().parse_known_args(["--", command, "--chown=--", *tokens])
+    assert (args.source, args.destination) == paths
+    assert args.chown == "--"
+    assert args.help is False
+    assert unknown == extra
+
+
 @pytest.mark.parametrize("user_option", ["--user=--", "-u=--", "-u--"])
 def test_parser_keeps_attached_literal_separator(user_option):
     args = build_parser().parse_args(["login", "box", user_option, "--env=--", "--", "echo"])

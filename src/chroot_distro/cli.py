@@ -46,10 +46,9 @@ from chroot_distro.exceptions import ChrootDistroError
 from chroot_distro.message import (
     StdoutError,
     crit_error,
-    emit_json_error,
-    escape_controls,
     msg,
     print_version,
+    report_cli_error,
     set_quiet,
     stdout_output,
 )
@@ -237,13 +236,10 @@ def _run() -> None:
             command_help()
         sys.exit(0)
 
-    json_mode = getattr(args, "json", False)
+    json_command = canonical if getattr(args, "json", False) else None
 
     def report_error(text: str) -> None:
-        if json_mode:
-            emit_json_error(canonical, text)
-        msg()
-        crit_error(escape_controls(text))
+        report_cli_error(text, json_command)
 
     if unknown:
         from chroot_distro.commands.help import HELP_COMMANDS

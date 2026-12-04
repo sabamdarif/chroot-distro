@@ -73,7 +73,7 @@ from chroot_distro.helpers.rootfs import (
     write_resolv_conf,
 )
 from chroot_distro.locking import ContainerLock
-from chroot_distro.message import C, crit_error, escape_controls, log_error, log_info, msg, quote_path
+from chroot_distro.message import C, crit_error, is_quiet, log_error, log_info, msg, quote_path
 from chroot_distro.names import is_valid_name, require_valid_name
 from chroot_distro.paths import (
     container_incomplete_marker,
@@ -314,6 +314,7 @@ def _run_install(
     reset_from: tuple[int, int | None] | None = None,
 ) -> None:
     """Install under the container lock, optionally replacing a pinned rootfs."""
+    quiet = is_quiet()
     rootfs_dir = container_rootfs(install_name)
     incomplete_marker = container_incomplete_marker(install_name)
 
@@ -341,13 +342,15 @@ def _run_install(
             incomplete = True
 
         if rootfs_fd is not None and not incomplete:
-            msg()
+            if not quiet:
+                msg()
             crit_error(f"container '{install_name}' already exists. Specify a different name with '--name NAME'.")
-            msg()
-            _print_start_hints(install_name, container_fd, rootfs_fd)
-            _hint("Reinstall:", f"{PROGRAM_NAME} reset {install_name}")
-            _hint("Uninstall:", f"{PROGRAM_NAME} remove {install_name}")
-            msg()
+            if not quiet:
+                msg()
+                _print_start_hints(install_name, container_fd, rootfs_fd)
+                _hint("Reinstall:", f"{PROGRAM_NAME} reset {install_name}")
+                _hint("Uninstall:", f"{PROGRAM_NAME} remove {install_name}")
+                msg()
             sys.exit(1)
 
         if local_path is not None:
@@ -414,7 +417,7 @@ def _run_install(
                 with atomic_write(manifest_leaf, mode=0o644, dir_fd=container_fd) as fh:
                     json.dump(manifest_data, fh, indent=2)
             except OSError as exc:
-                crit_error(f"could not write manifest.json for '{install_name}': {escape_controls(str(exc))}")
+                crit_error(f"could not write manifest.json for '{install_name}': {exc}")
                 sys.exit(1)
 
         try:
@@ -441,13 +444,14 @@ def _run_install(
         interrupted = True
     except (EOFError, OSError, tarfile.TarError, RuntimeError, MountError) as exc:
         clear_bar()
-        log_error(f"Failed to install: {escape_controls(str(exc))}")
+        log_error(f"Failed to install: {exc}")
         sys.exit(1)
     else:
         log_info("Finished installation.")
-        msg()
-        _print_start_hints(install_name, container_fd, rootfs_fd)
-        msg()
+        if not quiet:
+            msg()
+            _print_start_hints(install_name, container_fd, rootfs_fd)
+            msg()
     finally:
         if rootfs_fd is not None:
             os.close(rootfs_fd)

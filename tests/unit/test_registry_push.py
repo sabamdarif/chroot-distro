@@ -63,6 +63,7 @@ def registry(tmp_path, monkeypatch, request):
 
     blobs, manifests, events = {}, [], []
     before_receiving_blob = Mock()
+    manifest_digest = Mock(side_effect=_digest)
     session = REPO + "/blobs/uploads/session"
 
     def open_request(req, **_kwargs):
@@ -94,7 +95,7 @@ def registry(tmp_path, monkeypatch, request):
         assert manifest["config"]["digest"] in blobs
         assert all(layer["digest"] in blobs for layer in manifest["layers"])
         manifests.append(manifest)
-        return response(201, **{"Docker-Content-Digest": _digest(req.data)})
+        return response(201, **{"Docker-Content-Digest": manifest_digest(req.data)})
 
     monkeypatch.setattr(push, "auth_opener", lambda: SimpleNamespace(open=open_request))
 
@@ -104,7 +105,7 @@ def registry(tmp_path, monkeypatch, request):
 
     return SimpleNamespace(
         blobs=blobs, manifests=manifests, events=events, run_cli=run_cli, authenticate=authenticate,
-        layers_dir=layers_dir, before_receiving_blob=before_receiving_blob,
+        layers_dir=layers_dir, before_receiving_blob=before_receiving_blob, manifest_digest=manifest_digest,
     )
 
 
@@ -136,6 +137,20 @@ def _layer_image(data):
     manifest, config = build_manifest_and_config({}, [layer, layer], PLATFORM)
     cache.save_manifest_cache(REF, PLATFORM, manifest, "project/image", config)
     return digest, Path(cache.layer_cache_path(digest))
+
+
+def test_push_escapes_reported_digest(registry, capsys):
+    data = b"fixture layer"
+    _, path = _layer_image(data)
+    path.write_bytes(data)
+    registry.manifest_digest.side_effect = lambda _: "sha256:reported\x1b[2J\u202e"
+
+    registry.run_cli("push", "-a", "amd64", REF)
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert r"sha256:reported\e[2J\u202e" in err
+    assert "\x1b[2J" not in err and "\u202e" not in err
 
 
 def test_push_sends_a_verified_snapshot_and_keeps_duplicate_manifest_positions(registry):

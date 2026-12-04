@@ -18,7 +18,8 @@ The `login` and `run` sub-parsers split off guest arguments at a literal `--`
 before argparse can treat them as host arguments. Bare login command words
 parsed before that separator come first in the guest command. The JSON
 sub-parsers take only switches and positionals, so they can recognise a request
-for JSON before argparse reports an error. `-V` defers the
+for JSON before argparse reports an error. On Python 3.10, literal `--` values
+are preserved through argparse's separator handling. `-V` defers the
 `importlib.metadata` lookup to use time.
 """
 
@@ -28,9 +29,13 @@ from collections.abc import Iterable
 from typing import Any, NoReturn, TypeVar, cast, overload
 
 from chroot_distro.constants import PROGRAM_NAME
-from chroot_distro.message import crit_error, emit_json_error, escape_controls, msg, print_version
+from chroot_distro.message import msg, print_version, report_cli_error
 
 _NamespaceT = TypeVar("_NamespaceT")
+
+
+class _LiteralSeparator(str):
+    """A positional `--` masked until argparse converts or returns it."""
 
 
 def strip_global_separator(argv: list[str]) -> list[str]:
@@ -81,9 +86,15 @@ class _CdArgumentParser(argparse.ArgumentParser):
         self._json_requested = self.get_default("json") is not None and any(
             token.partition("=")[0] in ("--j", "--js", "--jso", "--json") for token in before_separator
         )
+        host_args = before_separator if split_guest else argv
+        # Python 3.10 removes a literal `--` from each positional action's slice.
+        if sys.version_info < (3, 11) and self._cd_command and not split_guest and sep_idx < len(argv):
+            host_args = argv[:sep_idx + 1] + [
+                _LiteralSeparator("\0") if arg == "--" else arg for arg in argv[sep_idx + 1:]
+            ]
         try:
             parse_namespace = argparse.Namespace() if namespace is None else namespace
-            parsed, unknown = super().parse_known_args(before_separator if split_guest else argv, parse_namespace)
+            parsed, unknown = super().parse_known_args(host_args, parse_namespace)
         finally:
             self._json_requested = previous_json
         if split_guest:
@@ -93,7 +104,10 @@ class _CdArgumentParser(argparse.ArgumentParser):
                 parsed_args.login_cmd = parsed_args.login_cmd + guest_args
             else:
                 parsed_args.run_args = guest_args
-        return parsed, unknown
+        return parsed, ["--" if isinstance(arg, _LiteralSeparator) else arg for arg in unknown]
+
+    def _get_value(self, action: argparse.Action, arg_string: str) -> Any:
+        return super()._get_value(action, "--" if isinstance(arg_string, _LiteralSeparator) else arg_string)
 
     # Python 3.10 removes attached `--` values as if they were positional separators.
     def _get_values(self, action: argparse.Action, arg_strings: list[str]) -> Any:
@@ -111,11 +125,7 @@ class _CdArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         from chroot_distro.commands.help import HELP_COMMANDS
 
-        message = escape_controls(message)
-        if self._json_requested and self._cd_command:
-            emit_json_error(self._cd_command, message)
-        msg()
-        crit_error(message)
+        report_cli_error(message, self._cd_command if self._json_requested else None)
         if self._cd_command and self._cd_command in HELP_COMMANDS:
             HELP_COMMANDS[self._cd_command]()
         msg()

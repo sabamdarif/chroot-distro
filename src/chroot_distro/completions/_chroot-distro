@@ -14,8 +14,9 @@
 # A named directory or scalar can shadow the root account in Zsh.
 _chroot_distro_containers() {
 	local base d name LC_ALL=C
-	if _chroot_distro_is_termux; then
-		base="${TERMUX__PREFIX:-/data/data/com.termux/files/usr}/var/lib"
+	local prefix="${TERMUX__PREFIX-/data/data/${TERMUX_APP__PACKAGE_NAME-com.termux}/files/usr}"
+	if _chroot_distro_is_termux "$prefix"; then
+		base="${prefix:+$prefix/}var/lib"
 	elif [[ -n "${XDG_DATA_HOME:-}" ]]; then
 		base="${XDG_DATA_HOME}"
 	elif ((EUID == 0)) && [[ -v HOME ]]; then
@@ -44,11 +45,13 @@ _chroot_distro_containers() {
 # Returns 0 (true) when at least two of three independent indicators match.
 # ---------------------------------------------------------------------------
 _chroot_distro_is_termux() {
-	local score=0
-	[[ -f /system/build.prop || -d /data/app ]] && ((score++))
-	[[ -n "${TERMUX_APP__APP_VERSION_NAME}" || -n "${TERMUX_VERSION}" ]] && ((score++))
-	local prefix="${TERMUX__PREFIX:-/data/data/com.termux/files/usr}"
-	[[ -r "${prefix}" && -x "${prefix}" ]] && ((score++))
+	local score=0 release
+	if [[ -e /system/build.prop || -e /data/app ]] ||
+		{ [[ -r /proc/sys/kernel/osrelease ]] && read -r release </proc/sys/kernel/osrelease && [[ ${(L)release} == *android* ]]; }; then
+		((score += 1))
+	fi
+	[[ -n "${TERMUX_APP__APP_VERSION_NAME-}" || -n "${TERMUX_VERSION-}" ]] && ((score += 1))
+	[[ -r "$1" && -x "$1" ]] && ((score += 1))
 	((score >= 2))
 }
 

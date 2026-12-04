@@ -2,6 +2,8 @@ import os
 import sys
 from unittest.mock import patch
 
+import pytest
+
 from chroot_distro.message import (
     _init_colors,
     crit_error,
@@ -114,3 +116,18 @@ def test_quote_path():
     assert quote_path("\x1b[2K/fake") == "\\e[2K/fake"
     assert quote_path("a\x01b\x7f") == "a\\x01b\\x7f"
     assert quote_path("café\x9b\u202e\udcff") == r"café\x9b\u202e\udcff"
+
+
+@pytest.mark.parametrize("emit", [crit_error, log_error, warn])
+def test_diagnostics_escape_controls_before_styling(emit, monkeypatch, capsys):
+    from chroot_distro import message
+
+    monkeypatch.setattr(message, "_quiet", True)
+    monkeypatch.setattr(message, "C", message._COLORS)
+    emit("guest\x1b[2J\n\u202e")
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert r"guest\e[2J\n\u202e" in err
+    assert "\x1b[0m" in err
+    assert "\x1b[2J" not in err

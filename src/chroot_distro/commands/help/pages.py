@@ -178,7 +178,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
                 "Default 'auto' picks tty when stderr is a terminal.",
             ),
             ("-v, --verbose", "Echo each instruction and stream RUN output to the terminal."),
-            ("-q, --quiet", "Suppress non-error output. Mutually exclusive with --verbose."),
+            ("-q, --quiet", "Hide progress and informational output. Mutually exclusive with --verbose."),
         ],
         "examples": [
             f"{PROGRAM_NAME} build -t myapp:1.0 .",
@@ -288,7 +288,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
                 "Allow untrusted certificates and plain HTTP for a registry you trust. "
                 "Docker Hub always uses verified HTTPS.",
             ),
-            ("-q, --quiet", "Suppress non-error output."),
+            ("-q, --quiet", "Hide progress and informational output."),
         ],
         "examples": [
             f"{PROGRAM_NAME} push myuser/myapp:1.0",
@@ -337,7 +337,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
                 "the file extension, such as .tar.gz, .tar.xz or .tar.zst.",
             ),
             ("-v, --verbose", "Log each file name as it is added to the archive."),
-            ("-q, --quiet", "Suppress non-error output. Mutually exclusive with --verbose."),
+            ("-q, --quiet", "Hide progress and informational output. Mutually exclusive with --verbose."),
         ],
         "examples": [
             f"{PROGRAM_NAME} backup ubuntu --output ~/ubuntu.tar.xz",
@@ -362,7 +362,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
                 "a K, M or G suffix) instead of dropping the whole index.",
             ),
             ("-v, --verbose", "Log each removed file."),
-            ("-q, --quiet", "Suppress non-error output. Mutually exclusive with --verbose."),
+            ("-q, --quiet", "Hide progress and informational output. Mutually exclusive with --verbose."),
         ],
         "examples": [
             f"{PROGRAM_NAME} clear-cache --build-cache",
@@ -418,7 +418,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
                 "':GROUP' changes only the group.",
             ),
             ("-v, --verbose", "Log each copied file."),
-            ("-q, --quiet", "Suppress non-error output. Mutually exclusive with --verbose."),
+            ("-q, --quiet", "Hide progress and informational output. Mutually exclusive with --verbose."),
         ],
         "examples": [
             f"{PROGRAM_NAME} copy ./file.txt ubuntu:/root/file.txt",
@@ -498,7 +498,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
                 "Allow untrusted certificates or redirects from HTTPS to plain HTTP when downloading. "
                 "Docker Hub always uses verified HTTPS.",
             ),
-            ("-q, --quiet", "Suppress non-error output."),
+            ("-q, --quiet", "Hide progress and informational output."),
         ],
         "examples": [
             f"{PROGRAM_NAME} install ubuntu:24.04",
@@ -682,7 +682,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
         "options": [
             ("-h, --help", "Show this help."),
             ("-v, --verbose", "Log each deleted file."),
-            ("-q, --quiet", "Suppress non-error output. Mutually exclusive with --verbose."),
+            ("-q, --quiet", "Hide progress and informational output. Mutually exclusive with --verbose."),
         ],
         "examples": [
             f"{PROGRAM_NAME} remove ubuntu",
@@ -705,7 +705,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
         "summary": "Rename an idle container and move its runtime data to the new name.",
         "options": [
             ("-h, --help", "Show this help."),
-            ("-q, --quiet", "Suppress non-error output."),
+            ("-q, --quiet", "Hide progress and informational output."),
         ],
         "examples": [
             f"{PROGRAM_NAME} rename ubuntu ubuntu-old",
@@ -722,7 +722,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
         ),
         "options": [
             ("-h, --help", "Show this help."),
-            ("-q, --quiet", "Suppress non-error output."),
+            ("-q, --quiet", "Hide progress and informational output."),
         ],
         "examples": [
             f"{PROGRAM_NAME} reset ubuntu",
@@ -737,7 +737,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
         "options": [
             ("-h, --help", "Show this help."),
             ("-v, --verbose", "Log each extracted file."),
-            ("-q, --quiet", "Suppress non-error output. Mutually exclusive with --verbose."),
+            ("-q, --quiet", "Hide progress and informational output. Mutually exclusive with --verbose."),
         ],
         "examples": [
             f"{PROGRAM_NAME} restore ubuntu.tar.xz",
@@ -930,7 +930,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
         "options": [
             ("-h, --help", "Show this help."),
             ("-l, --limit [N]", "Maximum number of results to show (default: 25, max: 100)."),
-            ("-q, --quiet", "Only show errors."),
+            ("-q, --quiet", "Hide progress and informational output."),
         ],
         "examples": [
             f"{PROGRAM_NAME} search nextcloud",
@@ -1023,7 +1023,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
                 "':GROUP' changes only the group.",
             ),
             ("-v, --verbose", "Log each synced or deleted entry."),
-            ("-q, --quiet", "Suppress non-error output. Mutually exclusive with --verbose."),
+            ("-q, --quiet", "Hide progress and informational output. Mutually exclusive with --verbose."),
         ],
         "examples": [
             f"{PROGRAM_NAME} sync ./dotfiles/ ubuntu:/root/",

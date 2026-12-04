@@ -4,6 +4,8 @@ import os
 import stat
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from chroot_distro.helpers import mount_manager as mm
 
 
@@ -34,6 +36,22 @@ def test_safe_mount_via_holder():
         mm.safe_mount("/host/src", "/tmp/rootfs/mnt", rootfs="/tmp/rootfs", holder=holder)
 
     do_bind.assert_called_once_with("/host/src", "/tmp/rootfs", ["mnt"], want="dir", recursive=False, options="", create=True, rootfs_fd=-1, restrict_propagation=True)
+
+
+def test_safe_mount_escapes_holder_diagnostic(capsys):
+    holder = MagicMock()
+    holder.call.side_effect = lambda fn, prepare=None: fn()
+    with (
+        patch("os.path.isdir", return_value=True),
+        patch("os.path.exists", return_value=True),
+        patch("os.path.realpath", side_effect=lambda p: p),
+        patch.object(mm, "is_mounted", return_value=False),
+        patch("chroot_distro.helpers.mount_targets.bind_mount_fd", side_effect=OSError("blocked\u202e")),
+        pytest.raises(OSError, match="blocked"),
+    ):
+        mm.safe_mount("/host/src\x1b[2J", "/tmp/rootfs/mnt\n", rootfs="/tmp/rootfs", holder=holder)
+
+    assert capsys.readouterr().err.strip() == r"safe_mount: /host/src\e[2J -> /tmp/rootfs/mnt\n: blocked\u202e"
 
 
 def test_create_dev_nodes_via_holder(tmp_path):

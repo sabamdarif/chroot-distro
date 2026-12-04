@@ -10,9 +10,10 @@
 
 _chroot_distro_complete_containers() {
 	local base d name LC_ALL=C
+	local prefix="${TERMUX__PREFIX-/data/data/${TERMUX_APP__PACKAGE_NAME-com.termux}/files/usr}"
 	COMPREPLY=()
-	if _chroot_distro_is_termux; then
-		base="${TERMUX__PREFIX:-/data/data/com.termux/files/usr}/var/lib"
+	if _chroot_distro_is_termux "$prefix"; then
+		base="${prefix:+$prefix/}var/lib"
 	elif [[ -n "${XDG_DATA_HOME:-}" ]]; then
 		base="${XDG_DATA_HOME}"
 	elif ((EUID == 0)) && [[ -v HOME ]]; then
@@ -34,11 +35,13 @@ _chroot_distro_complete_containers() {
 # Returns 0 (true) when running on Termux/Android: at least two of three
 # independent indicators must match, mirroring _detect_termux() in constants.py.
 _chroot_distro_is_termux() {
-	local score=0
-	[[ -f /system/build.prop || -d /data/app ]] && ((score++))
-	[[ -n "${TERMUX_APP__APP_VERSION_NAME}" || -n "${TERMUX_VERSION}" ]] && ((score++))
-	local prefix="${TERMUX__PREFIX:-/data/data/com.termux/files/usr}"
-	[[ -r "${prefix}" && -x "${prefix}" ]] && ((score++))
+	local score=0 release
+	if [[ -e /system/build.prop || -e /data/app ]] ||
+		{ [[ -r /proc/sys/kernel/osrelease ]] && read -r release </proc/sys/kernel/osrelease && [[ ${release,,} == *android* ]]; }; then
+		((score += 1))
+	fi
+	[[ -n "${TERMUX_APP__APP_VERSION_NAME-}" || -n "${TERMUX_VERSION-}" ]] && ((score += 1))
+	[[ -r "$1" && -x "$1" ]] && ((score += 1))
 	[[ ${score} -ge 2 ]]
 }
 

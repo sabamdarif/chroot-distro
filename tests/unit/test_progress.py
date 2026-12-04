@@ -1,4 +1,7 @@
+import threading
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from chroot_distro.progress import (
     ByteCounter,
@@ -176,3 +179,58 @@ def test_loading_line_non_tty(mock_write, mock_tty_safe, mock_active):
         update("New status")
         assert mock_write.call_count == 1
         assert "New status" in mock_write.call_args[0][0]
+
+
+@pytest.mark.parametrize("is_tty", [False, True])
+def test_progress_escapes_labels_and_units(is_tty, capsys):
+    with patch("sys.stderr.isatty", return_value=is_tty):
+        draw_bytes_bar(0, label="label\x1b[2J", noun="sent\x9b")
+        draw_count_bar(2, 2, label="count\x1b[2J", unit="files\u202e")
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert r"label\e[2J" in err
+    assert r"\x9b" in err
+    assert r"count\e[2J" in err
+    assert r"files\u202e" in err
+    assert not any(control in err for control in ("\x1b[2J", "\x9b", "\u202e"))
+
+
+def test_loading_line_escapes_initial_and_updated_status(capsys):
+    with loading_line("start\x1b[2J") as update:
+        update("update\rline\u202e")
+
+    out, err = capsys.readouterr()
+    assert out == ""
+    assert r"start\e[2J" in err
+    assert r"update\rline\u202e" in err
+    assert not any(control in err for control in ("\x1b[2J", "\r", "\u202e"))
+
+
+def test_active_spinner_stops_writing_when_tty_becomes_interactive(capsys):
+    prompt_seen = threading.Event()
+    first_check = True
+
+    def tty_safe():
+        nonlocal first_check
+        if first_check:
+            first_check = False
+            return True
+        prompt_seen.set()
+        return False
+
+    with patch("sys.stderr.isatty", return_value=True), patch("chroot_distro.progress.tty_safe_for_writes", tty_safe):
+        with loading_line("working"):
+            assert prompt_seen.wait(2)
+
+    assert capsys.readouterr() == ("", "")
+
+
+def test_quiet_suppresses_progress(capsys):
+    with patch("chroot_distro.progress.is_quiet", return_value=True):
+        draw_bytes_bar(1, 2)
+        draw_count_bar(1, 2)
+        with loading_line("start") as update:
+            update("updated")
+
+    assert capsys.readouterr() == ("", "")

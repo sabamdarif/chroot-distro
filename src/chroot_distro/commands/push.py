@@ -27,7 +27,7 @@ from chroot_distro.helpers.docker import (
 from chroot_distro.helpers.docker.transport import registry_failure
 from chroot_distro.helpers.download import NETWORK_ERRORS
 from chroot_distro.locking import BuildLock
-from chroot_distro.message import C, crit_error, log_error, log_info, msg, quote_path
+from chroot_distro.message import C, crit_error, escape_controls, log_error, log_info, msg, quote_path
 from chroot_distro.progress import fmt_size
 
 
@@ -85,21 +85,12 @@ def command_push(args: typing.Any) -> None:
         with BuildLock(image_ref, target_arch, command="push"):
             result = push_image(image_ref, target_arch, insecure=insecure)
     except KeyboardInterrupt:
-        if sys.stderr.isatty():
-            sys.stderr.write("\r\033[K")
-            sys.stderr.flush()
         log_error("Aborted by user.")
         sys.exit(1)
     except NETWORK_ERRORS as exc:
-        if sys.stderr.isatty():
-            sys.stderr.write("\r\033[K")
-            sys.stderr.flush()
         log_error(f"Network error: {registry_failure(exc)}")
         sys.exit(1)
     except RuntimeError as exc:
-        if sys.stderr.isatty():
-            sys.stderr.write("\r\033[K")
-            sys.stderr.flush()
         log_error(f"Error: {exc}")
         sys.exit(1)
 
@@ -111,6 +102,6 @@ def command_push(args: typing.Any) -> None:
     msg(f"{C['CYAN']}Repository: {C['GREEN']}{result['registry']}/{result['repo']}{C['RST']}")
     msg(f"{C['CYAN']}Tag:        {C['GREEN']}{result['tag']}{C['RST']}")
     if result.get("manifest_digest"):
-        msg(f"{C['CYAN']}Digest:     {C['GREEN']}{result['manifest_digest']}{C['RST']}")
+        msg(f"{C['CYAN']}Digest:     {C['GREEN']}{escape_controls(result['manifest_digest'])}{C['RST']}")
     msg(f"{C['CYAN']}Uploaded:   {C['GREEN']}{fmt_size(result['bytes_uploaded'])}{C['RST']}")
     msg()
