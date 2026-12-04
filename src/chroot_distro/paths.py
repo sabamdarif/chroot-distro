@@ -419,16 +419,16 @@ def open_container_rootfs(name: str, *, create: bool = False, same_mount: bool =
         os.close(fd)
 
 
-def open_guest_regular(root_fd: int, path: str) -> int:
+def open_guest_regular(root_fd: int, path: str, *, same_mount: bool = False) -> int:
     """Open a regular guest file under a pinned root using guest symlink rules."""
     from chroot_distro.helpers.tar_extract import safe_resolve_parts_at
 
     parts = safe_resolve_parts_at(root_fd, path.strip("/").split("/"))
     if not parts:
         raise OSError(errno.ENOENT, "cannot resolve guest file", path)
-    parent = dirfd.descend_at(root_fd, parts[:-1])
+    parent = dirfd.descend_at(root_fd, parts[:-1], same_mount=same_mount)
     try:
-        fd, _ = dirfd.open_regular_at(parent, parts[-1], os.O_RDONLY)
+        fd, _ = dirfd.open_regular_at(parent, parts[-1], os.O_RDONLY, same_mount=same_mount)
         return fd
     finally:
         os.close(parent)

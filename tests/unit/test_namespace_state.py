@@ -324,7 +324,7 @@ def test_build_lifecycle_keeps_pin_across_directory_replacement(state, tmp_path,
     monkeypatch.setattr(isolation, "probe_isolation", lambda: SimpleNamespace(missing_mandatory=False, has_userns=False))
     monkeypatch.setattr(isolation, "finalize_holder", finalize)
     monkeypatch.setattr(ns, "make_mount_private", lambda holder: True)
-    monkeypatch.setattr(isolation, "write_resolv_conf", lambda root: None)
+    monkeypatch.setattr(isolation, "write_resolv_conf", lambda root, **kw: None)
     monkeypatch.setattr(isolation, "apply_special_mounts", lambda *args, **kwargs: None)
     monkeypatch.setattr(isolation.mount_manager, "unmount_all", lambda *args, **kwargs: None)
     monkeypatch.setattr("chroot_distro.commands.login.bindings.get_bindings", lambda **kwargs: ([], []))

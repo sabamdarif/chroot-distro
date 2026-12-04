@@ -57,7 +57,7 @@ from chroot_distro.constants import (
     RUNTIME_DIR,
     TERMUX_APP_PACKAGE,
 )
-from chroot_distro.helpers.binfmt import BINFMT_DIR, covered_arches
+from chroot_distro.helpers.binfmt import covered_arches, dispatcher_error
 from chroot_distro.locking import container_busy_status
 from chroot_distro.message import C, emit_json, escape_controls, msg
 from chroot_distro.paths import discover_containers as _iter_container_names
@@ -265,13 +265,13 @@ def _data_mount_flags() -> tuple[str, str]:
 
 def _binfmt_qemu_status(needs_emulation: bool) -> tuple[str, str]:
     """Return (value, level) describing binfmt_misc + QEMU availability."""
-    if not os.path.isdir(BINFMT_DIR):
-        value = "binfmt_misc not mounted"
+    value = dispatcher_error()
+    if value:
         return value, ("bad" if needs_emulation else "info")
     covered = covered_arches()
     if covered:
         return f"binfmt_misc + qemu ({', '.join(covered)})", "ok"
-    value = "binfmt_misc mounted, no emulator registered"
+    value = "binfmt_misc enabled, no usable fixed emulator registered"
     return value, ("bad" if needs_emulation else "info")
 
 

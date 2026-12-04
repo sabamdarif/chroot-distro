@@ -183,3 +183,14 @@ def test_a_native_step_never_asks_for_a_handler(monkeypatch):
     engine, stage = _gate_pair("x86_64", "x86_64")
 
     run_step._require_emulator(engine, stage)
+
+
+def test_disabled_dispatcher_refuses_foreign_run(tmp_path, monkeypatch):
+    from chroot_distro.helpers import binfmt
+    from chroot_distro.helpers.build_engine.errors import BuildError
+
+    monkeypatch.setattr(binfmt, "BINFMT_DIR", str(tmp_path))
+    (tmp_path / "status").write_text("disabled\n")
+    engine, stage = _gate_pair("aarch64", "x86_64")
+    with pytest.raises(BuildError, match="binfmt_misc is disabled"):
+        run_step._require_emulator(engine, stage)

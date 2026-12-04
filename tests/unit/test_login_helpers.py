@@ -2085,7 +2085,8 @@ def _aarch64_rootfs(tmp_path):
     header = bytearray(20)
     header[:4] = b"\x7fELF"
     header[4] = 2  # EI_CLASS: 64-bit
-    header[5] = 1  # EI_DATA: little endian
+    header[5:7] = bytes((1, 1))
+    header[16] = 3
     struct.pack_into("<H", header, 18, 183)  # EM_AARCH64
     rootfs = tmp_path / "rootfs"
     (rootfs / "bin").mkdir(parents=True)
@@ -2342,3 +2343,27 @@ def test_maximum_sharing_restrictions_survive_mount_namespace_refusal(session_se
     assert get_binds.call_args.kwargs["resolved_custom_binds"] == {}
     assert login.isolation.apply_special_mounts.call_args.args[1] is None
     assert login.isolation.apply_special_mounts.call_args.kwargs["max_isolation"] is True
+
+
+def test_native_guest_elf_overrides_foreign_manifest(tmp_path):
+    from chroot_distro.commands import login
+
+    root = _aarch64_rootfs(tmp_path)
+    with (
+        patch("chroot_distro.arch.get_device_cpu_arch", return_value="aarch64"),
+        patch("chroot_distro.helpers.binfmt.ensure_handler") as ensure,
+    ):
+        login._ensure_guest_arch_runnable(str(tmp_path), str(root), claimed_arch="x86_64")
+    ensure.assert_not_called()
+
+
+def test_disabled_dispatcher_refuses_foreign_login(tmp_path, monkeypatch):
+    from chroot_distro.commands import login
+    from chroot_distro.helpers import binfmt
+
+    monkeypatch.setattr(binfmt, "BINFMT_DIR", str(tmp_path))
+    monkeypatch.setattr("chroot_distro.arch.get_device_cpu_arch", lambda: "x86_64")
+    (tmp_path / "status").write_text("disabled\n")
+    with pytest.raises(SystemExit), patch.object(login, "crit_error") as report:
+        login._ensure_guest_arch_runnable(str(tmp_path), str(_aarch64_rootfs(tmp_path)))
+    assert "binfmt_misc is disabled" in report.call_args.args[0]

@@ -8,13 +8,11 @@ along with `armv8l` to `arm` on the way in), and Docker's platform strings, whic
 `normalize_arch` accepts bare or `linux/`-prefixed and answers `None` for rather
 than guessing.
 
-`detect_installed_arch` reads the `e_machine` field out of the first shell or
-busybox it finds in the rootfs, because that is ground truth: a container may
-have arrived from a tarball with no manifest, or from a manifest naming a
-platform the files do not match. `supports_32bit` asks the kernel through
-`personality(PER_LINUX32)` and puts the previous value back, since on arm64
-whether 32-bit userspace runs is a kernel build option and not something the
-machine name says.
+`detect_installed_arch` checks the class, byte order, file type and machine of
+guest ELF files. A host bind inside the rootfs cannot establish the guest CPU.
+ARM64 probes its compatibility personality and restores the previous value.
+On x86-64 the running kernel configuration and boot switches can disable IA32.
+When the configuration is unavailable the historical default is enabled.
 
 `needs_emulation` is the single place that answers whether a rootfs needs QEMU,
 so a 32-bit guest on a 64-bit host of the same family asks `supports_32bit`
@@ -22,46 +20,62 @@ instead of counting as foreign. `ELF_MACHINE_BY_ARCH` is the machine table the
 other way round, for the header `helpers/binfmt.py` registers a match on.
 """
 
-import ctypes
 import dataclasses
+import errno
+import gzip
 import os
 import struct
 
 from chroot_distro.constants import TERMUX_PREFIX
+from chroot_distro.syscalls._libc import supports_linux32_personality
 
 
 def get_device_cpu_arch() -> str:
-    """Return the host CPU arch in chroot-distro's naming scheme.
-
-    armv7l / armv8l are collapsed to "arm"; everything else is the
-    raw `uname -m` value.
-    """
+    """Return the canonical architecture reported by uname."""
     machine = os.uname().machine
-    if machine in ("armv7l", "armv8l"):
-        return "arm"
-    return machine
+    aliases = {"armv7l": "arm", "armv8l": "arm", "i386": "i686", "i486": "i686", "i586": "i686"}
+    return aliases.get(machine) or normalize_arch(machine) or machine
 
 
-def supports_32bit() -> bool:
-    """Return True if the host CPU supports 32-bit userspace execution."""
-    machine = os.uname().machine
-
-    if machine in ("x86_64", "amd64"):
-        return True
-
-    if machine in ("aarch64", "arm64"):
-        per_linux32 = 0x0008
+def _x86_compat() -> bool:
+    """Read the running kernel configuration and its boot-time IA32 override."""
+    config = ""
+    try:
+        with gzip.open("/proc/config.gz", "rt") as fh:
+            config = fh.read()
+    except (OSError, EOFError, UnicodeError):
         try:
-            libc = ctypes.CDLL(None)
-            prev = libc.personality(per_linux32)
+            with open(f"/boot/config-{os.uname().release}") as fh:
+                config = fh.read()
+        except (OSError, UnicodeError):
+            pass
+    settings = set(config.splitlines())
+    if config and "CONFIG_IA32_EMULATION=y" not in settings:
+        return False
+    enabled = "CONFIG_IA32_EMULATION_DEFAULT_DISABLED=y" not in settings
+    try:
+        with open("/proc/cmdline") as fh:
+            for arg in fh.read().split():
+                if arg == "--":
+                    break
+                key, _, value = arg.partition("=")
+                if key == "ia32_emulation":
+                    if value.lower() in ("1", "y", "yes", "true", "on"):
+                        enabled = True
+                    elif value.lower() in ("0", "n", "no", "false", "off"):
+                        enabled = False
+    except (OSError, UnicodeError):
+        pass
+    return enabled
 
-            if prev == -1:
-                return False
-            libc.personality(prev)
-            return True
-        except Exception:
-            return False
 
+def supports_32bit(host_arch: str = "") -> bool:
+    """Return whether the host can run its native 32-bit ABI."""
+    machine = host_arch or get_device_cpu_arch()
+    if machine == "x86_64":
+        return _x86_compat()
+    if machine == "aarch64":
+        return supports_linux32_personality()
     return True
 
 
@@ -85,20 +99,26 @@ def needs_emulation(image_arch: str, host_arch: str = "") -> bool:
     if image_arch == host:
         return False
     if (host, image_arch) in _NATIVE_32BIT:
-        return not supports_32bit()
+        return not supports_32bit(host)
     return True
 
 
+ELF_CLASS = {"aarch64": 2, "arm": 1, "i686": 1, "riscv64": 2, "x86_64": 2}
+
+
+def arch_from_header(header: bytes) -> str:
+    """Identify a supported little-endian ELF executable or PIE."""
+    if len(header) < 20 or header[:4] != b"\x7fELF" or header[5:7] != b"\x01\x01":
+        return ""
+    kind, machine = struct.unpack_from("<HH", header, 16)
+    arch = _ELF_MACHINE_MAP.get(machine, "")
+    return arch if kind in (2, 3) and ELF_CLASS.get(arch) == header[4] else ""
+
+
 def _elf_arch(path: str | int) -> str:
-    """Return the arch name for an ELF binary, or '' on failure."""
     try:
         with open(path, "rb") as fh:
-            ident = fh.read(20)
-        if len(ident) < 20 or ident[:4] != b"\x7fELF":
-            return ""
-        fmt = "<H" if ident[5] == 1 else ">H"  # EI_DATA: 1=LE, 2=BE
-        e_machine = struct.unpack_from(fmt, ident, 18)[0]
-        return _ELF_MACHINE_MAP.get(e_machine, "")
+            return arch_from_header(fh.read(20))
     except OSError:
         return ""
 
@@ -123,11 +143,11 @@ def detect_installed_arch(container_name_or_rootfs: str, *, root_fd: int | None 
         "/usr/bin/sh",
         "/usr/bin/su",
         "/usr/bin/busybox",
-        f"{TERMUX_PREFIX}/bin/bash",
         "/bin/bash",
         "/bin/sh",
         "/bin/su",
         "/bin/busybox",
+        f"{TERMUX_PREFIX}/bin/bash",
     ]
     with_owned_fd = root_fd is None
     if root_fd is None:
@@ -138,9 +158,18 @@ def detect_installed_arch(container_name_or_rootfs: str, *, root_fd: int | None 
     try:
         for rel in candidates:
             try:
-                fd = open_guest_regular(root_fd, rel)
-            except OSError:
-                continue
+                fd = open_guest_regular(root_fd, rel, same_mount=True)
+            except OSError as exc:
+                if exc.errno != errno.ENOTSUP:
+                    continue
+                from chroot_distro.exceptions import MountError
+                from chroot_distro.helpers.mount_manager import refuse_rootfs_mounts
+
+                try:
+                    refuse_rootfs_mounts(root_fd)
+                    fd = open_guest_regular(root_fd, rel)
+                except (OSError, MountError):
+                    continue
             arch = _elf_arch(fd)
             if arch:
                 return arch
@@ -261,6 +290,3 @@ def parse_platform(value: str) -> Platform:
 def get_device_platform() -> Platform:
     """Return the host CPU as a normalized Linux platform."""
     return platform_from_arch(get_device_cpu_arch())
-
-
-# Machine string reported by `uname -m` for each arch.
