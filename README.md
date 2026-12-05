@@ -164,10 +164,12 @@ chroot-distro login ubuntu --bind "$PWD:/work:ro" --work-dir /work
   folder that conflicts with a mount already in use.
 - **Guest commands on Termux.** Programs use paths inside the container
   independently of the host's `termux-exec` preload.
-- **Legacy Android file-based encryption.** If the container's rootfs uses
-  legacy encryption, the guest session links Android's filesystem keyring
-  so the kernel can read the rootfs. The keyring can also contain keys for
-  other Android storage. Android controls when the keys are available.
+- **Legacy Android file-based encryption.** On a rootfs with a v1 fscrypt
+  policy, the kernel may already hold the key on the filesystem. Otherwise,
+  Chroot-Distro searches the keyrings available to the launcher for Android's
+  filesystem keyring. If it contains the rootfs key, the guest gets a link to
+  that ring. It can also hold keys for other Android storage. Android controls
+  when those keys are available.
 
 ### run
 

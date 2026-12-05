@@ -797,7 +797,6 @@ def test_join_session_keyring_calls_keyctl(monkeypatch):
     monkeypatch.setattr(chroot, "IS_TERMUX", False)
     monkeypatch.setattr(chroot, "_legacy_fscrypt_descriptor", probe)
     monkeypatch.setattr(chroot, "syscall_libc", lambda: fake_libc)
-    monkeypatch.setattr(chroot, "__NR_KEYCTL_BY_ARCH", {"x86_64": 250})
 
     with patch("chroot_distro.arch.get_device_cpu_arch", return_value="x86_64"):
         chroot._join_session_keyring()
@@ -818,7 +817,6 @@ def test_join_session_keyring_tolerates_enosys(monkeypatch):
 
     fake_libc.syscall.side_effect = failing
     monkeypatch.setattr(chroot, "syscall_libc", lambda: fake_libc)
-    monkeypatch.setattr(chroot, "__NR_KEYCTL_BY_ARCH", {"x86_64": 250})
 
     with patch("chroot_distro.arch.get_device_cpu_arch", return_value="x86_64"):
         chroot._join_session_keyring()  # must not raise
@@ -827,36 +825,54 @@ def test_join_session_keyring_tolerates_enosys(monkeypatch):
 def test_join_session_keyring_unknown_arch_skips(monkeypatch):
     fake_libc = MagicMock()
     monkeypatch.setattr(chroot, "syscall_libc", lambda: fake_libc)
-    monkeypatch.setattr(chroot, "__NR_KEYCTL_BY_ARCH", {"x86_64": 250})
     with patch("chroot_distro.arch.get_device_cpu_arch", return_value="mips"):
         chroot._join_session_keyring()
     fake_libc.syscall.assert_not_called()
 
 
+@pytest.mark.parametrize("kernel_arch, keyctl_nr", [("aarch64", 311), ("x86_64", 288)])
+def test_termux_keyring_uses_32bit_python_abi(monkeypatch, kernel_arch, keyctl_nr):
+    libc = Mock()
+    libc.syscall.return_value = 42
+    monkeypatch.setattr(chroot, "IS_TERMUX", True)
+    monkeypatch.setattr(chroot, "syscall_libc", lambda: libc)
+    monkeypatch.setattr(chroot, "_legacy_fscrypt_descriptor", lambda: None)
+    monkeypatch.setattr(ctypes, "sizeof", lambda scalar: 4)
+    with patch("chroot_distro.arch.get_device_cpu_arch", return_value=kernel_arch):
+        chroot._join_session_keyring()
+    assert libc.syscall.call_args.args[0].value == keyctl_nr
+
+
 @pytest.mark.parametrize(
-    "policy_errno, version, keyring_errno, descriptor",
+    "policy_errno, version, key_status, descriptor",
     [
-        (None, 0, errno.ENOTTY, b"00ff010203040506"),
+        (None, 0, 1, b"00ff010203040506"),
+        (None, 0, 2, None),
+        (None, 0, -errno.ENOTTY, b"00ff010203040506"),
+        (None, 0, -errno.EACCES, b"00ff010203040506"),
         (errno.ENODATA, 0, None, None),
         (errno.ENOTTY, 0, None, None),
         (None, 2, None, None),
-        (None, 0, errno.EFAULT, None),
-        (None, 0, errno.EPERM, None),
     ],
 )
-def test_legacy_fscrypt_descriptor(monkeypatch, policy_errno, version, keyring_errno, descriptor):
+def test_legacy_fscrypt_descriptor(monkeypatch, policy_errno, version, key_status, descriptor):
+    raw_descriptor = bytes.fromhex("00ff010203040506")
+
     def ioctl(fd, request, arg):
         assert fd == 99
         if request == 0x400C6615:
             assert len(arg) == 12
             if policy_errno is not None:
                 raise OSError(policy_errno, "policy")
-            arg[:] = bytes([version, 0, 0, 0]) + bytes.fromhex("00ff010203040506")
-        else:
-            assert request == 0xC0506617
-            assert arg == 0
-            assert keyring_errno is not None
-            raise OSError(keyring_errno, "keyring")
+            arg[:] = bytes([version, 0, 0, 0]) + raw_descriptor
+            return 0
+        assert request == 0xC080661A
+        assert arg == (1).to_bytes(4, sys.byteorder) + bytes(4) + raw_descriptor + bytes(112)
+        assert key_status is not None
+        if key_status < 0:
+            raise OSError(-key_status, "key status")
+        arg[64:68] = key_status.to_bytes(4, sys.byteorder)
+        return 0
 
     with monkeypatch.context() as m:
         open_root = Mock(return_value=99)
@@ -869,37 +885,57 @@ def test_legacy_fscrypt_descriptor(monkeypatch, policy_errno, version, keyring_e
     close_root.assert_called_once_with(99)
 
 
-@pytest.mark.parametrize("found", [True, False])
-def test_termux_keyring_requires_a_matching_rootfs_key(monkeypatch, found):
-    expected = [
-        ((10, -3, b"keyring", b"fscrypt", 0), 31),
-        ((10, 31, b"logon", b"ext4:0123456789abcdef", 0), -1),
-        ((10, 31, b"logon", b"f2fs:0123456789abcdef", 0), -1),
-        ((10, 31, b"logon", b"fscrypt:0123456789abcdef", 0), -1),
-        ((10, -3, b"keyring", b"e4crypt", 0), 32),
-        ((10, 32, b"logon", b"ext4:0123456789abcdef", 0), -1),
-        ((10, 32, b"logon", b"f2fs:0123456789abcdef", 0), 71 if found else -1),
-    ]
-    if found:
-        expected.extend([((8, 32, -2), 0), ((1, None), 42), ((8, 32, 42), 0), ((9, 32, -2), 0)])
-    else:
-        expected.extend([((10, 32, b"logon", b"fscrypt:0123456789abcdef", 0), -1), ((1, None), 42)])
-    calls = []
+@pytest.mark.parametrize(
+    "parent, ring_name, prefix",
+    [
+        (-3, b"fscrypt", b"fscrypt:"),
+        (-3, b"e4crypt", b"f2fs:"),
+        (-5, b"e4crypt", b"ext4:"),
+        (None, b"fscrypt", b"ext4:"),
+    ],
+)
+def test_termux_keyring_requires_a_matching_rootfs_key(monkeypatch, parent, ring_name, prefix):
+    descriptor = bytes.fromhex("0123456789abcdef")
+    rings = {
+        (-3, b"keyring", b"fscrypt"): 31,
+        (31, b"logon", b"ext4:0000000000000000"): 70,
+    }
+    if parent is not None:
+        rings[parent, b"keyring", ring_name] = 32
+        rings[32, b"logon", prefix + b"0123456789abcdef"] = 71
+    changes = []
+
+    def ioctl(fd, request, arg):
+        if request == 0x400C6615:
+            arg[:] = bytes(4) + descriptor
+            return 0
+        raise OSError(errno.EACCES, "key management ioctl denied")
 
     def syscall(nr, *args):
+        if nr.value == 218:
+            kind, name, callout, dest = args
+            assert (kind, callout, dest) == (b"keyring", None, 0)
+            assert parent in (-5, None), "the session keyring already holds the filesystem key"
+            return rings.get((-5, kind, name), -1)
         assert nr.value == 219
         values = tuple(arg.value for arg in args)
-        expected_args, result = expected[len(calls)]
-        assert values == expected_args
-        calls.append(values)
-        return result
+        if values[0] == 10:
+            _, ring, kind, name, dest = values
+            assert dest == 0
+            return rings.get((ring, kind, name), -1)
+        changes.append(values)
+        return 42 if values == (1, None) else 0
 
     monkeypatch.setattr(chroot, "IS_TERMUX", True)
-    monkeypatch.setattr(chroot, "_legacy_fscrypt_descriptor", lambda: b"0123456789abcdef")
+    monkeypatch.setattr(chroot.fcntl, "ioctl", ioctl)
+    monkeypatch.setattr(ctypes, "sizeof", lambda scalar: 8)
     monkeypatch.setattr(chroot, "syscall_libc", lambda: Mock(syscall=syscall))
     with patch("chroot_distro.arch.get_device_cpu_arch", return_value="aarch64"):
         chroot._join_session_keyring()
-    assert len(calls) == len(expected)
+    if parent is None:
+        assert changes == [(1, None)]
+    else:
+        assert changes == [(8, 32, -2), (1, None), (8, 32, 42), (9, 32, -2)]
 
 
 @pytest.mark.parametrize("failure", [None, "process link", "join", "session link", "unlink"])
@@ -922,6 +958,7 @@ def test_enter_chroot_transfers_keyring_before_guest_setup(monkeypatch, failure)
         return 42 if operation == "join" else 0
 
     monkeypatch.setattr(chroot, "IS_TERMUX", True)
+    monkeypatch.setattr(ctypes, "sizeof", lambda scalar: 8)
     monkeypatch.setattr(chroot, "_legacy_fscrypt_descriptor", lambda: order.append("probe") or b"0123456789abcdef")
     monkeypatch.setattr(chroot, "_find_legacy_fscrypt_keyring", lambda *a: 31)
     monkeypatch.setattr(chroot, "syscall_libc", lambda: Mock(syscall=syscall))
