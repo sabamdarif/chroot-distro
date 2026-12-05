@@ -159,12 +159,12 @@ def test_table_spot_values():
     assert seccomp._SYSCALL_NR["riscv64"]["iopl"] is None
 
 
-def test_keyctl_numbers_match_chroot_keyring_map():
-    # The keyring join and the denylist must agree on the same numbers.
-    from chroot_distro.syscalls.chroot import __NR_KEYCTL_BY_ARCH
+def test_key_syscall_numbers_match_chroot_keyring_map():
+    from chroot_distro.syscalls.chroot import _KEY_SYSCALLS
 
-    for arch, nr in __NR_KEYCTL_BY_ARCH.items():
-        assert seccomp._SYSCALL_NR[arch]["keyctl"] == nr, arch
+    for arch, (keyctl, request_key) in _KEY_SYSCALLS.items():
+        assert seccomp._SYSCALL_NR[arch]["keyctl"] == keyctl, arch
+        assert seccomp._SYSCALL_NR[arch]["request_key"] == request_key, arch
 
 
 # ── install_guest_filter ───────────────────────────────────────────────────────

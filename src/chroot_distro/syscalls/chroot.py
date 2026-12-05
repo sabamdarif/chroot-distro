@@ -12,26 +12,20 @@ The foreground PTY relay writes guest bytes to fd 1. It restores the terminal
 and closes the master before the final wait, and relays termination signals
 until it reaps the child. It reports stdout failures after cleanup.
 
-The order of the identity change is coreutils' own and is not negotiable:
-chroot, reset cwd to /, setgroups before setgid before setuid, then enter the workdir. Each of those can only
-be given up once, so a uid dropped early leaves the groups behind for good. A
-capability drop goes before all of them, while the process still has the privilege
-to perform it. A caller that joined a mapped user namespace with setns(2)
-re-asserts its ids between the cwd reset and the keyring (`regain_ids`): earlier and
-the subordinate id cannot traverse the rootfs path, later and the dropped
-bounding set has taken the CAP_SETUID the regain needs.
+After chroot, reset cwd to / and restore mapped IDs if needed. Set up the
+keyring and drop capabilities while still privileged, then set supplementary
+groups, GID and UID before entering the workdir with the guest's credentials.
 
 Nothing here is handed a command line to a helper binary: a caller describes a
 chroot and this file enters it in the process it already has, which is what keeps
 the `chroot /proc/1/root` escape closed and what lets a build step or an isolation
 holder be forked the same way.
 
-`_join_session_keyring` puts the guest in a fresh session keyring. On Termux,
-a rootfs that uses legacy fscrypt also needs a link to Android's filesystem
-keyring. That link keeps Android in charge of adding and removing its keys.
-Joining is best-effort for ordinary rootfses. A verified legacy fscrypt rootfs
-requires the transfer to succeed. The seccomp denylist (`syscalls/seccomp.py`)
-installs after keyring setup and before the identity change.
+`_join_session_keyring` asks for a fresh guest session keyring. Some Android
+kernels search both the process's session and its UID's user-session keyring
+for v1 fscrypt keys. When the filesystem itself has no active key, look for
+the matching key in Android's filesystem keyring under either session.
+Linking that ring lets Android remove the key while the guest is running.
 
 The guest waits at a startup gate when login or run needs to publish a session.
 Temporary startup descriptors close before exec, including on cancellation.
@@ -54,6 +48,7 @@ import logging
 import os
 import select
 import signal
+import struct
 import subprocess
 import sys
 import time
@@ -152,9 +147,14 @@ def _close_fds_above(keep: typing.Iterable[int]) -> None:
                 os.close(fd)
 
 
-# keyctl(2) per arch, from runc's vendored golang.org/x/sys zsysnum tables.
-# The operation codes (KEYCTL_*) are arch-independent.
-__NR_KEYCTL_BY_ARCH = {"x86_64": 250, "i686": 288, "arm": 311, "aarch64": 219, "riscv64": 219}
+# Linux syscall numbers for keyctl(2) and request_key(2), respectively.
+_KEY_SYSCALLS = {
+    "x86_64": (250, 249),
+    "i686": (288, 287),
+    "arm": (311, 310),
+    "aarch64": (219, 218),
+    "riscv64": (219, 218),
+}
 KEYCTL_JOIN_SESSION_KEYRING = 1
 KEYCTL_LINK = 8
 KEYCTL_UNLINK = 9
@@ -163,8 +163,12 @@ KEY_SPEC_PROCESS_KEYRING = -2
 KEY_SPEC_SESSION_KEYRING = -3
 
 _FS_IOC_GET_ENCRYPTION_POLICY = 0x400C6615
-_FS_IOC_ADD_ENCRYPTION_KEY = 0xC0506617
+_FS_IOC_GET_ENCRYPTION_KEY_STATUS = 0xC080661A
 _FSCRYPT_POLICY_V1 = 0
+_FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR = 1
+_FSCRYPT_KEY_STATUS_PRESENT = 2
+# Expose the specifier type, v1 descriptor and status in Linux's fscrypt_get_key_status_arg.
+_FSCRYPT_KEY_STATUS_ARG = struct.Struct("=I4x8s48xI60x")
 
 _TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
 
@@ -184,7 +188,7 @@ def _set_no_new_privs() -> None:
 
 
 def _legacy_fscrypt_descriptor() -> bytes | None:
-    """Read the v1 descriptor if Android's null-argument probe gets ENOTTY."""
+    """Return the v1 descriptor unless the filesystem already holds its key."""
     policy = bytearray(12)
     try:
         fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -192,13 +196,16 @@ def _legacy_fscrypt_descriptor() -> bytes | None:
             fcntl.ioctl(fd, _FS_IOC_GET_ENCRYPTION_POLICY, policy)
             if policy[0] != _FSCRYPT_POLICY_V1:
                 return None
+            descriptor = policy[4:]
+            status = bytearray(_FSCRYPT_KEY_STATUS_ARG.pack(_FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR, descriptor, 0))
             try:
-                fcntl.ioctl(fd, _FS_IOC_ADD_ENCRYPTION_KEY, 0)
+                fcntl.ioctl(fd, _FS_IOC_GET_ENCRYPTION_KEY_STATUS, status)
             except OSError as exc:
-                if exc.errno == errno.ENOTTY:
-                    return policy[4:].hex().encode("ascii")
-                if exc.errno != errno.EFAULT:
-                    log.debug("fscrypt keyring capability probe failed: %s", exc)
+                log.debug("could not query the rootfs filesystem key: %s", exc)
+            else:
+                if _FSCRYPT_KEY_STATUS_ARG.unpack(status)[2] == _FSCRYPT_KEY_STATUS_PRESENT:
+                    return None
+            return descriptor.hex().encode("ascii")
         finally:
             os.close(fd)
     except OSError as exc:
@@ -206,15 +213,21 @@ def _legacy_fscrypt_descriptor() -> bytes | None:
     return None
 
 
-def _find_legacy_fscrypt_keyring(keyctl: typing.Callable[..., int], descriptor: bytes) -> int | None:
+def _find_legacy_fscrypt_keyring(
+    keyctl: typing.Callable[..., int], descriptor: bytes, *, request_key_nr: int | None = None
+) -> int | None:
+    """A null request_key callout searches subscribed rings without starting a userspace helper."""
     for name in (b"fscrypt", b"e4crypt"):
-        keyring = keyctl(
-            KEYCTL_SEARCH,
-            ctypes.c_int(KEY_SPEC_SESSION_KEYRING),
-            ctypes.c_char_p(b"keyring"),
-            ctypes.c_char_p(name),
-            ctypes.c_int(0),
-        )
+        if request_key_nr is None:
+            keyring = keyctl(
+                KEYCTL_SEARCH,
+                ctypes.c_int(KEY_SPEC_SESSION_KEYRING),
+                ctypes.c_char_p(b"keyring"),
+                ctypes.c_char_p(name),
+                ctypes.c_int(0),
+            )
+        else:
+            keyring = syscall_libc().syscall(ctypes.c_long(request_key_nr), b"keyring", name, None, 0)
         if keyring < 0:
             continue
         for prefix in (b"ext4:", b"f2fs:", b"fscrypt:"):
@@ -249,18 +262,24 @@ def _join_session_keyring() -> None:
     """Leave the inherited session keyring before the guest can execute."""
     from chroot_distro.arch import get_device_cpu_arch
 
-    nr = __NR_KEYCTL_BY_ARCH.get(get_device_cpu_arch())
-    if nr is None:
+    arch = get_device_cpu_arch()
+    if IS_TERMUX and ctypes.sizeof(ctypes.c_void_p) == 4:
+        arch = {"aarch64": "arm", "x86_64": "i686"}.get(arch, arch)
+    numbers = _KEY_SYSCALLS.get(arch)
+    if numbers is None:
         log.debug("no keyctl syscall number for arch, keeping inherited keyring")
         return
     libc = syscall_libc()
+    keyctl_nr, request_key_nr = numbers
 
     def keyctl(command: int, *args: ctypes.c_int | ctypes.c_char_p) -> int:
-        return int(libc.syscall(ctypes.c_long(nr), ctypes.c_int(command), *args))
+        return int(libc.syscall(ctypes.c_long(keyctl_nr), ctypes.c_int(command), *args))
 
     descriptor = _legacy_fscrypt_descriptor() if IS_TERMUX else None
     if descriptor is not None:
         keyring = _find_legacy_fscrypt_keyring(keyctl, descriptor)
+        if keyring is None:
+            keyring = _find_legacy_fscrypt_keyring(keyctl, descriptor, request_key_nr=request_key_nr)
         if keyring is not None:
             _transfer_legacy_fscrypt_keyring(keyctl, keyring)
             return
