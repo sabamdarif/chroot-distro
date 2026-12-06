@@ -4,13 +4,14 @@
 [![GitHub License](https://img.shields.io/github/license/sabamdarif/chroot-distro)](https://github.com/sabamdarif/chroot-distro/blob/main/LICENSE)
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/chroot-distro?period=monthly&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads%2Fmonth)](https://pepy.tech/projects/chroot-distro)
 
-Run Ubuntu, Debian, Alpine and other Linux distributions on Linux or in Termux
-on rooted Android. Open a shell, start a service such as Nginx, or build an
-image from a Dockerfile without Docker or Podman.
+Run Ubuntu, Debian, Alpine and other Linux distributions, on **Linux** or in **Termux**.
+Open a shell, run a service such as Nginx, or build an image
+from a Dockerfile. You do not need Docker or Podman.
 
-**Requires root and Python 3.10 or newer.** By default, programs inside the
-container run as root on your device and can access its files and running
-programs. Use images and Dockerfiles you trust. See [limitations](#limitations).
+**Needs root (administrator access) and Python 3.10 or newer.** By default,
+programs in a container run as root and can access your device's files and
+running programs. Use trusted images and Dockerfiles. See
+[limitations](#limitations).
 
 ## Table of contents
 
@@ -54,14 +55,14 @@ sudo apt install python3-pip
 sudo pip install chroot-distro --break-system-packages --root-user-action=ignore
 ```
 
-Chroot-Distro asks for root access when it needs it. It tries `sudo`, `doas`,
-`pkexec` and `su` in that order. Help, version and `search` work without root.
+Chroot-Distro asks for root access when needed. It tries `sudo`, `doas`,
+`pkexec` and `su` in that order. Help, `version` and `search` do not need root.
 
 ### Install on Termux (Android)
 
 Install Termux from [F-Droid](https://f-droid.org/en/packages/com.termux/) or
-[GitHub Releases](https://github.com/termux/termux-app/releases) on a rooted
-device. Chroot-Distro uses your root manager's `su`.
+[GitHub Releases](https://github.com/termux/termux-app/releases/latest) on a rooted
+Android device. Chroot-Distro gets root access through your root manager's `su`.
 
 ```sh
 pkg install python
@@ -71,20 +72,19 @@ pip install chroot-distro
 ### Quick start
 
 ```sh
-chroot-distro install ubuntu:24.04
+chroot-distro install ubuntu
 chroot-distro login ubuntu
 ```
 
-Type `exit` to leave the Ubuntu shell. Use `chroot-distro list` to see installed
-containers and `chroot-distro remove ubuntu` to delete the example container.
-To start a service such as Nginx, use [`run`](#run).
+Type `exit` to leave the Ubuntu shell. Use `chroot-distro list` to see your
+containers and `chroot-distro remove ubuntu` to delete this container.
+Use [`run`](#run) to start a service such as Nginx.
 
 ## Commands reference
 
 Use `chroot-distro COMMAND --help` (or `-h`) for command help and
-`chroot-distro --version` (or `-V`) for the version. Where supported,
-`--quiet` hides progress and informational messages. Warnings and errors
-stay visible.
+`chroot-distro --version` (or `-V`) to see the version. Commands that support
+`--quiet` hide progress and status messages. Warnings and errors still appear.
 
 ### install
 
@@ -93,23 +93,23 @@ chroot-distro install [OPTIONS] IMAGE
 Aliases: add, i, in, ins
 ```
 
-Install from an image name such as `ubuntu:24.04` (Docker Hub) or
-`ghcr.io/org/image:tag` (another image registry). You can also use an archive
-on disk (`./rootfs.tar.gz`) or a link to an archive. Start local filenames
-with `./` so they are read as files. Omit the tag to use the default tag.
-References with `@sha256:...` are unsupported.
+Install an image such as `ubuntu:24.04` from Docker Hub or
+`ghcr.io/org/image:tag` from another image registry. You can also use an archive
+file (`./rootfs.tar.gz`) or a download link. Start local file paths with `./`
+so the command reads them as files. Leave out the tag to use the default tag.
+Image names with `@sha256:...` are not supported.
 
-| Option                                       | Effect                                                                                                                                        |
-| -------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-n`, `--name NAME`, `--override-alias NAME` | Choose a container name. For an archive, the default is its filename without the extension. Use `--name` if the download URL has no filename. |
-| `-a`, `--architecture ARCH`                  | Choose a CPU type such as `arm64` or `amd64`. Defaults to your device's CPU type.                                                             |
-| `--allow-insecure`                           | Allow a download with an untrusted HTTPS certificate or one that redirects to HTTP. Docker Hub still requires verified HTTPS.                 |
-| `-q`, `--quiet`                              | Hide progress and informational messages.                                                                                                     |
+| Option                                       | What it does                                                                                                                       |
+| -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `-n`, `--name NAME`, `--override-alias NAME` | Set the container name. For archives, the default is the filename without its extension. Use `--name` if the link has no filename. |
+| `-a`, `--architecture ARCH`                  | Choose a CPU type, such as `arm64` or `amd64`. Uses your device's CPU type by default.                                             |
+| `--allow-insecure`                           | Allow downloads with untrusted HTTPS certificates or redirects to HTTP. Docker Hub still needs verified HTTPS.                     |
+| `-q`, `--quiet`                              | Hide progress and status messages.                                                                                                 |
 
-- To sign in for private images or when you hit Docker Hub's download limit,
+- To sign in for private images or after reaching Docker Hub's download limit,
   set [`CD_DOCKER_AUTH`](#environment-variables).
-- If `list` says an install is incomplete, unmount any folders still mounted
-  inside the container. Then repeat `install` or delete it with `remove`.
+- If `list` shows an unfinished install, unmount any folders still mounted
+  inside the container. Then run `install` again or delete it with `remove`.
 
 ```sh
 chroot-distro install --name alpine-dev alpine:latest
@@ -117,10 +117,10 @@ chroot-distro install --name alpine-dev alpine:latest
 
 #### Emulators
 
-To run an image for a different CPU type, your device needs kernel support
-called `binfmt_misc` and a matching emulator. Chroot-Distro can set up QEMU
-automatically if you install a static build, often packaged as
-`qemu-user-static` on Linux. Check your setup with `chroot-distro info`.
+To run an image for another CPU type, you need `binfmt_misc` kernel support
+and an emulator for that CPU. Chroot-Distro can set up QEMU for you if you
+install a static version, often called `qemu-user-static` on Linux.
+Use `chroot-distro info` to check your setup.
 
 ### login
 
@@ -130,38 +130,38 @@ Aliases: sh
 ```
 
 Open a shell inside the container. To run one command, put it and its options
-after `--`. The second example lets Ubuntu read your current folder at `/work`.
+after `--`. The second example shares your current folder read-only at `/work`.
 
 ```sh
 chroot-distro login ubuntu -- uname -a
 chroot-distro login ubuntu --bind "$PWD:/work:ro" --work-dir /work
 ```
 
-| Option                              | Effect                                                                                                                                                          |
-| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-u`, `--user USER`                 | Run as a user inside the container. Use a name or numeric user ID, with an optional group such as `alice:staff`.                                                |
-| `-w`, `--work-dir PATH`             | Start in this folder inside the container. `login` starts in `/` if it cannot open the requested folder.                                                        |
-| `-e`, `--env VAR=VALUE`             | Set a variable for programs inside the container. Repeat for each variable.                                                                                     |
-| `-b`, `--bind SRC[:DEST[:OPTIONS]]` | Make a folder or a single device under `/dev` available inside the container. Add `:ro` after the destination for read-only access. Repeat to share more paths. |
-| `--shared-home`                     | Make your home folder available inside the container.                                                                                                           |
-| `--shared-tmp`                      | Share your device's temporary folder. The container gets its own `/tmp` by default.                                                                             |
-| `--shared-display`, `--shared-x11`  | Let apps in the container open windows on your device. See [Termux setup](#graphical-apps-on-termux).                                                           |
-| `--isolated`, `--isolate`           | Ask Linux to separate mounts, process IDs, hostname and communication between processes. Skips shared host folders, custom binds and USB mounts.                |
-| `--minimal`                         | Start with only basic mounts and a few environment variables. Incompatible with `--isolated` or `CD_USE_ISOLATION=1`. Overrides `CD_USE_NS`.                    |
-| `--no-new-privs`                    | Keep programs from gaining extra permissions through setuid files or file capabilities. Set it for each session that needs it.                                  |
-| `--get-chroot-cmd`                  | Print a command you can run again with the same options. Run it from the same folder and shell environment.                                                     |
+| Option                              | What it does                                                                                                                                         |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-u`, `--user USER`                 | Choose a container user by name or numeric ID. You can also give a group, such as `alice:staff`.                                                     |
+| `-w`, `--work-dir PATH`             | Start in this container folder. If `login` cannot open it, it starts in `/`.                                                                         |
+| `-e`, `--env VAR=VALUE`             | Set an environment variable inside the container. Repeat for more variables.                                                                         |
+| `-b`, `--bind SRC[:DEST[:OPTIONS]]` | Share a folder or a single device under `/dev` with the container. Add `:ro` after the destination for read-only access. Repeat to share more paths. |
+| `--shared-home`                     | Share your home folder with the container.                                                                                                           |
+| `--shared-tmp`                      | Share your device's temporary folder. The container has its own `/tmp` by default.                                                                   |
+| `--shared-display`, `--shared-x11`  | Let container apps open windows on your device through X11 or Wayland.                                                                               |
+| `--isolated`, `--isolate`           | Ask Linux to separate mounts, process IDs, the hostname and communication between processes. Skip shared host folders, custom binds and USB mounts.  |
+| `--minimal`                         | Use only basic mounts and a few environment variables. Cannot be used with `--isolated` or `CD_USE_ISOLATION=1`. Overrides `CD_USE_NS`.              |
+| `--no-new-privs`                    | Stop programs from gaining extra permissions through setuid files or file capabilities. Use it for each session that needs it.                       |
+| `--get-chroot-cmd`                  | Print a command to repeat this session's options. Run it from the same folder with the same shell environment.                                       |
 
 - **Apps with windows on Linux.** `--shared-display` lets apps use X11 or
-  Wayland, sound and D-Bus. If Wayland, sound or D-Bus gives a permission
-  error, the user in the container may need the same numeric user ID as your
-  desktop account. If a connection breaks after a desktop service restarts,
-  close and reopen the container session.
-- **Graphics hardware on Linux.** Normal sessions can use your GPU and
-  compatible NVIDIA drivers. GPU sharing is off for emulated containers and
+  Wayland, sound and D-Bus. For permission errors with Wayland, sound or D-Bus,
+  the container user may need the same numeric user ID as your desktop account.
+  If a connection stops working after a desktop service restarts, close and
+  reopen the container session.
+- **Graphics on Linux.** Normal sessions can use your GPU and matching
+  NVIDIA drivers. GPU sharing is off for containers that use an emulator and
   when you use `--minimal` or `--isolated`.
-- **Opening a second shell.** Use the same isolation settings as the session
-  already running. You can add folders or variables. Chroot-Distro skips any
-  folder that conflicts with a mount already in use.
+- **Opening another shell.** Use the same isolation settings as the running
+  session. You can add folders or variables. Chroot-Distro skips folders that
+  conflict with mounts already in use.
 
 ### run
 
@@ -169,20 +169,20 @@ chroot-distro login ubuntu --bind "$PWD:/work:ro" --work-dir /work
 chroot-distro run [OPTIONS] CONTAINER [-- ARG ...]
 ```
 
-Start the program that an installed Docker or OCI image was made to run.
-Use this for services such as Nginx and for images without a shell. Put
+Start the default program in an installed Docker or OCI image. Use this
+for services such as Nginx or images without a shell. Put any new
 arguments after `--` to replace the image's default arguments (`Cmd`).
 
-Accepts the [`login` options](#login), plus:
+Use the [`login` options](#login), plus:
 
-| Option                    | Effect                                                              |
-| ------------------------- | ------------------------------------------------------------------- |
-| `--entrypoint EXECUTABLE` | Start a different program. Add any arguments after `--`.            |
-| `-d`, `--detach`          | Run in the background. Prints the process ID and the log file path. |
+| Option                    | What it does                                                   |
+| ------------------------- | -------------------------------------------------------------- |
+| `--entrypoint EXECUTABLE` | Start a different program. Put its arguments after `--`.       |
+| `-d`, `--detach`          | Run in the background. Print the process ID and log file path. |
 
-`run` starts in the folder set by the image, or in `/` if the image sets none.
-Use `--work-dir` to choose a folder. If `run` cannot open the chosen folder,
-it stops before starting the program.
+`run` starts in the image's chosen folder, or `/` if none is set.
+Use `--work-dir` to choose another folder. If `run` cannot open the folder,
+it stops without starting the program.
 
 ```sh
 chroot-distro install nginx:alpine
@@ -198,14 +198,14 @@ chroot-distro list [OPTIONS]
 Aliases: li, ls
 ```
 
-See what's installed, how much space each container uses, and which ones are
-in use. Containers that are only partly installed or removed appear separately.
+See your installed containers, their disk usage and whether they are in use.
+Unfinished installs and removals appear in a separate list.
 
-| Option            | Effect                                                                   |
-| ----------------- | ------------------------------------------------------------------------ |
-| `-v`, `--verbose` | Show more about each image, such as its default user and ports.          |
-| `-q`, `--quiet`   | Print one name per line and skip incomplete containers.                  |
-| `--json`          | Report details and byte counts as JSON. Incompatible with `-v` and `-q`. |
+| Option            | What it does                                                               |
+| ----------------- | -------------------------------------------------------------------------- |
+| `-v`, `--verbose` | Show image details, such as the default user and ports.                    |
+| `-q`, `--quiet`   | Print one name per line. Skip unfinished containers.                       |
+| `--json`          | Show details and sizes in bytes as JSON. Cannot be used with `-v` or `-q`. |
 
 ### ps
 
@@ -213,14 +213,14 @@ in use. Containers that are only partly installed or removed appear separately.
 chroot-distro ps [OPTIONS]
 ```
 
-See which container commands are running, which users they run as, and how long
-they've been running. You can give `kill` a process ID (PID) to stop its container.
-A `*` marks a session started with `run --detach`.
+See running container commands, their users and how long they have been running.
+Give `kill` a process ID (PID) to stop that process's container.
+A `*` marks a background session started with `run --detach`.
 
-| Option          | Effect                                                                                                             |
-| --------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `-q`, `--quiet` | Print PIDs, one per line.                                                                                          |
-| `--json`        | Print JSON with session details and any processes still running without a tracked session. Incompatible with `-q`. |
+| Option          | What it does                                                                                                  |
+| --------------- | ------------------------------------------------------------------------------------------------------------- |
+| `-q`, `--quiet` | Print one PID per line.                                                                                       |
+| `--json`        | Show session details and processes still running without a tracked session as JSON. Cannot be used with `-q`. |
 
 ### copy
 
@@ -230,21 +230,20 @@ Aliases: cp
 ```
 
 Copy files between your device and a container, or between two containers.
-To name a file in a container, write the container name followed by a colon
-and the path, as in `ubuntu:/root/file.txt`. Copies keep owners, permissions,
-timestamps and symbolic links. Hard-linked files become separate copies.
+For a container file, use `name:path`, such as `ubuntu:/root/file.txt`.
+Copies keep owners, permissions, timestamps and symbolic links.
+Hard-linked files become separate copies.
 
-| Option                 | Effect                                                                                                    |
-| ---------------------- | --------------------------------------------------------------------------------------------------------- |
-| `-r`, `--recursive`    | Copy a directory tree.                                                                                    |
-| `-m`, `--move`         | Move the files. If moving between filesystems, wait for the move to finish before changing the files.     |
-| `--chown USER[:GROUP]` | Set the new owner using a name or numeric ID from the destination. Use `:GROUP` to change only the group. |
-| `-v`, `--verbose`      | Show each copied file.                                                                                    |
-| `-q`, `--quiet`        | Hide progress and informational messages.                                                                 |
+| Option                 | What it does                                                                                        |
+| ---------------------- | --------------------------------------------------------------------------------------------------- |
+| `-r`, `--recursive`    | Copy a folder and everything inside it.                                                             |
+| `-m`, `--move`         | Move files. When moving between filesystems, wait for the move to finish before changing the files. |
+| `--chown USER[:GROUP]` | Set the owner by name or numeric ID from the destination. Use `:GROUP` to change only the group.    |
+| `-v`, `--verbose`      | Show each copied file.                                                                              |
+| `-q`, `--quiet`        | Hide progress and status messages.                                                                  |
 
-When moving within the same filesystem with `--chown`, the file can reach
-its new location even if changing the owner fails. Check the destination
-before trying again.
+With `--move` and `--chown` on the same filesystem, a file may move even if
+the owner change fails. Check the destination before trying again.
 
 ```sh
 chroot-distro copy ./file.txt ubuntu:/root/file.txt
@@ -258,22 +257,22 @@ chroot-distro sync [OPTIONS] [CONTAINER:]SRC [CONTAINER:]DEST
 ```
 
 Copy new and changed files from one folder to another, including subfolders.
-Use `name:path` for files inside a container. By default, `sync` checks a
-file's size and when it was last changed.
+Use `name:path` for container files. By default, `sync` checks each file's
+size and last change time.
 
-| Option                 | Effect                                                                                                 |
-| ---------------------- | ------------------------------------------------------------------------------------------------------ |
-| `-c`, `--checksum`     | Read file contents to check for changes. Useful if the size and timestamps match.                      |
-| `-d`, `--delete`       | After a successful sync, delete files and folders in the destination that are missing from the source. |
-| `--chown USER[:GROUP]` | Set ownership as in [`copy`](#copy).                                                                   |
-| `-v`, `--verbose`      | Show each synced or deleted file.                                                                      |
-| `-q`, `--quiet`        | Hide progress and informational messages.                                                              |
+| Option                 | What it does                                                                                    |
+| ---------------------- | ----------------------------------------------------------------------------------------------- |
+| `-c`, `--checksum`     | Check file contents for changes, even when sizes and timestamps match.                          |
+| `-d`, `--delete`       | After a successful sync, delete destination files and folders that are missing from the source. |
+| `--chown USER[:GROUP]` | Set the owner as in [`copy`](#copy).                                                            |
+| `-v`, `--verbose`      | Show each synced or deleted file.                                                               |
+| `-q`, `--quiet`        | Hide progress and status messages.                                                              |
 
 ```sh
 chroot-distro sync ./dotfiles/ ubuntu:/home/user/ --chown user:user
 ```
 
-For `copy` or `sync`, put `--` before the paths if either starts with a dash.
+For `copy` or `sync`, put `--` before the paths if either starts with `-`.
 
 ### rename
 
@@ -281,9 +280,9 @@ For `copy` or `sync`, put `--` before the paths if either starts with a dash.
 chroot-distro rename [-q] OLDNAME NEWNAME
 ```
 
-Stop the container before renaming it, and pick a name that is free. The log
+Stop the container before renaming it. Choose a name that is not in use. The log
 from `run --detach` moves with the container. Use `-q` or `--quiet` to hide
-progress and informational messages.
+progress and status messages.
 
 ### unmount
 
@@ -292,9 +291,9 @@ chroot-distro unmount CONTAINER
 Aliases: umount, um
 ```
 
-Ask the container's programs to stop. After a short wait, force any remaining
-programs to stop and disconnect the mounted folders. If cleanup fails, retry
-`unmount` or use `kill`.
+Ask the container's programs to stop. After a short wait, force any programs
+still running to stop, then unmount the folders. If cleanup fails,
+run `unmount` again or use `kill`.
 
 ### kill
 
@@ -303,11 +302,11 @@ chroot-distro kill [--name] (CONTAINER | PID)
 Aliases: k, stop
 ```
 
-Stop the container using the image's stop signal, or SIGTERM by default.
-Force any remaining programs to stop, then remove the mounts. You can use
-a process ID from `ps`. If the container's name is a number, add `--name`.
-If an older kernel cannot stop the programs safely, wait for them to exit
-before running `unmount`.
+Ask programs to stop using the image's stop signal, or SIGTERM by default.
+Force any programs still running to stop, then unmount the folders. You can
+use a process ID from `ps`. Add `--name` if the container's name is a number.
+If an older kernel cannot stop programs safely, wait for them to exit
+before using `unmount`.
 
 ### reset
 
@@ -315,10 +314,10 @@ before running `unmount`.
 chroot-distro reset [-q] CONTAINER
 ```
 
-**Erase the container's files** and reinstall from the saved image name and
-tag. Containers installed from an archive can be reset only if they have a
-saved registry tag. If the reinstall fails after files have been deleted,
-run `reset` again. Use `-q` or `--quiet` to hide informational messages.
+**Delete the container's files** and reinstall using the saved image name and
+tag. For containers installed from an archive, this needs a saved registry tag.
+If the reinstall fails after deleting files, run `reset` again.
+Use `-q` or `--quiet` to hide status messages.
 
 ### backup
 
@@ -328,15 +327,15 @@ Aliases: bak, bkp
 ```
 
 Save a container's files and image settings in a tar archive. Stop and unmount
-the container first. Device files, named pipes and sockets are skipped.
-Use `--output` to save a file, or pipe the archive into another command.
+the container first. The backup skips device files, named pipes and sockets.
+Use `--output` to save a file, or send the archive to another command with `|`.
 
-| Option                  | Effect                                                                                                                  |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `-o`, `--output FILE`   | Save the archive to a new file outside the container. Use an extension such as `.tar.xz` or `.tar.zst` for compression. |
-| `-c`, `--compress TYPE` | Force `gzip`, `bzip2`, `xz` or `none`.                                                                                  |
-| `-v`, `--verbose`       | Show each archived file.                                                                                                |
-| `-q`, `--quiet`         | Hide progress and informational messages.                                                                               |
+| Option                  | What it does                                                                                               |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `-o`, `--output FILE`   | Save to a new file outside the container. Use an extension such as `.tar.xz` or `.tar.zst` to compress it. |
+| `-c`, `--compress TYPE` | Choose `gzip`, `bzip2`, `xz` or `none` instead of using the file extension.                                |
+| `-v`, `--verbose`       | Show each file added to the archive.                                                                       |
+| `-q`, `--quiet`         | Hide progress and status messages.                                                                         |
 
 ```sh
 chroot-distro backup ubuntu -o ubuntu.tar.xz
@@ -349,23 +348,23 @@ chroot-distro backup ubuntu | gpg -c > ubuntu.tar.gpg
 chroot-distro restore [OPTIONS] [BACKUP_FILE]
 ```
 
-Restore a backup under the original container name. Pass the backup file
-or pipe the archive into `restore`. If the name is taken, use
+Restore a backup with its original container name. Give a backup file
+or pipe the archive into `restore` with `|`. If the name is in use, use
 `install --name NEWNAME BACKUP_FILE` to install the files under a new name.
 
-| Option            | Effect                                    |
-| ----------------- | ----------------------------------------- |
-| `-v`, `--verbose` | Show each extracted file.                 |
-| `-q`, `--quiet`   | Hide progress and informational messages. |
+| Option            | What it does                           |
+| ----------------- | -------------------------------------- |
+| `-v`, `--verbose` | Show each file taken from the archive. |
+| `-q`, `--quiet`   | Hide progress and status messages.     |
 
 ```sh
 chroot-distro restore ubuntu.tar.xz
 gpg -d ubuntu.tar.gpg | chroot-distro restore
 ```
 
-If a restore is interrupted, unmount any folders still mounted inside the
-container and run `restore` again. When reading from a pipe, `restore` waits
-for the other command to finish sending the archive.
+If a restore stops before finishing, unmount any folders still mounted inside
+the container and run `restore` again. When using a pipe, `restore` waits for
+the other command to finish sending the archive.
 
 ### diff
 
@@ -373,15 +372,15 @@ for the other command to finish sending the archive.
 chroot-distro diff [--json] CONTAINER
 ```
 
-See which files changed since you installed the image. Text uses `A` for added,
-`C` for changed and `D` for deleted. `--json` lists full paths inside the
-container in `added`, `modified` and `deleted`.
+See file changes since you installed the image. The text output marks files
+with `A` for added, `C` for changed and `D` for deleted. `--json` lists full
+container paths under `added`, `modified` and `deleted`.
 
-The first comparison needs the original image layers in the cache and disk
-space to unpack them. Once `diff` saves a copy to compare against, it still
-works after `clear-cache`. Stop the container's programs if they might change
-files during the check. `diff` skips mounted folders, timestamps, extended
-attributes and special files.
+The first check needs the original image layers in the cache and enough disk
+space to unpack them. `diff` saves a copy for later checks, so it still works
+after `clear-cache`. Stop container programs that might change files during
+the check. `diff` skips mounted folders, timestamps, extended attributes
+and special files.
 
 ### search
 
@@ -390,8 +389,8 @@ chroot-distro search [OPTIONS] TERM
 Aliases: find, se
 ```
 
-Find Docker Hub images. Use `-l` or `--limit N` to set the result count
-(default 25, max 100), and `-q` or `--quiet` to hide informational messages.
+Search Docker Hub images. Use `-l` or `--limit N` to set the number of results
+(default 25, maximum 100). Use `-q` or `--quiet` to hide status messages.
 
 ### info
 
@@ -400,9 +399,8 @@ chroot-distro info [--json]
 Aliases: version-info, nf
 ```
 
-Show the program version, details about your device and which kernel features
-are available. Attach the report when filing a bug. Use `--json` if a script
-needs to read it.
+Show the program version, device details and available kernel features.
+Include this report when reporting a bug. Use `--json` for scripts.
 
 ### help
 
@@ -411,7 +409,7 @@ chroot-distro help [COMMAND]
 Aliases: h, he, hel
 ```
 
-Show general usage or help for a command or alias. For example,
+Show basic help or help for a command or alias. For example,
 `chroot-distro help login`.
 
 ### build
@@ -420,57 +418,57 @@ Show general usage or help for a command or alias. For example,
 chroot-distro build [OPTIONS] [PATH]
 ```
 
-Build an image from a Dockerfile. `PATH` is the folder your build reads from,
-usually the folder with your Dockerfile. It defaults to your current folder.
-After building with `-t myapp:1.0`, you can run `chroot-distro install myapp:1.0`
-without downloading the image again.
+Build an image from a Dockerfile. `PATH` is the folder with the build files,
+usually including the Dockerfile. The build uses your current folder by default.
+After building with `-t myapp:1.0`, use `chroot-distro install myapp:1.0`
+to install the image without downloading it again.
 
 ```sh
 chroot-distro build -t myapp:1.0 --install-as myapp .
 chroot-distro build -t myapp:1.0 --platform linux/amd64,linux/arm64 -o myapp.oci.tar .
 ```
 
-| Option                                 | Effect                                                                                                                      |
-| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- |
-| `-f`, `--file PATH`                    | Use a different Dockerfile. Pass `-` to read it from a pipe.                                                                |
-| `-t`, `--tag REF`                      | Give the image a name and tag, such as `myapp:1.0`. Repeat to give it more names.                                           |
-| `--build-arg KEY[=VALUE]`              | Set a Dockerfile `ARG`. With just `KEY`, read the value from the matching environment variable.                             |
-| `--build-context name=VALUE`           | Give the Dockerfile [another folder or image](#named-build-contexts) to read from.                                          |
-| `-a`, `--architecture ARCH`            | Build for one CPU type. Defaults to your device's CPU type.                                                                 |
-| `--platform LIST`                      | Build an image for each platform in a comma-separated list, such as `linux/amd64,linux/arm64`.                              |
-| `--target STAGE`                       | Stop the build at the stage you name.                                                                                       |
-| `-o`, `--output FILE`                  | Save an OCI archive (`.oci.tar`, `.oci.tar.gz` or `.oci.tar.xz`).                                                           |
-| `--export type=...,dest=...`           | [Save the image's files](#exporting-the-rootfs) as a folder or tar archive.                                                 |
-| `--install-as NAME`                    | Install the result as a new container.                                                                                      |
-| `--secret id=NAME[,src=PATH]`          | Give a build step a secret from a file or the environment variable `NAME`. A step can copy the secret into the final image. |
-| `--ssh [ID[=SOCK]]`                    | Let a `RUN --mount=type=ssh` step use your SSH agent. Defaults to `$SSH_AUTH_SOCK`.                                         |
-| `--cache-from SPEC`, `--cache-to SPEC` | [Load or save build results](#cache-import-and-export) for reuse.                                                           |
-| `--no-cache`                           | Run the build again without reusing saved steps.                                                                            |
-| `--allow-insecure`                     | Allow untrusted certificates or HTTP for registry build caches. Docker Hub still requires verified HTTPS.                   |
-| `--progress MODE`                      | Choose automatic output (`auto`), plain text (`plain`), terminal output (`tty`) or JSON (`rawjson`).                        |
-| `-v`, `--verbose`                      | Show each instruction and full `RUN` output.                                                                                |
-| `-q`, `--quiet`                        | Hide build progress and `RUN` stdout.                                                                                       |
+| Option                                 | What it does                                                                                                    |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `-f`, `--file PATH`                    | Choose a Dockerfile. Use `-` to read it from a pipe.                                                            |
+| `-t`, `--tag REF`                      | Set an image name and tag, such as `myapp:1.0`. Repeat for more names.                                          |
+| `--build-arg KEY[=VALUE]`              | Set a Dockerfile `ARG`. Give just `KEY` to use the matching environment variable's value.                       |
+| `--build-context name=VALUE`           | Let the Dockerfile read from [another folder or image](#named-build-contexts).                                  |
+| `-a`, `--architecture ARCH`            | Build for one CPU type. Uses your device's CPU type by default.                                                 |
+| `--platform LIST`                      | Build for each platform in a comma-separated list, such as `linux/amd64,linux/arm64`.                           |
+| `--target STAGE`                       | Stop at the named build stage.                                                                                  |
+| `-o`, `--output FILE`                  | Save an OCI image archive (`.oci.tar`, `.oci.tar.gz` or `.oci.tar.xz`).                                         |
+| `--export type=...,dest=...`           | [Save the image's files](#exporting-the-rootfs) as a folder or tar archive.                                     |
+| `--install-as NAME`                    | Install the built image as a new container.                                                                     |
+| `--secret id=NAME[,src=PATH]`          | Give a build step a secret from a file or environment variable `NAME`. A step can copy it into the final image. |
+| `--ssh [ID[=SOCK]]`                    | Let `RUN --mount=type=ssh` use your SSH agent. Uses `$SSH_AUTH_SOCK` by default.                                |
+| `--cache-from SPEC`, `--cache-to SPEC` | [Load or save build results](#cache-import-and-export) to reuse them.                                           |
+| `--no-cache`                           | Build without reusing saved steps.                                                                              |
+| `--allow-insecure`                     | Allow untrusted certificates or HTTP for registry build caches. Docker Hub still needs verified HTTPS.          |
+| `--progress MODE`                      | Choose automatic (`auto`), plain text (`plain`), terminal (`tty`) or JSON (`rawjson`) output.                   |
+| `-v`, `--verbose`                      | Show each instruction and all `RUN` output.                                                                     |
+| `-q`, `--quiet`                        | Hide build progress and standard output from `RUN`.                                                             |
 
 #### Dockerfile support
 
-- Supports standard Dockerfile instructions, multi-stage builds, here-docs,
+- Supports Dockerfile instructions, builds with several stages, here-docs,
   `.dockerignore` and the `escape` and `check` parser directives.
-- `RUN --mount` supports `bind`, `cache`, `tmpfs`, `secret` and `ssh`. A missing
-  secret or SSH agent stops the build only if you set `required=true`.
-- `COPY` and `ADD` accept `--from`, `--chown` and `--chmod`. `COPY` also supports
-  `--parents`, and `ADD` handles HTTP(S) URLs and local archives.
-- Builds share the host network. `RUN --network=none`, `RUN --security`,
+- `RUN --mount` supports `bind`, `cache`, `tmpfs`, `secret` and `ssh`. Missing
+  secrets or SSH agents stop the build only if `required=true` is set.
+- `COPY` and `ADD` support `--from`, `--chown` and `--chmod`. `COPY` supports
+  `--parents` too. `ADD` can read HTTP(S) links and local archives.
+- Builds use your device's network. `RUN --network=none`, `RUN --security`,
   `COPY --link`, `COPY --checksum`, `ADD --keep-git-dir`, Git sources,
-  remote build contexts, SBOM and provenance are unsupported.
-- The image records `HEALTHCHECK`, but Chroot-Distro does not run the check.
-  A custom `# syntax` line gives a warning and the normal Dockerfile builder
-  still runs.
+  remote build contexts, SBOM and provenance are not supported.
+- Chroot-Distro saves `HEALTHCHECK` in the image but does not run the check.
+  A custom `# syntax` line causes a warning. The built-in Dockerfile builder
+  still builds the image.
 
 #### Named build contexts
 
-Use this when the Dockerfile needs files from another folder or image. The
-example gives `../shared-assets` the name `assets` so the Dockerfile can
-copy `logo.png` from it.
+Give another folder or image a name so the Dockerfile can read from it.
+This example names `../shared-assets` as `assets`, then copies `logo.png`
+from that folder.
 
 ```sh
 chroot-distro build -t myapp --build-context assets=../shared-assets .
@@ -481,27 +479,27 @@ FROM alpine
 COPY --from=assets logo.png /usr/share/myapp/
 ```
 
-The Dockerfile can also use the name in `FROM`. A local folder can have its own
-`.dockerignore`. If a build stage has the same name, the stage takes priority.
+You can also use the name in `FROM`. Each local folder can have its own
+`.dockerignore`. If a stage has the same name, the Dockerfile uses that stage.
 
 #### Platforms and output
 
-`FROM --platform=$BUILDPLATFORM` builds a stage for the computer running
-the build. Add `ARG TARGETARCH` to a stage if a `RUN` command needs to know
-which CPU the final image is for. To run programs built for a different CPU
-during the build, [set up an emulator](#emulators).
+`FROM --platform=$BUILDPLATFORM` builds a stage for your device's CPU type.
+Add `ARG TARGETARCH` to a stage if a `RUN` command needs the final image's CPU
+type. To run programs for another CPU during a build,
+[set up an emulator](#emulators).
 
-When you build for several platforms, each tag and OCI archive includes all
-of them. Use `install -a ARCH IMAGE` to pick one. A filesystem export or
-`--install-as` uses one platform your device can run. The build starts saving
-outputs only after all platforms finish. If a later export fails, you can
-still use the files it already saved.
+When building for several platforms, each tag and OCI archive contains all
+of them. Use `install -a ARCH IMAGE` to choose one. File exports and
+`--install-as` use one platform your device can run. The build saves results
+only after every platform finishes. If a later export fails, the files
+already saved are still usable.
 
 #### Exporting the rootfs
 
-The rootfs is the filesystem the container sees as `/`. Use `--export` when
-you need those files by themselves. Choose a path that doesn't exist yet.
-The file extension sets the compression for a tar archive.
+The rootfs is the container's filesystem, seen inside it as `/`. Use `--export`
+to save just these files. Choose a path that does not exist yet.
+For tar archives, the file extension sets the compression type.
 
 ```sh
 chroot-distro build --export type=tar,dest=rootfs.tar.gz .
@@ -510,10 +508,10 @@ chroot-distro build --export type=local,dest=./rootfs .
 
 #### Cache import and export
 
-Save the results of build steps so a later build can reuse them. The example
-reads previous results from `.buildcache` and writes new results back to
-that folder. A missing folder is fine on the first build. To share the cache
-through a registry, use `type=registry,ref=IMAGE:TAG` with either option.
+Save build steps so later builds can reuse the results. This example loads
+saved results from `.buildcache` and saves new results in the same folder.
+The folder does not need to exist on the first build. To share the cache
+through an image registry, use `type=registry,ref=IMAGE:TAG` with either option.
 
 ```sh
 chroot-distro build -t myapp:1.0 \
@@ -521,9 +519,9 @@ chroot-distro build -t myapp:1.0 \
     --cache-to type=local,dest=.buildcache .
 ```
 
-Load caches only from sources you trust. `--no-cache` skips loading the cache
-and still saves it if you asked for an export. A `RUN` step that uses a bind
-mount or asks for namespaces runs again on each build.
+Only load trusted caches. `--no-cache` skips loading saved steps, but still
+exports the cache if you ask for it. A `RUN` step that uses a bind mount or
+requests namespaces runs again on every build.
 
 ### push
 
@@ -531,16 +529,16 @@ mount or asks for namespaces runs again on each build.
 chroot-distro push [OPTIONS] IMAGE
 ```
 
-Upload an image you built and tagged to a registry such as Docker Hub.
-Each push uploads one platform. If you push a different platform under the
-same tag, that tag points to the new platform. Use
+Upload a built, tagged image to an image registry such as Docker Hub.
+Each push uploads one platform. Pushing another platform with the same tag
+replaces the platform that tag points to. Use
 [`build -o`](#platforms-and-output) to save all platforms in one archive.
 
-| Option                      | Effect                                                                                                                       |
-| --------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `-a`, `--architecture ARCH` | Pick which version to push. Defaults to your device's CPU type.                                                              |
-| `--allow-insecure`          | Allow an upload with an untrusted HTTPS certificate or one that redirects to HTTP. Docker Hub still requires verified HTTPS. |
-| `-q`, `--quiet`             | Hide progress and informational messages.                                                                                    |
+| Option                      | What it does                                                                                                 |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| `-a`, `--architecture ARCH` | Choose the CPU type to upload. Uses your device's CPU type by default.                                       |
+| `--allow-insecure`          | Allow uploads with untrusted HTTPS certificates or redirects to HTTP. Docker Hub still needs verified HTTPS. |
+| `-q`, `--quiet`             | Hide progress and status messages.                                                                           |
 
 For private registries, set [`CD_DOCKER_AUTH`](#environment-variables).
 
@@ -551,22 +549,22 @@ chroot-distro clear-cache [OPTIONS]
 Aliases: clear, cl
 ```
 
-Free disk space by deleting saved image downloads and build results. If another
-command is using the cache, wait for it to finish.
+Free disk space by deleting saved image downloads and build results.
+Wait for any command using the cache to finish first.
 
-| Option            | Effect                                                                                              |
-| ----------------- | --------------------------------------------------------------------------------------------------- |
-| `--build-cache`   | Clear saved build results and any layers used only by those results.                                |
-| `--keep SIZE`     | With `--build-cache`, remove the longest-unused build results first until the cache fits in `SIZE`. |
-| `-v`, `--verbose` | Show each deleted file.                                                                             |
-| `-q`, `--quiet`   | Hide progress and informational messages.                                                           |
+| Option            | What it does                                                                                           |
+| ----------------- | ------------------------------------------------------------------------------------------------------ |
+| `--build-cache`   | Delete saved build results and layers used only by those results.                                      |
+| `--keep SIZE`     | With `--build-cache`, delete results unused for the longest time first until the cache fits in `SIZE`. |
+| `-v`, `--verbose` | Show each deleted file.                                                                                |
+| `-q`, `--quiet`   | Hide progress and status messages.                                                                     |
 
 ```sh
 chroot-distro clear-cache --build-cache --keep 500M
 ```
 
-Set `CD_BUILD_CACHE_MAX=1G` to trim the cache after each build. Files you save
-with `--cache-to` need separate cleanup.
+Set `CD_BUILD_CACHE_MAX=1G` to limit the cache to 1 GiB after each build.
+Clean up files saved with `--cache-to` separately.
 
 ### remove
 
@@ -575,30 +573,31 @@ chroot-distro remove [OPTIONS] CONTAINER
 Aliases: rm
 ```
 
-**Permanently delete a container and its data without asking for confirmation.**
-The command stops running programs and removes mounts first. If `list` shows
-the container as incomplete after a failed removal, run `remove` again.
+**Permanently delete a container and its data, with no confirmation.**
+The command first stops its programs and unmounts its folders. If removal
+fails and `list` shows an unfinished container, run `remove` again.
 
 Use `-v` or `--verbose` to show each deleted file, or `-q` or `--quiet` to hide
-informational messages.
+status messages.
 
 ## JSON output
 
-`list`, `ps`, `diff` and `info` accept `--json` and write one document to stdout.
-Warnings and progress go to stderr. Reports include `schema` and `command`.
-Failures handled by Chroot-Distro include `error` and exit with status 1.
+`list`, `ps`, `diff` and `info` support `--json`. Each writes one JSON document
+to standard output (stdout). Warnings and progress use standard error (stderr).
+Reports include `schema` and `command`. Errors handled by Chroot-Distro include
+`error` and return exit status 1.
 
 ```sh
 chroot-distro list --json | jq -r '.containers[].name'
 chroot-distro ps --json | jq '.sessions[] | select(.detached)'
 ```
 
-Set `CD_JSON=1` to emit CLI diagnostics as JSON lines on stderr. It also enables
-structured results for `--version`, quiet `list` and `ps`, and `--get-chroot-cmd`.
-Guest output, elevation tools and streamed backups keep their own formats.
-An elevation failure can leave stdout empty.
-`build --progress=rawjson` sends only build events to stdout and routes guest
-output to stderr. Consumers should ignore unknown JSON keys.
+Set `CD_JSON=1` to write command-line messages as JSON lines on stderr. It also
+gives JSON results for `--version`, quiet `list` and `ps`, and
+`--get-chroot-cmd`. Container output, root access tools and piped backups keep
+their own formats. If root access fails, stdout may be empty.
+`build --progress=rawjson` writes only build events to stdout and container
+output to stderr. Scripts should ignore JSON keys they do not know.
 
 ## Storage layout
 
@@ -608,56 +607,71 @@ output to stderr. Consumers should ignore unknown JSON keys.
 | Termux        | `$PREFIX/var/lib/chroot-distro/` | `$PREFIX/var/lib/chroot-distro/cache/` |
 
 On Linux, `~` is root's home by default. Set `XDG_DATA_HOME` and
-`XDG_CACHE_HOME` to change the bases or reopen a store under your previous
-home. If shell completion cannot read the store, use `chroot-distro list -q`.
+`XDG_CACHE_HOME` to use other storage folders, including those in your previous
+home. If shell completion cannot read them, use `chroot-distro list -q`.
 
-Under the data folder, `containers/<name>/rootfs/` holds guest files and
-`containers/<name>/manifest.json` holds image metadata. Lock files in `locks/`
-can remain after removal. The cache keeps image blobs in `oci_layers/` and
-manifests in `oci_manifests/`.
+In the data folder, `containers/<name>/rootfs/` contains the container's files.
+`containers/<name>/manifest.json` saves image details. `data/<name>/` holds
+session hints and the background log, `run.log`. Lock files in `locks/` may
+remain after removal. The cache saves image layers in `oci_layers/` and
+image manifests in `oci_manifests/`. Its `build_cache_index.json` tracks
+saved build steps.
 
-Session records and host-wide locks use `/run/chroot-distro` on Linux or
-`/mnt/chroot-distro` on Termux. Stop active sessions and commands before upgrading.
+Session records and device-wide locks use `/run/chroot-distro` on Linux or
+`/mnt/chroot-distro` on Termux. Stop all sessions and commands before upgrading.
 
 ## Environment variables
 
-| Variable                          | Effect                                                                                                               |
-| --------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `CD_DOCKER_AUTH`                  | Registry login for `install`, `build` and `push`. Use `username:password` or `username:token`.                       |
-| `CD_DOWNLOAD_WORKERS`             | Parallel download workers (default 4, max 10).                                                                       |
-| `CD_DOWNLOAD_RATE_LIMIT`          | Download rate cap, e.g. `5M` for 5 MiB/s. Unlimited by default.                                                      |
-| `CD_DOWNLOAD_MAX_RETRIES`         | Retries per failed download (default 3, max 20).                                                                     |
-| `CD_BUILD_CACHE_MAX`              | Build cache cap, e.g. `1G`. Pruned after each build.                                                                 |
-| `CD_USER`                         | Default `login` and `run` user.                                                                                      |
-| `CD_WORKDIR`                      | Default `login` and `run` working directory.                                                                         |
-| `CD_ENV`                          | Extra guest variables, one `VAR=VALUE` per line. `--env` takes precedence.                                           |
-| `CD_ENTRYPOINT`                   | Default `run` entrypoint override.                                                                                   |
-| `CD_USE_NS`                       | Set to `1` to request namespaces for `login`, `run` and build `RUN`. Login and run keep their normal binds.          |
-| `CD_USE_ISOLATION`                | Set to `1` for `--isolated` behavior, including build `RUN`. Takes precedence over `CD_USE_NS`.                      |
-| `CD_NO_NEW_PRIVS`                 | Set to `1` to require no-new-privileges for guest commands, including build `RUN`. Kernel refusal stops the command. |
-| `CD_NO_SECCOMP`                   | Set to `1` to disable the guest syscall denylist. Kernel refusal to install the filter warns and continues.          |
-| `CD_FORCE_NO_COLORS`              | Disable colored output.                                                                                              |
-| `CD_JSON`                         | Set to `1` for [JSON output](#json-output).                                                                          |
-| `TERMUX__PREFIX`                  | Override the Termux prefix.                                                                                          |
-| `TERMUX__HOME`                    | Override the Termux home used by `--shared-home`.                                                                    |
-| `TERMUX_APP__PACKAGE_NAME`        | Override the Termux package name (default `com.termux`).                                                             |
-| `XDG_DATA_HOME`, `XDG_CACHE_HOME` | Change the Linux storage bases.                                                                                      |
+| Variable                          | What it does                                                                                                                 |
+| --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `CD_DOCKER_AUTH`                  | Sign in to a registry for `install`, `build` and `push`. Use `username:password` or `username:token`.                        |
+| `CD_DOWNLOAD_WORKERS`             | Number of download workers running at once (default 4, maximum 10).                                                          |
+| `CD_DOWNLOAD_RATE_LIMIT`          | Limit download speed, such as `5M` for 5 MiB/s. No limit by default.                                                         |
+| `CD_DOWNLOAD_MAX_RETRIES`         | Times to retry each failed download (default 3, maximum 20).                                                                 |
+| `CD_BUILD_CACHE_MAX`              | Limit the build cache size, such as `1G`. Remove old results after each build.                                               |
+| `CD_USER`                         | Default user for `login` and `run`.                                                                                          |
+| `CD_WORKDIR`                      | Default starting folder for `login` and `run`.                                                                               |
+| `CD_ENV`                          | Extra container variables, one `VAR=VALUE` per line. `--env` overrides these values.                                         |
+| `CD_ENTRYPOINT`                   | Choose a different default program for `run`.                                                                                |
+| `CD_USE_NS`                       | Set to `1` to request namespaces for `login`, `run` and build `RUN`. Login and run still share their usual host folders.     |
+| `CD_USE_ISOLATION`                | Set to `1` to use `--isolated` behavior, also for build `RUN`. Overrides `CD_USE_NS`.                                        |
+| `CD_NO_NEW_PRIVS`                 | Set to `1` to prevent extra permissions for container commands, also for build `RUN`. Stops if the kernel refuses.           |
+| `CD_NO_SECCOMP`                   | Set to `1` to disable the container's system-call filter. If the kernel refuses the filter, the command warns and continues. |
+| `CD_FORCE_NO_COLORS`              | Turn off colored output.                                                                                                     |
+| `CD_JSON`                         | Set to `1` for [JSON output](#json-output).                                                                                  |
+| `TERMUX__PREFIX`                  | Use a different Termux installation folder.                                                                                  |
+| `TERMUX__HOME`                    | Use a different Termux home folder for `--shared-home`.                                                                      |
+| `TERMUX_APP__PACKAGE_NAME`        | Use a different Termux package name (default `com.termux`).                                                                  |
+| `XDG_DATA_HOME`, `XDG_CACHE_HOME` | Change the Linux data and cache folders.                                                                                     |
+
+### Advanced settings
+
+Change these only when needed. Some weaken security or affect host mounts.
+
+| Variable             | What it does                                                                                                    |
+| -------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `CD_NO_CAP_DROP`     | Set to `1` to keep all Linux capabilities. Weakens protection for your device.                                  |
+| `CD_NO_BINFMT`       | Set to `1` to skip automatic emulator registration. Existing handlers still work.                               |
+| `CD_SU_PATH`         | Termux only: path to the `su` program used for root access.                                                     |
+| `CD_SU_MOUNT_MASTER` | Termux only: set to `1` to use the device's global mount namespace. Stops if `su` does not support it.          |
+| `CD_SUBID_BASE`      | Override the starting host ID for user namespaces. Reserve 65,536 user and group IDs from this positive number. |
+| `CD_PUSH_CHUNK_SIZE` | Upload chunk size in bytes (default `10485760`, or 10 MiB). Use a positive whole number.                        |
 
 ## Limitations
 
-- **Partial isolation.** `--isolated` requests mount, PID, UTS and IPC
-  namespaces. The guest still shares the host network. Check startup warnings
-  for kernel or SELinux fallbacks. A guest can retain `CAP_SYS_ADMIN` and
-  `CAP_SYS_CHROOT` in the host user namespace when user namespaces are
-  unavailable.
-- **ID mapping depends on the host.** On Linux it needs filesystem support and
-  a shared range of at least 65,536 IDs assigned to root in `/etc/subuid` and
-  `/etc/subgid`. Android defaults to identity mapping.
-- **No full init systems.** Run individual services. Init systems such as
-  `systemd` are unsupported.
-- **Backups save files and metadata.** Running processes are outside the archive.
-- **Registry credentials come from `CD_DOCKER_AUTH`.** Docker credential
-  helpers are unsupported.
+- **Isolation is limited.** `--isolated` requests separate mounts, process IDs,
+  hostname and process communication (mount, PID, UTS and IPC namespaces).
+  Containers still use your device's network. Check startup warnings for kernel
+  or SELinux limits. Without user namespaces, a container may keep host-level
+  `CAP_SYS_ADMIN` and `CAP_SYS_CHROOT` permissions.
+- **ID mapping needs host support.** On Linux, the filesystem must support it.
+  Root also needs the same range of at least 65,536 IDs in `/etc/subuid` and
+  `/etc/subgid`. Android uses unchanged IDs by default.
+- **No full init systems.** Run services directly. Init systems such as
+  `systemd` are not supported.
+- **Backups save files and metadata.** They do not save running programs.
+- **Registry logins use `CD_DOCKER_AUTH`.** Docker credential helpers
+  are not supported.
 
 ## Donate
 

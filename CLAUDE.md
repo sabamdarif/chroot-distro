@@ -225,29 +225,19 @@ in the same change when behaviour moves:
 - [Limitations](README.md#limitations): what the program deliberately does not
   do.
 
-What lives here instead is what a contributor needs and a user has no use for, so
-anything in both is written in the README and referenced from here. Two such
-things:
+Keep README explanations short, in simple English with correct grammar. Explain
+when and how to use commands without essays or repeated details. Keep required
+information and safety warnings easy to find. Wrap prose at 80 columns.
+Rewording must not increase line counts or table widths or lose command details.
 
-**Data-folder paths README omits:** `data/<name>/` (holder hints and `run.log`) and
-`cache/build_cache_index.json` (build step cache index). Paths come from
-`constants.py`; per-container paths come from `paths.py`. Never build these
-paths by hand.
-
-**Debug/escape hatches, deliberately undocumented:**
-`CD_NO_CAP_DROP=1` (keep the full
-capability bounding set), `CD_NO_BINFMT=1` (never register a binfmt_misc
-handler), `CD_SU_PATH` / `CD_SU_MOUNT_MASTER=1` (Termux `su` selection and
-namespace), `CD_SUBID_BASE` (user-namespace subid base), `CD_PUSH_CHUNK_SIZE`.
+Keep contributor-only details here. Put anything both audiences need in the
+README and link to it from here. Use `constants.py` for storage roots and
+`paths.py` for per-container paths; never build these paths by hand.
 
 ### This file
 
-Every rule above applies to this file too, and it is loaded into every request,
-so a line that does not change what an agent does is pure cost. Record the
-invariant, not the bug that taught it: why one commit did what it did belongs in
-that commit, and why a line is the way it is belongs on the line. Hard cap 500
-lines, and going near it means something has been described that the code already
-says.
+Hard cap: 500 lines. Keep only rules that change agent behaviour. Rules apply
+here; put change reasons in commits and line-specific reasons in code comments.
 
 ## Architecture
 
@@ -310,10 +300,10 @@ goes through it:
 
 ### Root and elevation
 
-| File                     | Owns                                                                     |
-| ------------------------ | ------------------------------------------------------------------------ |
-| `elevate.py`             | re-exec as root via Termux `su` or Linux sudo/doas/pkexec/su           |
-| `elevation_handoff.py`   | anonymous credential and build input handoff                           |
+| File                   | Owns                                                         |
+| ---------------------- | ------------------------------------------------------------ |
+| `elevate.py`           | re-exec as root via Termux `su` or Linux sudo/doas/pkexec/su |
+| `elevation_handoff.py` | anonymous credential and build input handoff                 |
 
 ### Session lifecycle (`login`, `run`, `build`)
 
@@ -321,8 +311,8 @@ goes through it:
 | ------------------------------ | ----------------------------------------------------------- |
 | `locking.py`                   | `ContainerLock`, `BuildLock`, `RunCacheLock`                |
 | `helpers/session.py`           | protected lifecycle lock, mount generation and process scan |
-| `helpers/session_registry.py`  | protected guest PID and start time per session               |
-| `helpers/session_stop.py`       | process stop and verified mount cleanup                     |
+| `helpers/session_registry.py`  | protected guest PID and start time per session              |
+| `helpers/session_stop.py`      | process stop and verified mount cleanup                     |
 | `helpers/mount_manager.py`     | every mount, unmount, `/dev` node and propagation change    |
 | `helpers/mount_targets.py`     | the O_NOFOLLOW walk every mount target resolves through     |
 | `commands/login/__init__.py`   | resolve a session, mount for it, enter it                   |
@@ -358,7 +348,7 @@ are the whole interface.
 | `syscalls/mount.py`             | binds, filesystem mounts, propagation changes                       |
 | `syscalls/umount.py`            | umount2(2)                                                          |
 | `syscalls/chroot.py`            | three ways to enter a chroot, plus `spawn_detached`                 |
-| `syscalls/foreground.py`        | foreground terminal signals and descendant cleanup                 |
+| `syscalls/foreground.py`        | foreground terminal signals and descendant cleanup                  |
 | `syscalls/unshare.py`           | make namespaces, and hold them open                                 |
 | `syscalls/nsenter.py`           | join namespaces with setns(2)                                       |
 | `syscalls/idmap.py`             | idmapped mounts, so no rootfs needs chowning                        |
