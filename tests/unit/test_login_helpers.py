@@ -1208,7 +1208,8 @@ def test_ensure_rootfs_exec_binds_rootfs_and_release_removes_it(tmp_path, monkey
 
     unmounted = []
 
-    def fake_safe_unmount(target, holder=None):
+    def fake_safe_unmount(target, holder=None, *, rootfs):
+        assert rootfs == target
         unmounted.append(target)
         mounted["value"] = False
 

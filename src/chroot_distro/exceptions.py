@@ -25,6 +25,10 @@ class MountRollbackError(MountError):
     """A mount failed setup and could not be detached."""
 
 
+class MountPropagationError(MountError):
+    """Cleanup cannot isolate a guest mount and must not retry with force."""
+
+
 class MountRefusedError(MountError):
     """Raised when a guest path cannot be resolved to a safe mount target.
 

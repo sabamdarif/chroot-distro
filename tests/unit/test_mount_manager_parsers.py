@@ -1,5 +1,6 @@
 import errno
 import io
+import os
 from unittest.mock import Mock
 
 import pytest
@@ -91,14 +92,16 @@ def test_exec_marker_survives_locked_umount_and_allows_retry(tmp_path, monkeypat
         12: MountInfo(12, 11, "0:22", "/data/rootfs", str(root), "rw"),
     }
     monkeypatch.setattr(mm, "read_mountinfo", lambda: mounts.copy())
+    monkeypatch.setattr(mm, "_mount_id", lambda fd: 12)
+    monkeypatch.setattr(mm, "set_propagation", lambda *args: None)
     unmount = Mock(side_effect=OSError(errno.EINVAL, "locked mount"))
     monkeypatch.setattr(mm, "native_umount", unmount)
     with pytest.raises(MountError, match="remains mounted"):
         mm.release_rootfs_exec(str(root))
     assert marker.exists()
 
-    def release(target):
-        assert target == str(root)
+    def release(target, **kwargs):
+        assert os.readlink(target) == str(root)
         del mounts[12]
 
     unmount.side_effect = release

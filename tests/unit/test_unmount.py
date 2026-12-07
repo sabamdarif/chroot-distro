@@ -13,7 +13,7 @@ import pytest
 
 from chroot_distro import paths
 from chroot_distro.commands import unmount
-from chroot_distro.exceptions import ChrootDistroError, MountError
+from chroot_distro.exceptions import ChrootDistroError, MountError, MountPropagationError
 from chroot_distro.helpers import session, session_stop
 from chroot_distro.parser import build_parser
 from chroot_distro.syscalls import process
@@ -63,7 +63,7 @@ def test_unknown_container_is_refused(setup, capsys):
     assert "not installed" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("failure", ["survivor", "mount", "holder table", "signal unavailable", "termux"])
+@pytest.mark.parametrize("failure", ["survivor", "mount", "holder table", "signal unavailable", "termux", "propagation"])
 def test_stop_retains_cleanup_state_and_allows_retry(setup, monkeypatch, failure):
     holder, root, _ = setup
     with monkeypatch.context() as patch:
@@ -76,6 +76,8 @@ def test_stop_retains_cleanup_state_and_allows_retry(setup, monkeypatch, failure
         elif failure == "signal unavailable":
             error = ChrootDistroError("descriptor-based process signaling is unavailable")
             patch.setattr(session, "reap_chroot_processes", Mock(side_effect=error))
+        elif failure == "propagation":
+            patch.setattr(session_stop.mount_manager, "unmount_all", Mock(side_effect=MountPropagationError("unsafe")))
         else:
             patch.setattr(session_stop, "IS_TERMUX", True)
             patch.setattr(session_stop.mount_manager, "deep_clean_container_mounts", Mock(side_effect=MountError("remote")))
@@ -91,12 +93,39 @@ def test_stop_retains_cleanup_state_and_allows_retry(setup, monkeypatch, failure
         assert session.load_mount_state("box", fd) is None
 
 
-def test_force_is_used_only_after_normal_namespace_cleanup(setup):
+def test_force_is_used_only_after_normal_namespace_cleanup(setup, monkeypatch):
     holder, root, _ = setup
+    unmount = Mock()
+    monkeypatch.setattr(session_stop.mount_manager, "safe_unmount", unmount)
     session_stop.mount_manager.get_active_mounts.side_effect = [[root + "/busy"], [], [], []]
     with session.lock("box") as fd:
         session_stop.stop("box", root, fd, force=True)
-    holder.do_umount.assert_called_once_with(root + "/busy", force=True)
+    unmount.assert_called_once_with(root + "/busy", holder=holder, rootfs=root, force=True)
+    holder.do_umount.assert_not_called()
+
+
+@pytest.mark.parametrize("holder_present", [False, True])
+def test_force_does_not_bypass_failed_propagation_protection(setup, monkeypatch, holder_present):
+    holder, root, _ = setup
+    session_stop.mount_manager.unmount_all.side_effect = MountPropagationError("unsafe shared mount")
+    forced = Mock()
+    monkeypatch.setattr(session_stop.mount_manager, "safe_unmount", forced)
+    with pytest.raises(MountPropagationError):
+        session_stop._unmount(root, holder if holder_present else None, force=True)
+    forced.assert_not_called()
+    holder.do_umount.assert_not_called()
+
+
+def test_force_retry_cannot_hide_propagation_failure(setup, monkeypatch):
+    holder, root, _ = setup
+    session_stop.mount_manager.unmount_all.side_effect = MountError("busy")
+    session_stop.mount_manager.get_active_mounts.return_value = [root + "/busy", root + "/system"]
+    guarded = Mock(side_effect=MountPropagationError("refused"))
+    monkeypatch.setattr(session_stop.mount_manager, "safe_unmount", guarded)
+    with pytest.raises(MountPropagationError):
+        session_stop._unmount(root, holder, force=True)
+    guarded.assert_called_once_with(root + "/busy", holder=holder, rootfs=root, force=True)
+    holder.do_umount.assert_not_called()
 
 
 def test_reap_escalation_uses_start_times_for_each_signal(tmp_path, monkeypatch):

@@ -1,7 +1,7 @@
 import contextlib
 import hashlib
 import os
-from unittest.mock import patch
+from unittest.mock import ANY, patch
 
 import pytest
 
@@ -252,7 +252,7 @@ def test_bind_ro_mounted_and_unmounted(env):
             assert args[0].startswith(engine.tmp_root) and os.path.isdir(args[0])
             assert args[1] == os.path.join(stage.rootfs_dir, "mnt/x")
             assert kwargs["options"] == "ro"
-        su.assert_called_once_with(os.path.join(stage.rootfs_dir, "mnt/x"), holder=None)
+        su.assert_called_once_with(os.path.join(stage.rootfs_dir, "mnt/x"), holder=None, rootfs=stage.rootfs_dir, rootfs_fd=ANY)
 
 
 def test_bind_rw_uses_scratch_copy(env):

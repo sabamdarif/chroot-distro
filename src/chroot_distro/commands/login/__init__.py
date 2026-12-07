@@ -732,7 +732,7 @@ def _rollback_start(
         return
     try:
         for target in reversed(added):
-            mount_manager.safe_unmount(target, holder=holder)
+            mount_manager.safe_unmount(target, holder=holder, rootfs=rootfs)
         remaining = mount_manager.get_active_mounts(rootfs, holder=holder) if added else []
         if {os.path.realpath(path) for path in added}.intersection(os.path.realpath(path) for path in remaining):
             raise MountError(f"Some startup mounts in container '{name}' could not be rolled back.")

@@ -3,8 +3,9 @@
 """RUN --mount support (BuildKit syntax) on the existing mount machinery.
 
 Five types: bind, cache, tmpfs, secret, ssh. `run_mount_session` applies them
-for one step and tears them down in a `finally`, so a failed step leaves nothing
-mounted, no scratch copy behind and no cache lock held. Per-type readonly
+for one step and tears them down in a `finally`. Unsafe unmounts are refused;
+otherwise teardown removes mounts and scratch copies, and releases cache locks.
+Per-type readonly
 defaults are BuildKit's, and a flag or an option this program does not implement
 is a `BuildError` naming the line: warned-and-ignored would mean building
 something other than what the Dockerfile says. Validation runs before the
@@ -585,4 +586,4 @@ def run_mount_session(
                 cleanup.callback(_remove_scratch, engine, scratch_parts)
             cleanup.callback(_remove_mount_placeholders, root_fd, created)
             for target in mounted:
-                cleanup.callback(mount_manager.safe_unmount, target, holder=holder)
+                cleanup.callback(mount_manager.safe_unmount, target, holder=holder, rootfs=rootfs, rootfs_fd=root_fd)

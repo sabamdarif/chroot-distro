@@ -292,8 +292,8 @@ Aliases: umount, um
 ```
 
 Ask the container's programs to stop. After a short wait, force any programs
-still running to stop, then unmount the folders. If cleanup fails,
-run `unmount` again or use `kill`.
+still running to stop, then unmount the folders. Retry cleanup with `unmount` or
+`kill`; if it cannot stop propagation to host mounts, reboot before retrying.
 
 ### kill
 

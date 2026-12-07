@@ -21,6 +21,10 @@ Two rules every caller relies on:
 - Mount *sources* are host paths this program chose, so they stay names; only
   the target side is untrusted for static sources. Automatic desktop sources
   and the /dev/null used for a mask are validated and held by descriptor.
+
+A failed bind is detached only after making its whole tree private. If that
+fails, leave it mounted and report MountRollbackError rather than risk removing
+shared host submounts during rollback.
 """
 
 from __future__ import annotations
@@ -286,6 +290,7 @@ def bind_mount_fd(
             remount_bind(fd_path(fd), flags=extra_flags, recursive=recursive)
     except BaseException:
         try:
+            set_propagation(fd_path(fd), MS_REC | MS_PRIVATE)
             native_umount(fd_path(fd), lazy=True)
         except OSError as exc:
             raise MountRollbackError(f"Cannot roll back the bind at /{'/'.join(clean)}: {exc}") from exc

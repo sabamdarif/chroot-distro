@@ -12,7 +12,7 @@ import stat
 
 import pytest
 
-from chroot_distro.exceptions import MountError, MountRefusedError
+from chroot_distro.exceptions import MountError, MountRefusedError, MountRollbackError
 from chroot_distro.helpers import mount_targets as mt
 
 
@@ -137,6 +137,7 @@ def test_failed_bind_options_detach_new_mount_and_remove_its_stub(tmp_path, monk
     root.mkdir()
     calls = []
     monkeypatch.setattr(mt, "native_mount", lambda *args: calls.append("bind"))
+    monkeypatch.setattr(mt, "set_propagation", lambda target, flags: calls.append(("private", flags)))
 
     def remount(*args, **kwargs):
         raise OSError(errno.EPERM, "remount refused")
@@ -149,8 +150,35 @@ def test_failed_bind_options_detach_new_mount_and_remove_its_stub(tmp_path, monk
     monkeypatch.setattr(mt, "native_umount", detach)
     with pytest.raises(OSError, match="remount refused"):
         mt.bind_mount_fd("/source", str(root), ["stub"], want="any", options="ro")
-    assert calls == ["bind", "detach"]
+    assert calls == ["bind", ("private", mt.MS_REC | mt.MS_PRIVATE), "detach"]
     assert not (root / "stub").exists()
+
+
+@pytest.mark.parametrize("refuse_private", [False, True])
+def test_failed_bind_propagation_requires_private_tree_before_rollback(tmp_path, monkeypatch, refuse_private):
+    root = tmp_path / "rootfs"
+    root.mkdir()
+    calls = []
+    monkeypatch.setattr(mt, "native_mount", lambda *args: calls.append("bind"))
+
+    def propagation(target, flags):
+        assert os.readlink(target) == str(root / "stub")
+        calls.append(flags)
+        if flags == mt.MS_REC | mt.MS_SLAVE or refuse_private:
+            raise OSError(errno.EPERM, "propagation refused")
+
+    monkeypatch.setattr(mt, "set_propagation", propagation)
+    monkeypatch.setattr(mt, "native_umount", lambda target, **kw: calls.append(("detach", kw)))
+    error = MountRollbackError if refuse_private else OSError
+    with pytest.raises(error):
+        mt.bind_mount_fd("/source", str(root), ["stub"], want="any", recursive=True, restrict_propagation=True)
+    assert calls[:3] == ["bind", mt.MS_REC | mt.MS_SLAVE, mt.MS_REC | mt.MS_PRIVATE]
+    if refuse_private:
+        assert len(calls) == 3
+        assert (root / "stub").exists()
+    else:
+        assert calls[3] == ("detach", {"lazy": True})
+        assert not (root / "stub").exists()
 
 
 def test_unlink_mount_target_will_not_follow_a_swapped_name(tmp_path):

@@ -14,12 +14,12 @@ Every mount target is resolved by descriptor (`helpers/mount_targets.py`) rather
 than a joined name: the rootfs is untrusted input, and mount(2) resolving a name
 through a symlink the image planted is the host-write hole the walk refuses.
 
-An existing mount at a target is normally trusted, since concurrent sessions share
-mounts, and the exceptions are what most of the code here is for. A mount left by a
-dead namespace is MNT_LOCKED, so umount2 refuses it with EINVAL and the only way past
-is to stack the right mount on top: `required_child` (`ptmx` for the /dev bind) and the
+An existing bind is reused only after stopping outward propagation, since concurrent
+sessions share mounts. A mount left by a dead namespace is MNT_LOCKED, so umount2
+refuses it with EINVAL and the only way past is to stack the right mount on top:
+`required_child` (`ptmx` for the /dev bind) and the
 devpts `ptmxmode=666` probe are how such a mount is recognised. Before stacking, the
-covered mount is made private, or the new mount propagates a copy onto the host
+covered mount is made recursively slave, or the new mount propagates onto the host
 original it shares a peer group with.
 
 The mount table is read, never guessed. `/proc/mounts` lists in mount order, so the
@@ -34,6 +34,12 @@ forced optional by the caller, returns False instead of raising. A tmpfs mount c
 retry without a size limit, keeping its mode and VFS flags.
 `ensure_no_mounts` is the opposite and must stay that way: a leftover mount under a
 rootfs about to be deleted is host data, so it raises rather than proceed.
+
+Before each unmount, the visible guest ancestors become private and the target
+becomes recursively private. The descriptor walk never changes the host mount
+containing an unmounted rootfs. Each call reads mount identity again, so a covered
+tree exposed by a previous unmount gets its own protection pass. A refused walk
+or propagation change aborts cleanup, including forceful cleanup.
 
 A rootfs on a filesystem that denies suid or exec (Android's `/data`) gets a
 self-bind with those flags cleared, `ensure_rootfs_exec`, recorded by a marker in
@@ -67,7 +73,7 @@ from functools import partial
 from typing import TYPE_CHECKING
 
 from chroot_distro.dirfd import _chmod_fd, _mount_id
-from chroot_distro.exceptions import MountError, MountRefusedError, MountRollbackError
+from chroot_distro.exceptions import MountError, MountPropagationError, MountRefusedError, MountRollbackError
 from chroot_distro.helpers import mount_targets
 from chroot_distro.message import emit_json_diagnostic, escape_controls, quote_path, warn
 from chroot_distro.paths import container_rootfs_exec_marker, open_container_rootfs
@@ -76,6 +82,7 @@ from chroot_distro.syscalls._constants import (
     MS_NOEXEC,
     MS_NOSUID,
     MS_PRIVATE,
+    MS_REC,
     MS_REMOUNT,
     MS_SLAVE,
 )
@@ -264,21 +271,17 @@ def safe_mount(
 
     mount_path = os.path.join(os.path.realpath(rootfs), *parts)
     already_mounted = is_mounted(mount_path, holder=holder)
+    reuse_existing = False
     if already_mounted and not replace_existing:
-        # Normally an existing mount is trusted (concurrent sessions share
-        # mounts). But a stale mount from a dead namespace can shadow the
-        # target while missing what the guest needs, e.g. a leftover
-        # MNT_LOCKED tmpfs on /dev without a ptmx node, which umount2
-        # cannot remove (EINVAL). When *required_child* is set, probe for
-        # it and mount over the stale mount when it is missing.
         if not required_child or holder is not None or os.path.exists(os.path.join(target, required_child)):
-            return
-        log.debug(
-            "Target %s is mounted but missing '%s'; mounting %s over the stale mount",
-            target,
-            required_child,
-            source,
-        )
+            reuse_existing = True
+        else:
+            log.debug(
+                "Target %s is mounted but missing '%s'; mounting %s over the stale mount",
+                target,
+                required_child,
+                source,
+            )
 
     kernel_options = _filter_bind_options(options)
 
@@ -287,11 +290,16 @@ def safe_mount(
             if already_mounted:
                 fd = mount_targets.resolve_mount_target(rootfs, parts, create=False, rootfs_fd=rootfs_fd)
                 if fd is None:
-                    raise MountError(f"Mounted target disappeared: {target}")
+                    raise MountRollbackError(f"Mounted target disappeared: {target}")
                 try:
-                    set_propagation(fd_path(fd), MS_SLAVE)
+                    try:
+                        set_propagation(fd_path(fd), MS_REC | MS_SLAVE)
+                    except OSError as exc:
+                        raise MountRollbackError(f"Could not stop mount propagation from {target}: {exc}") from exc
                 finally:
                     os.close(fd)
+                if reuse_existing:
+                    return b""
             mount_targets.bind_mount_fd(
                 source_abs,
                 rootfs,
@@ -446,43 +454,105 @@ def _is_busy_prone_target(target: str) -> bool:
     return base in _BUSY_PRONE_BASENAMES
 
 
-def safe_unmount(target: str, holder: NamespaceHolder | None = None) -> None:
-    """Safely unmount a target path.
+def _open_private_unmount_target(rootfs: str, parts: list[str], rootfs_fd: int = -1) -> int | None:
+    """Pin and isolate visible guest ancestors and the target, never its host parent."""
+    try:
+        base = os.dup(rootfs_fd) if rootfs_fd >= 0 else mount_targets.open_rootfs_fd(rootfs)
+        if base < 0:
+            raise MountError("Cannot open the rootfs for cleanup")
+        try:
+            table = read_mountinfo()
+            for depth in range(len(parts) + 1):
+                fd = os.dup(base) if depth == 0 else mount_targets.resolve_mount_target(
+                    rootfs, parts[:depth], create=False, rootfs_fd=base,
+                )
+                if fd is None:
+                    return None
+                try:
+                    path = os.readlink(fd_path(fd))
+                    try:
+                        entry = table.get(_mount_id(fd))
+                        if entry is None:
+                            raise MountError("Mount identity changed during cleanup")
+                        mounted = entry.target == path
+                    except OSError as exc:
+                        if exc.errno != errno.ENOTSUP:
+                            raise
+                        matches = [entry for entry in table.values() if entry.target == path]
+                        if len(matches) > 1:
+                            raise MountError("Cannot identify stacked mounts on this kernel") from exc
+                        mounted = bool(matches)
+                    leaf = depth == len(parts)
+                    if mounted:
+                        set_propagation(fd_path(fd), MS_PRIVATE | (MS_REC if leaf else 0))
+                    if leaf:
+                        return os.dup(fd) if mounted else None
+                finally:
+                    os.close(fd)
+        finally:
+            os.close(base)
+    except (OSError, MountError, ValueError) as exc:
+        raise MountPropagationError(
+            f"Cannot safely unmount beneath {rootfs}: {exc}. "
+            "No unsafe unmount was attempted; a reboot may be required."
+        ) from exc
+    return None
+
+
+def safe_unmount(
+    target: str, holder: NamespaceHolder | None = None, *, rootfs: str, rootfs_fd: int = -1, force: bool = False,
+) -> None:
+    """Isolate and unmount a target by descriptor in its own namespace.
 
     Falls back to lazy unmount if normal unmount fails. For recursive bind
     targets the "target is busy" fallback is expected, so it is logged at
-    debug level instead of warning the user.
+    debug level instead of warning the user. Propagation failures must reach
+    the caller without an unmount attempt, even when *force* is requested.
     """
-    if holder is not None:
-        if not is_mounted(target, holder=holder):
-            return
-        try:
-            holder.do_umount(target)
-        except (MountError, OSError) as e:
-            log.debug("Unmount of %s inside namespace failed: %s", target, e)
-        return
+    parts = mount_targets.guest_parts(rootfs, target)
 
-    try:
-        native_umount(target)
-    except OSError as e:
-        if e.errno in (errno.EINVAL, errno.ENOENT):
-            # EINVAL: "not mounted", already gone. ENOENT: the mount point
-            # vanished, e.g. a shared-propagation peer was removed when its
-            # sibling was unmounted. Either way there is nothing to unmount.
-            log.debug("umount reports '%s' is not mounted; treating as already unmounted.", target)
-            return
-        err_msg = str(e)
-        if _is_busy_prone_target(target):
-            log.debug("umount of %s failed (%s); detaching lazily (MNT_DETACH).", target, err_msg)
-        else:
-            warn(f"Unmounting {target} failed ({err_msg}); detaching lazily (MNT_DETACH) instead.")
+    def _do_unmount(rootfs_fd: int = -1) -> bytes:
+        fd = _open_private_unmount_target(rootfs, parts, rootfs_fd)
+        if fd is None:
+            return b""
         try:
-            native_umount(target, lazy=True)
-        except OSError as e_lazy:
-            if e_lazy.errno in (errno.EINVAL, errno.ENOENT):
-                log.debug("Lazy umount reports '%s' is not mounted; treating as already unmounted.", target)
-                return
-            raise MountError(f"Failed to unmount {target} (lazy umount also failed): {e_lazy}") from e_lazy
+            mount_path = fd_path(fd)
+            try:
+                native_umount(mount_path, force=force)
+            except OSError as exc:
+                if exc.errno in (errno.EINVAL, errno.ENOENT):
+                    return b""
+                if _is_busy_prone_target(target):
+                    log.debug("Unmount of %s failed (%s); detaching lazily.", target, exc)
+                else:
+                    warn(f"Unmounting {target} failed ({exc}); detaching lazily (MNT_DETACH) instead.")
+                try:
+                    native_umount(mount_path, lazy=True, force=force)
+                except OSError as lazy_exc:
+                    if lazy_exc.errno not in (errno.EINVAL, errno.ENOENT):
+                        raise MountError(f"Failed to unmount {target}: {lazy_exc}") from lazy_exc
+        finally:
+            os.close(fd)
+        return b""
+
+    if holder is None:
+        _do_unmount(rootfs_fd)
+    else:
+        def _call(rootfs_fd: int = -1) -> bytes:
+            try:
+                return _do_unmount(rootfs_fd)
+            except MountPropagationError as exc:
+                return b"P" + os.fsencode(str(exc))
+            except (OSError, MountError) as exc:
+                return b"U" + os.fsencode(str(exc))
+
+        result = holder.call(_call, prepare=partial(mount_targets.open_rootfs_fd, rootfs))
+        if result is None:
+            raise MountPropagationError(f"Cannot verify safe unmount of {target} in the holder's namespaces")
+        if not result:
+            return
+        error = MountPropagationError if result[:1] == b"P" else MountError
+        raise error(os.fsdecode(result[1:]))
 
 
 def _containing_mount_options(path: str) -> str:
@@ -625,7 +695,7 @@ def release_rootfs_exec(rootfs: str, *, clear_marker: bool = True) -> None:
     if not _has_exec_marker(marker):
         return
     if _rootfs_mount(rootfs_abs, require_self_bind=True) is not None:
-        safe_unmount(rootfs_abs)
+        safe_unmount(rootfs_abs, rootfs=rootfs_abs)
         if _rootfs_mount(rootfs_abs) is not None:
             raise MountError(f"Rootfs exec bind remains mounted at {rootfs_abs}")
     if clear_marker:
@@ -636,18 +706,27 @@ def release_rootfs_exec(rootfs: str, *, clear_marker: bool = True) -> None:
 def unmount_all(rootfs: str, holder: NamespaceHolder | None = None) -> None:
     """Unmount all active mount points nested under rootfs in correct order."""
     mounts = get_active_mounts(rootfs, holder=holder)
-    while mounts:
-        for target in mounts:
-            try:
-                safe_unmount(target, holder=holder)
-            except MountError as exc:
-                log.debug("Could not unmount %s: %s", target, exc)
-        remaining = get_active_mounts(rootfs, holder=holder)
-        if len(remaining) >= len(mounts):
-            if holder is None:
-                raise MountError(f"Active mounts remain at {rootfs}: {remaining}")
-            break
-        mounts = remaining
+    with contextlib.ExitStack() as stack:
+        rootfs_fd = -1
+        if mounts and holder is None:
+            rootfs_fd = mount_targets.open_rootfs_fd(rootfs)
+            if rootfs_fd < 0:
+                raise MountPropagationError(f"Cannot open rootfs for safe cleanup at {rootfs}")
+            stack.callback(os.close, rootfs_fd)
+        while mounts:
+            for target in mounts:
+                try:
+                    safe_unmount(target, holder=holder, rootfs=rootfs, rootfs_fd=rootfs_fd)
+                except MountPropagationError:
+                    raise
+                except MountError as exc:
+                    log.debug("Could not unmount %s: %s", target, exc)
+            remaining = get_active_mounts(rootfs, holder=holder)
+            if len(remaining) >= len(mounts):
+                if holder is None:
+                    raise MountError(f"Active mounts remain at {rootfs}: {remaining}")
+                break
+            mounts = remaining
     if holder is None:
         release_rootfs_exec(rootfs)
 
@@ -676,20 +755,18 @@ def _clean_mount_aliases(marker: str, root: os.stat_result, *, verify: bool) -> 
         mounts = _mount_aliases(stream.readlines(), marker, root)
     for alias, target in mounts:
         if alias == target:
-            with contextlib.suppress(MountError):
+            try:
                 release_rootfs_exec(alias, clear_marker=False)
+            except MountPropagationError:
+                raise
+            except MountError:
+                pass
             continue
         root_fd = mount_targets.open_rootfs_fd(alias)
         try:
             if not os.path.samestat(root, os.fstat(root_fd)):
                 raise MountError(f"Rootfs alias changed during cleanup at {alias}.")
-            parts = target.removeprefix(alias + "/").split("/")
-            fd = mount_targets.resolve_mount_target(alias, parts, want="any", create=False, rootfs_fd=root_fd)
-            if fd is not None:
-                try:
-                    safe_unmount(fd_path(fd))
-                finally:
-                    os.close(fd)
+            safe_unmount(target, rootfs=alias, rootfs_fd=root_fd)
         finally:
             os.close(root_fd)
     if verify:

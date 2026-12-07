@@ -1,18 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2025-2026 Md Arif
-"""Stop guests and finish mount cleanup under the container lifecycle lock."""
+"""Stop guests and finish mount cleanup under the container lifecycle lock.
+
+Keep pending state and refuse forceful retries when mount propagation cannot
+be isolated, since a forced unmount can remove shared host submounts too.
+"""
 
 from __future__ import annotations
 
-import contextlib
 import signal
 import uuid
 from dataclasses import replace
 
 from chroot_distro.constants import IS_TERMUX
-from chroot_distro.exceptions import ChrootDistroError, MountError
+from chroot_distro.exceptions import ChrootDistroError, MountError, MountPropagationError
 from chroot_distro.helpers import mount_manager, namespace, session
-from chroot_distro.syscalls.umount import native_umount
 
 
 def mark_pending(name: str, state_fd: int, state: session.MountState | None) -> None:
@@ -23,16 +25,21 @@ def mark_pending(name: str, state_fd: int, state: session.MountState | None) -> 
 
 
 def _unmount(rootfs: str, holder: namespace.NamespaceHolder | None, *, force: bool) -> None:
-    with contextlib.suppress(MountError):
+    try:
         mount_manager.unmount_all(rootfs, holder=holder)
+    except MountPropagationError:
+        raise
+    except MountError:
+        pass
     remaining = mount_manager.get_active_mounts(rootfs, holder=holder)
     if remaining and force:
         for target in remaining:
-            with contextlib.suppress(OSError, MountError):
-                if holder is None:
-                    native_umount(target, force=True)
-                else:
-                    holder.do_umount(target, force=True)
+            try:
+                mount_manager.safe_unmount(target, holder=holder, rootfs=rootfs, force=True)
+            except MountPropagationError:
+                raise
+            except (OSError, MountError):
+                pass
         remaining = mount_manager.get_active_mounts(rootfs, holder=holder)
     if remaining:
         raise MountError(f"Active mounts remain under {rootfs}: {remaining}")
