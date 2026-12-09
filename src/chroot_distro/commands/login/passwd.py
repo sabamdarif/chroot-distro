@@ -27,10 +27,12 @@ and aging data in /etc/shadow are independent of these IDs.
 import errno
 import logging
 import os
+import stat
 
 from chroot_distro import dirfd
 from chroot_distro.helpers.rootfs import edit_guest_file
 from chroot_distro.helpers.tar_extract import safe_resolve_parts_at
+from chroot_distro.message import quote_path, warn
 
 log = logging.getLogger(__name__)
 
@@ -245,7 +247,7 @@ def resolve_host_home(login_user: str | None = None) -> str | None:
     return None
 
 
-def sync_passwd_to_home_owner(root_fd: int, username: str, guest_home: str) -> bool | None:
+def sync_passwd_to_home_owner(root_fd: int, username: str, guest_home: str, guest_uid: int) -> bool | None:
     """Match an account to a home directory on the installed rootfs mount."""
     if not guest_home or guest_home == "/" or "\0" in guest_home:
         return False
@@ -259,6 +261,8 @@ def sync_passwd_to_home_owner(root_fd: int, username: str, guest_home: str) -> b
         os.close(home_fd)
 
     if st.st_uid == 0:
+        if guest_uid != 0 and not st.st_mode & (stat.S_IXGRP | stat.S_IXOTH):
+            warn(f"Guest home {quote_path(guest_home)} is owned by root and inaccessible to UID {guest_uid}.")
         return False
     return set_passwd_uid_gid(root_fd, username, st.st_uid, st.st_gid, release_conflicts=True)
 

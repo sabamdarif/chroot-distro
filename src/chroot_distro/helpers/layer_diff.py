@@ -24,8 +24,8 @@ so the progress denominator and the packed bytes come out of the same directorie
 `_pack_stream` computes both digests in a single pass, the layer digest over the
 compressed bytes and the diff_id over the uncompressed tar, and stages through
 `atomic_write` because a layer's filename follows from the stage and layer index and is
-therefore guessable. Entries are written with uid/gid 0 and gzip mtime 0 so the same tree
-packs to the same bytes.
+therefore guessable. Filesystem entries keep their numeric UID and GID. Gzip
+headers use mtime 0 so the same tree packs to the same bytes.
 
 The baseline cache is keyed by the ordered layer digests. A new baseline is recorded
 only after every verified layer has been read. Once recorded it can be used after

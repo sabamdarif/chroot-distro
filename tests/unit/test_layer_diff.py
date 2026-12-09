@@ -1,5 +1,6 @@
 import gzip
 import os
+import stat
 import sys
 import zlib
 
@@ -11,6 +12,7 @@ else:
     from backports import zstd
     from backports.zstd import tarfile
 
+from chroot_distro import dirfd
 from chroot_distro.helpers.layer_diff import (
     _file_crc32,
     _whiteout_paths,
@@ -81,6 +83,31 @@ def test_diff_snapshots():
     assert added == ["file3"]
     assert modified == ["file1"]
     assert deleted == ["file2"]
+
+
+def test_ownership_only_change_to_private_directory_is_packed(tmp_path, monkeypatch):
+    rootfs = tmp_path / "rootfs"
+    rootfs.mkdir()
+    (rootfs / "home").mkdir(mode=0o700)
+    real_lstat = dirfd.lstat_at
+    owner = (0, 0)
+
+    def lstat_at(fd, name):
+        info = list(real_lstat(fd, name))
+        info[stat.ST_UID], info[stat.ST_GID] = owner
+        return os.stat_result(info)
+
+    monkeypatch.setattr(dirfd, "lstat_at", lstat_at)
+    before = snapshot(str(rootfs))
+    owner = (1000, 1001)
+    added, modified, deleted = diff_snapshots(before, snapshot(str(rootfs)))
+    assert (added, modified, deleted) == ([], ["home"], [])
+
+    layer = tmp_path / "home.tar.gz"
+    write_layer_tar(str(rootfs), modified, deleted, str(layer))
+    with tarfile.open(layer, "r:gz") as archive:
+        home = archive.getmember("home")
+        assert (home.uid, home.gid, home.mode) == (1000, 1001, 0o700)
 
 
 def test_whiteout_paths():

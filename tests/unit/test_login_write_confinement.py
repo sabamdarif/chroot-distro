@@ -195,6 +195,29 @@ def test_automatic_alignment_does_not_map_named_user_to_uid_zero(container_store
     assert snapshot(account_files) == before
 
 
+def test_private_root_owned_home_warns_without_remapping(container_store, account_files, monkeypatch, capsys):
+    home = container_store / "home/demo"
+    home.mkdir(parents=True, mode=0o700)
+    home_stat = home.stat()
+    real_fstat = os.fstat
+
+    def fstat(fd):
+        info = real_fstat(fd)
+        if os.path.samestat(info, home_stat):
+            fields = list(info)
+            fields[stat.ST_UID] = 0
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(os, "fstat", fstat)
+    user = login._resolve_login_user("box", "demo")
+    before = snapshot(account_files)
+
+    assert login._align_login_account("box", "demo", user) == user
+    assert "owned by root and inaccessible to UID 1500" in capsys.readouterr().err
+    assert snapshot(account_files) == before
+
+
 def test_image_volumes_create_missing_leaves_and_keep_existing_entries(container_store, monkeypatch):
     root = container_store
     (root / "state/keep").mkdir(parents=True)

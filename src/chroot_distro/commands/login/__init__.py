@@ -395,7 +395,7 @@ def _align_login_account(
             root_fd = open_container_rootfs(container_name, same_mount=True)
             try:
                 if owner_ids is None:
-                    result = sync_passwd_to_home_owner(root_fd, username, user["home"])
+                    result = sync_passwd_to_home_owner(root_fd, username, user["home"], int(user["uid"]))
                 else:
                     result = set_passwd_uid_gid(
                         root_fd, username, *owner_ids, release_conflicts=not IS_TERMUX and username != "root"
