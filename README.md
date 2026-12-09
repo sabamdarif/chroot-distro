@@ -291,9 +291,9 @@ chroot-distro unmount CONTAINER
 Aliases: umount, um
 ```
 
-Ask the container's programs to stop. After a short wait, force any programs
-still running to stop, then unmount the folders. Retry cleanup with `unmount` or
-`kill`; if it cannot stop propagation to host mounts, reboot before retrying.
+Ask the container's programs to stop, then force any remaining programs to stop.
+Detach the guest mount trees and check that they are gone. If cleanup fails,
+retry with `unmount` or `kill`.
 
 ### kill
 

@@ -33,13 +33,7 @@ def _unmount(rootfs: str, holder: namespace.NamespaceHolder | None, *, force: bo
         pass
     remaining = mount_manager.get_active_mounts(rootfs, holder=holder)
     if remaining and force:
-        for target in remaining:
-            try:
-                mount_manager.safe_unmount(target, holder=holder, rootfs=rootfs, force=True)
-            except MountPropagationError:
-                raise
-            except (OSError, MountError):
-                pass
+        mount_manager.unmount_all(rootfs, holder=holder, force=True)
         remaining = mount_manager.get_active_mounts(rootfs, holder=holder)
     if remaining:
         raise MountError(f"Active mounts remain under {rootfs}: {remaining}")

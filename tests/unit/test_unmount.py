@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -93,38 +93,37 @@ def test_stop_retains_cleanup_state_and_allows_retry(setup, monkeypatch, failure
         assert session.load_mount_state("box", fd) is None
 
 
-def test_force_is_used_only_after_normal_namespace_cleanup(setup, monkeypatch):
+def test_force_is_used_only_after_normal_namespace_cleanup(setup):
     holder, root, _ = setup
-    unmount = Mock()
-    monkeypatch.setattr(session_stop.mount_manager, "safe_unmount", unmount)
     session_stop.mount_manager.get_active_mounts.side_effect = [[root + "/busy"], [], [], []]
     with session.lock("box") as fd:
         session_stop.stop("box", root, fd, force=True)
-    unmount.assert_called_once_with(root + "/busy", holder=holder, rootfs=root, force=True)
+    assert session_stop.mount_manager.unmount_all.call_args_list == [
+        call(root, holder=holder), call(root, holder=holder, force=True), call(root, holder=None),
+    ]
     holder.do_umount.assert_not_called()
 
 
 @pytest.mark.parametrize("holder_present", [False, True])
-def test_force_does_not_bypass_failed_propagation_protection(setup, monkeypatch, holder_present):
+def test_force_does_not_bypass_failed_propagation_protection(setup, holder_present):
     holder, root, _ = setup
+    target_holder = holder if holder_present else None
     session_stop.mount_manager.unmount_all.side_effect = MountPropagationError("unsafe shared mount")
-    forced = Mock()
-    monkeypatch.setattr(session_stop.mount_manager, "safe_unmount", forced)
     with pytest.raises(MountPropagationError):
-        session_stop._unmount(root, holder if holder_present else None, force=True)
-    forced.assert_not_called()
+        session_stop._unmount(root, target_holder, force=True)
+    session_stop.mount_manager.unmount_all.assert_called_once_with(root, holder=target_holder)
     holder.do_umount.assert_not_called()
 
 
-def test_force_retry_cannot_hide_propagation_failure(setup, monkeypatch):
+def test_force_retry_cannot_hide_propagation_failure(setup):
     holder, root, _ = setup
-    session_stop.mount_manager.unmount_all.side_effect = MountError("busy")
+    session_stop.mount_manager.unmount_all.side_effect = [MountError("busy"), MountPropagationError("refused")]
     session_stop.mount_manager.get_active_mounts.return_value = [root + "/busy", root + "/system"]
-    guarded = Mock(side_effect=MountPropagationError("refused"))
-    monkeypatch.setattr(session_stop.mount_manager, "safe_unmount", guarded)
     with pytest.raises(MountPropagationError):
         session_stop._unmount(root, holder, force=True)
-    guarded.assert_called_once_with(root + "/busy", holder=holder, rootfs=root, force=True)
+    assert session_stop.mount_manager.unmount_all.call_args_list == [
+        call(root, holder=holder), call(root, holder=holder, force=True),
+    ]
     holder.do_umount.assert_not_called()
 
 

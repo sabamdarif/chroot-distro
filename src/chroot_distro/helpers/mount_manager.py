@@ -27,19 +27,19 @@ The mount table is read, never guessed. `/proc/mounts` lists in mount order, so 
 (`decode_mount_path`) and canonical, which is what lets the prefix scan skip a
 realpath per line on Android tables with hundreds of entries.
 
-Failures are graded rather than uniform. A refused unmount falls back to MNT_DETACH,
-and for the targets that routinely EBUSY on logout (`_BUSY_PRONE_BASENAMES`) that
-fallback is expected and stays at debug level. A special mount marked optional, or
-forced optional by the caller, returns False instead of raising. A tmpfs mount can
-retry without a size limit, keeping its mode and VFS flags.
+A special mount marked optional, or forced optional by the caller, returns False
+instead of raising. A tmpfs mount can retry without a size limit, keeping its
+mode and VFS flags.
 `ensure_no_mounts` is the opposite and must stay that way: a leftover mount under a
 rootfs about to be deleted is host data, so it raises rather than proceed.
 
 Before each unmount, the visible guest ancestors become private and the target
 becomes recursively private. The descriptor walk never changes the host mount
-containing an unmounted rootfs. Each call reads mount identity again, so a covered
-tree exposed by a previous unmount gets its own protection pass. A refused walk
-or propagation change aborts cleanup, including forceful cleanup.
+containing an unmounted rootfs. The descriptor keeps the mount busy, so teardown
+uses MNT_DETACH. Detaching each outermost mount tree also removes descendants
+whose paths may be inaccessible, such as FUSE mounts beneath a desktop bind.
+A fresh mount table catches covered mounts revealed by the detach. A refused
+walk or propagation change aborts cleanup, including forceful cleanup.
 
 A rootfs on a filesystem that denies suid or exec (Android's `/data`) gets a
 self-bind with those flags cleared, `ensure_rootfs_exec`, recorded by a marker in
@@ -70,6 +70,7 @@ import stat
 import sys
 from collections.abc import Callable
 from functools import partial
+from pathlib import PurePath
 from typing import TYPE_CHECKING
 
 from chroot_distro.dirfd import _chmod_fd, _mount_id
@@ -441,19 +442,6 @@ def create_dev_nodes(
             log.debug("Could not create device node /dev/%s: %s", name, exc)
 
 
-# Targets that routinely EBUSY on logout (open ptys/segments, nested
-# submounts); the lazy-detach fallback handles them, so log at debug
-# instead of warning.
-_BUSY_PRONE_BASENAMES = frozenset(
-    {"dev", "pts", "shm", "run", "proc", "sys", "apex", "system", "vendor", "odm", "product", "system_ext"}
-)
-
-
-def _is_busy_prone_target(target: str) -> bool:
-    base = os.path.basename(os.path.realpath(target).rstrip(os.sep))
-    return base in _BUSY_PRONE_BASENAMES
-
-
 def _open_private_unmount_target(rootfs: str, parts: list[str], rootfs_fd: int = -1) -> int | None:
     """Pin and isolate visible guest ancestors and the target, never its host parent."""
     try:
@@ -492,23 +480,15 @@ def _open_private_unmount_target(rootfs: str, parts: list[str], rootfs_fd: int =
         finally:
             os.close(base)
     except (OSError, MountError, ValueError) as exc:
-        raise MountPropagationError(
-            f"Cannot safely unmount beneath {rootfs}: {exc}. "
-            "No unsafe unmount was attempted; a reboot may be required."
-        ) from exc
+        target = quote_path(os.path.join(rootfs, *parts))
+        raise MountPropagationError(f"Cannot safely unmount {target}: {exc}") from exc
     return None
 
 
 def safe_unmount(
     target: str, holder: NamespaceHolder | None = None, *, rootfs: str, rootfs_fd: int = -1, force: bool = False,
 ) -> None:
-    """Isolate and unmount a target by descriptor in its own namespace.
-
-    Falls back to lazy unmount if normal unmount fails. For recursive bind
-    targets the "target is busy" fallback is expected, so it is logged at
-    debug level instead of warning the user. Propagation failures must reach
-    the caller without an unmount attempt, even when *force* is requested.
-    """
+    """Isolate and detach a pinned mount tree in its own namespace."""
     parts = mount_targets.guest_parts(rootfs, target)
 
     def _do_unmount(rootfs_fd: int = -1) -> bytes:
@@ -516,21 +496,10 @@ def safe_unmount(
         if fd is None:
             return b""
         try:
-            mount_path = fd_path(fd)
-            try:
-                native_umount(mount_path, force=force)
-            except OSError as exc:
-                if exc.errno in (errno.EINVAL, errno.ENOENT):
-                    return b""
-                if _is_busy_prone_target(target):
-                    log.debug("Unmount of %s failed (%s); detaching lazily.", target, exc)
-                else:
-                    warn(f"Unmounting {target} failed ({exc}); detaching lazily (MNT_DETACH) instead.")
-                try:
-                    native_umount(mount_path, lazy=True, force=force)
-                except OSError as lazy_exc:
-                    if lazy_exc.errno not in (errno.EINVAL, errno.ENOENT):
-                        raise MountError(f"Failed to unmount {target}: {lazy_exc}") from lazy_exc
+            native_umount(fd_path(fd), lazy=True, force=force)
+        except OSError as exc:
+            if exc.errno not in (errno.EINVAL, errno.ENOENT):
+                raise MountError(f"Failed to unmount {quote_path(target)}: {exc}") from exc
         finally:
             os.close(fd)
         return b""
@@ -703,8 +672,8 @@ def release_rootfs_exec(rootfs: str, *, clear_marker: bool = True) -> None:
             os.unlink(marker)
 
 
-def unmount_all(rootfs: str, holder: NamespaceHolder | None = None) -> None:
-    """Unmount all active mount points nested under rootfs in correct order."""
+def unmount_all(rootfs: str, holder: NamespaceHolder | None = None, *, force: bool = False) -> None:
+    """Detach the outermost guest mount trees and recheck for exposed mounts."""
     mounts = get_active_mounts(rootfs, holder=holder)
     with contextlib.ExitStack() as stack:
         rootfs_fd = -1
@@ -714,9 +683,12 @@ def unmount_all(rootfs: str, holder: NamespaceHolder | None = None) -> None:
                 raise MountPropagationError(f"Cannot open rootfs for safe cleanup at {rootfs}")
             stack.callback(os.close, rootfs_fd)
         while mounts:
-            for target in mounts:
+            targets = dict.fromkeys(map(PurePath, mounts))
+            for target in targets:
+                if any(parent in targets for parent in target.parents):
+                    continue
                 try:
-                    safe_unmount(target, holder=holder, rootfs=rootfs, rootfs_fd=rootfs_fd)
+                    safe_unmount(str(target), holder=holder, rootfs=rootfs, rootfs_fd=rootfs_fd, force=force)
                 except MountPropagationError:
                     raise
                 except MountError as exc:

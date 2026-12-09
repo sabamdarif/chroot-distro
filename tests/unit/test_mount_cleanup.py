@@ -52,7 +52,7 @@ def test_nested_unmount_protects_guest_ancestors_not_host_mount(tree, root_bound
     assert tree.calls == expected + [
         ("protect", 2, mm.MS_PRIVATE),
         ("protect", 3, mm.MS_REC | mm.MS_PRIVATE),
-        ("unmount", 3, {"force": False}),
+        ("unmount", 3, {"lazy": True, "force": False}),
     ]
     assert 1 in tree.mounts and 2 in tree.mounts
 
@@ -63,8 +63,8 @@ def test_unmount_rechecks_each_revealed_stack(tree, monkeypatch):
     monkeypatch.setattr(mm, "get_active_mounts", lambda *args, **kw: [entry.target for key, entry in tree.mounts.items() if key != 1])
     mm.unmount_all(str(tree.root))
     assert tree.calls == [
-        ("protect", 4, mm.MS_REC | mm.MS_PRIVATE), ("unmount", 4, {"force": False}),
-        ("protect", 2, mm.MS_REC | mm.MS_PRIVATE), ("unmount", 2, {"force": False}),
+        ("protect", 4, mm.MS_REC | mm.MS_PRIVATE), ("unmount", 4, {"lazy": True, "force": False}),
+        ("protect", 2, mm.MS_REC | mm.MS_PRIVATE), ("unmount", 2, {"lazy": True, "force": False}),
     ]
 
 
@@ -82,7 +82,7 @@ def test_refused_protection_of_revealed_stack_leaves_it_mounted(tree, monkeypatc
     monkeypatch.setattr(mm, "set_propagation", protect)
     with pytest.raises(MountPropagationError, match="older shared mount"):
         mm.unmount_all(str(tree.root))
-    assert tree.calls == [("protect", 4, mm.MS_REC | mm.MS_PRIVATE), ("unmount", 4, {"force": False})]
+    assert tree.calls == [("protect", 4, mm.MS_REC | mm.MS_PRIVATE), ("unmount", 4, {"lazy": True, "force": False})]
     assert 2 in tree.mounts
 
 
@@ -99,19 +99,36 @@ def test_propagation_failure_never_unmounts(tree, monkeypatch, force, failed_mou
     assert not tree.calls
 
 
-def test_busy_unmount_detaches_only_after_protection(tree, monkeypatch):
-    calls = []
+def test_unmount_all_detaches_tree_without_accessing_its_children(tree, monkeypatch):
+    sibling = tree.root / "system-other"
+    sibling.mkdir()
+    tree.mounts[4] = MountInfo(4, 1, "0:4", "/", str(sibling), "rw")
+    open_target = mt.resolve_mount_target
+    unmount = mm.native_umount
 
-    def unmount(target, **kwargs):
-        assert os.readlink(target) == str(tree.root / "system/bin")
-        calls.append(kwargs)
-        if not kwargs.get("lazy"):
-            assert tree.calls == [("protect", 2, mm.MS_PRIVATE), ("protect", 3, mm.MS_REC | mm.MS_PRIVATE)]
-            raise OSError(errno.EBUSY, "busy")
+    def resolve(rootfs, parts, **kwargs):
+        if parts == ["system", "bin"]:
+            raise PermissionError(errno.EACCES, "mount root refused access")
+        return open_target(rootfs, parts, **kwargs)
 
-    monkeypatch.setattr(mm, "native_umount", unmount)
-    mm.safe_unmount(str(tree.root / "system/bin"), rootfs=str(tree.root))
-    assert calls == [{"force": False}, {"lazy": True, "force": False}]
+    def detach(target, **kwargs):
+        identity = tree.mount_id(int(target.rsplit("/", 1)[1]))
+        unmount(target, **kwargs)
+        if identity == 2:
+            del tree.mounts[3]
+
+    monkeypatch.setattr(mt, "resolve_mount_target", resolve)
+    monkeypatch.setattr(mm, "native_umount", detach)
+    monkeypatch.setattr(
+        mm, "get_active_mounts",
+        lambda *args, **kw: [entry.target for key, entry in reversed(tree.mounts.items()) if key != 1],
+    )
+    mm.unmount_all(str(tree.root))
+    assert set(tree.mounts) == {1}
+    assert tree.calls == [
+        ("protect", 4, mm.MS_REC | mm.MS_PRIVATE), ("unmount", 4, {"lazy": True, "force": False}),
+        ("protect", 2, mm.MS_REC | mm.MS_PRIVATE), ("unmount", 2, {"lazy": True, "force": False}),
+    ]
 
 
 @pytest.mark.parametrize("leaf", [False, True])
@@ -157,7 +174,7 @@ def test_legacy_kernel_requires_unambiguous_mount_target(tree, monkeypatch, stac
         assert tree.calls == []
     else:
         mm.safe_unmount(str(tree.root / "system"), rootfs=str(tree.root))
-        assert tree.calls == [("protect", 2, mm.MS_REC | mm.MS_PRIVATE), ("unmount", 2, {"force": False})]
+        assert tree.calls == [("protect", 2, mm.MS_REC | mm.MS_PRIVATE), ("unmount", 2, {"lazy": True, "force": False})]
 
 
 @pytest.mark.parametrize("fail", [False, True])
@@ -195,7 +212,7 @@ def test_holder_protection_and_unmount_run_in_holder_view(tree, monkeypatch, fai
         assert tree.calls == []
     else:
         mm.safe_unmount(str(tree.root / "system/bin"), holder=holder, rootfs=str(tree.root))
-        assert tree.calls[-1] == ("unmount", 3, {"force": False})
+        assert tree.calls[-1] == ("unmount", 3, {"lazy": True, "force": False})
 
 
 def test_unavailable_holder_refuses_unmount(tree):
@@ -211,7 +228,7 @@ def test_alias_cleanup_protects_each_mount_by_pinned_inode(tree, monkeypatch):
     mm._clean_mount_aliases("/marker", tree.root.stat(), verify=False)
     assert tree.calls == [
         ("protect", 2, mm.MS_PRIVATE), ("protect", 3, mm.MS_REC | mm.MS_PRIVATE),
-        ("unmount", 3, {"force": False}),
+        ("unmount", 3, {"lazy": True, "force": False}),
     ]
 
 
