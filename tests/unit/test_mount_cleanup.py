@@ -232,6 +232,52 @@ def test_alias_cleanup_protects_each_mount_by_pinned_inode(tree, monkeypatch):
     ]
 
 
+def test_alias_cleanup_detaches_inaccessible_children_and_rechecks_stack(tree, monkeypatch):
+    root = str(tree.root)
+    target = str(tree.root / "system")
+    child = str(tree.root / "system/bin")
+    tree.mounts[4] = MountInfo(4, 2, "0:4", "/", target, "rw")
+    tree.mounts[3] = MountInfo(3, 4, "0:3", "/", child, "rw")
+    resolve = mt.resolve_mount_target
+    unmount = mm.native_umount
+
+    def resolve_target(rootfs, parts, **kwargs):
+        if parts == ["system", "bin"]:
+            raise PermissionError(errno.EACCES, "mount root refused access")
+        return resolve(rootfs, parts, **kwargs)
+
+    def detach(target, **kwargs):
+        fd = int(target.rsplit("/", 1)[1])
+        if tree.mount_id(fd) == 4:
+            del tree.mounts[3]
+        unmount(target, **kwargs)
+
+    monkeypatch.setattr(mt, "resolve_mount_target", resolve_target)
+    monkeypatch.setattr(mm, "native_umount", detach)
+    monkeypatch.setattr(mm, "open", lambda *a, **kw: io.StringIO("\n".join(
+        f"none {entry.target} tmpfs rw 0 0" for entry in tree.mounts.values()
+    )), raising=False)
+    mm._clean_mount_aliases(root, tree.root.stat(), verify=True)
+    assert set(tree.mounts) == {1}
+    assert tree.calls == [
+        ("protect", 4, mm.MS_REC | mm.MS_PRIVATE), ("unmount", 4, {"lazy": True, "force": False}),
+        ("protect", 2, mm.MS_REC | mm.MS_PRIVATE), ("unmount", 2, {"lazy": True, "force": False}),
+    ]
+
+
+def test_alias_cleanup_checks_locked_mounts_on_verification(tree, monkeypatch):
+    monkeypatch.setattr(mm, "native_umount", Mock(side_effect=OSError(errno.EINVAL, "mount locked")))
+    monkeypatch.setattr(mm, "open", lambda *a, **kw: io.StringIO("\n".join(
+        f"none {entry.target} tmpfs rw 0 0" for entry in tree.mounts.values()
+    )), raising=False)
+    marker = str(tree.root)
+    root = tree.root.stat()
+    mm._clean_mount_aliases(marker, root, verify=False)
+    with pytest.raises(MountError, match="Active mounts remain"):
+        mm._clean_mount_aliases(marker, root, verify=True)
+    assert mm.native_umount.call_count == 2
+
+
 def test_alias_cleanup_does_not_suppress_root_propagation_failure(tree, monkeypatch):
     monkeypatch.setattr(mm, "_mount_aliases", lambda *a: [(str(tree.root), str(tree.root))])
     monkeypatch.setattr(mm, "open", lambda *a, **kw: io.StringIO(""), raising=False)

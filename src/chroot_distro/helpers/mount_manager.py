@@ -38,8 +38,9 @@ becomes recursively private. The descriptor walk never changes the host mount
 containing an unmounted rootfs. The descriptor keeps the mount busy, so teardown
 uses MNT_DETACH. Detaching each outermost mount tree also removes descendants
 whose paths may be inaccessible, such as FUSE mounts beneath a desktop bind.
-A fresh mount table catches covered mounts revealed by the detach. A refused
-walk or propagation change aborts cleanup, including forceful cleanup.
+Termux alias cleanup uses the same tree detach. A fresh mount table catches
+covered mounts revealed by the detach. A refused walk or propagation change
+aborts cleanup, including forceful cleanup.
 
 A rootfs on a filesystem that denies suid or exec (Android's `/data`) gets a
 self-bind with those flags cleared, `ensure_rootfs_exec`, recorded by a marker in
@@ -672,6 +673,28 @@ def release_rootfs_exec(rootfs: str, *, clear_marker: bool = True) -> None:
             os.unlink(marker)
 
 
+def _detach_mount_trees(
+    rootfs: str, mounts: list[str], *, holder: NamespaceHolder | None = None, rootfs_fd: int = -1, force: bool = False,
+) -> list[str]:
+    """Detach the outermost trees and return any mounts left when cleanup stalls."""
+    while mounts:
+        targets = dict.fromkeys(map(PurePath, mounts))
+        for target in targets:
+            if any(parent in targets for parent in target.parents):
+                continue
+            try:
+                safe_unmount(str(target), holder=holder, rootfs=rootfs, rootfs_fd=rootfs_fd, force=force)
+            except MountPropagationError:
+                raise
+            except MountError as exc:
+                log.debug("Could not unmount %s: %s", target, exc)
+        remaining = get_active_mounts(rootfs, holder=holder)
+        if len(remaining) >= len(mounts):
+            return remaining
+        mounts = remaining
+    return mounts
+
+
 def unmount_all(rootfs: str, holder: NamespaceHolder | None = None, *, force: bool = False) -> None:
     """Detach the outermost guest mount trees and recheck for exposed mounts."""
     mounts = get_active_mounts(rootfs, holder=holder)
@@ -682,24 +705,10 @@ def unmount_all(rootfs: str, holder: NamespaceHolder | None = None, *, force: bo
             if rootfs_fd < 0:
                 raise MountPropagationError(f"Cannot open rootfs for safe cleanup at {rootfs}")
             stack.callback(os.close, rootfs_fd)
-        while mounts:
-            targets = dict.fromkeys(map(PurePath, mounts))
-            for target in targets:
-                if any(parent in targets for parent in target.parents):
-                    continue
-                try:
-                    safe_unmount(str(target), holder=holder, rootfs=rootfs, rootfs_fd=rootfs_fd, force=force)
-                except MountPropagationError:
-                    raise
-                except MountError as exc:
-                    log.debug("Could not unmount %s: %s", target, exc)
-            remaining = get_active_mounts(rootfs, holder=holder)
-            if len(remaining) >= len(mounts):
-                if holder is None:
-                    raise MountError(f"Active mounts remain at {rootfs}: {remaining}")
-                break
-            mounts = remaining
+        remaining = _detach_mount_trees(rootfs, mounts, holder=holder, rootfs_fd=rootfs_fd, force=force)
     if holder is None:
+        if remaining:
+            raise MountError(f"Active mounts remain at {rootfs}: {remaining}")
         release_rootfs_exec(rootfs)
 
 
@@ -723,28 +732,31 @@ def _mount_aliases(lines: list[str], marker: str, root: os.stat_result) -> list[
 
 
 def _clean_mount_aliases(marker: str, root: os.stat_result, *, verify: bool) -> None:
-    with open("/proc/self/mounts", errors="surrogateescape") as stream:
-        mounts = _mount_aliases(stream.readlines(), marker, root)
-    for alias, target in mounts:
-        if alias == target:
+    """Detach trees under each alias and verify the sweep when requested."""
+    aliases: dict[str, list[str]] = {}
+    for alias, target in _mount_aliases(_read_proc_mounts_lines(None), marker, root):
+        aliases.setdefault(alias, []).append(target)
+    for alias, targets in aliases.items():
+        descendants = [target for target in targets if target != alias]
+        if descendants:
+            root_fd = mount_targets.open_rootfs_fd(alias)
+            if root_fd < 0:
+                raise MountError(f"Cannot open rootfs alias for cleanup at {quote_path(alias)}.")
+            try:
+                if not os.path.samestat(root, os.fstat(root_fd)):
+                    raise MountError(f"Rootfs alias changed during cleanup at {alias}.")
+                _detach_mount_trees(alias, descendants, rootfs_fd=root_fd)
+            finally:
+                os.close(root_fd)
+        if alias in targets:
             try:
                 release_rootfs_exec(alias, clear_marker=False)
             except MountPropagationError:
                 raise
             except MountError:
                 pass
-            continue
-        root_fd = mount_targets.open_rootfs_fd(alias)
-        try:
-            if not os.path.samestat(root, os.fstat(root_fd)):
-                raise MountError(f"Rootfs alias changed during cleanup at {alias}.")
-            safe_unmount(target, rootfs=alias, rootfs_fd=root_fd)
-        finally:
-            os.close(root_fd)
-    if verify:
-        with open("/proc/self/mounts", errors="surrogateescape") as stream:
-            if _mount_aliases(stream.readlines(), marker, root):
-                raise MountError("Active mounts remain in a container mount namespace.")
+    if verify and _mount_aliases(_read_proc_mounts_lines(None), marker, root):
+        raise MountError("Active mounts remain in a container mount namespace.")
 
 
 def _clean_other_mount_namespaces(marker: str, root: os.stat_result) -> None:
