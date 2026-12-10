@@ -57,6 +57,7 @@ from chroot_distro.constants import (
     TERMUX_PREFIX,
 )
 from chroot_distro.helpers import nvidia as nvidia_helper
+from chroot_distro.helpers.x11 import X11_SOCKET_DIR
 
 log = logging.getLogger(__name__)
 
@@ -601,19 +602,18 @@ def get_bindings(
         if shared_tmp and os.path.exists("/tmp"):
             binds.append(("/tmp", "/tmp"))
 
-    if IS_TERMUX:
-        if shared_display and dist_type != "termux" and (f"{TERMUX_PREFIX}/tmp", "/tmp") not in binds:
-            host_x11 = f"{TERMUX_PREFIX}/tmp/.X11-unix"
-            if os.path.exists(host_x11):
-                binds.append((host_x11, "/tmp/.X11-unix"))
-    else:
-        if shared_display and ("/tmp", "/tmp") not in binds:
-            x11_path = "/tmp/.X11-unix"
-            if os.path.exists(x11_path):
-                binds.append((x11_path, x11_path))
+    if shared_display and not (IS_TERMUX and dist_type == "termux"):
+        host_tmp = f"{TERMUX_PREFIX}/tmp" if IS_TERMUX else "/tmp"
+        if (host_tmp, "/tmp") not in binds:
+            checked_x11 = next((src for src, dst in display_binds or {} if dst == X11_SOCKET_DIR), "")
+            host_x11 = os.path.join(host_tmp, os.path.basename(X11_SOCKET_DIR))
+            if checked_x11 or os.path.exists(host_x11):
+                binds.append((checked_x11 or host_x11, X11_SOCKET_DIR))
 
-    if not IS_TERMUX and shared_display and display_binds:
+    if shared_display and display_binds:
         for (src, dst), info in display_binds.items():
+            if dst == X11_SOCKET_DIR:
+                continue
             binds.append((src, dst))
             if stat.S_ISDIR(info.st_mode):
                 rslave_targets.append(os.path.join(rootfs, dst.lstrip("/")))

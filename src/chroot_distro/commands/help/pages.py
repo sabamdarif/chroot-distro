@@ -564,7 +564,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
             (
                 "--shared-display",
                 (
-                    "Share the Termux:X11 socket directory and DISPLAY with a Linux guest."
+                    "Detect and share X11 and Wayland displays with a Linux guest."
                     if IS_TERMUX
                     else "Share X11, Wayland, sound (PulseAudio/PipeWire), and D-Bus with the container."
                 )
@@ -803,7 +803,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
             (
                 "--shared-display",
                 (
-                    "Share the Termux:X11 socket directory and DISPLAY with a Linux guest."
+                    "Detect and share X11 and Wayland displays with a Linux guest."
                     if IS_TERMUX
                     else "Share X11, Wayland, sound (PulseAudio/PipeWire), and D-Bus with the container."
                 )

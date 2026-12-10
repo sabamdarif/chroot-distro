@@ -37,13 +37,6 @@ def test_sudo_recovers_display_and_explicit_xauthority(credentials, monkeypatch)
     assert x11.resolve_host_x11_env("", include_auth=False) == {"DISPLAY": ":7"}
 
 
-def test_fallback_display_requires_socket(monkeypatch):
-    monkeypatch.setattr(x11, "get_host_env_var", lambda var: "")
-    monkeypatch.setattr(x11, "socket_exists", lambda path: path == "/x11/X0")
-    assert x11.resolve_host_display("/missing") == ""
-    assert x11.resolve_host_display("/x11") == ":0"
-
-
 def test_selected_cookie_matches_display_and_host(credentials):
     xauthority.write_xauthority(str(credentials), [
         entry(number=b"2", family=xauthority.FAMILY_WILD),

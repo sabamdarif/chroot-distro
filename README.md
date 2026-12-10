@@ -151,11 +151,17 @@ chroot-distro login ubuntu --bind "$PWD:/work:ro" --work-dir /work
 | `--no-new-privs`                    | Stop programs from gaining extra permissions through setuid files or file capabilities. Use it for each session that needs it.                       |
 | `--get-chroot-cmd`                  | Print a command to repeat this session's options. Run it from the same folder with the same shell environment.                                       |
 
-- **Apps with windows on Linux.** `--shared-display` lets apps use X11 or
-  Wayland, sound and D-Bus. For permission errors with Wayland, sound or D-Bus,
-  the container user may need the same numeric user ID as your desktop account.
-  If a connection stops working after a desktop service restarts, close and
-  reopen the container session.
+- **Apps with windows.** `--shared-display` uses the host's `DISPLAY` and
+  `WAYLAND_DISPLAY`. For an unset value, it checks local sockets in the X11
+  socket directory and the user's Wayland runtime directory, including the
+  standard Termux temporary directory. It uses the lowest display number that
+  accepts a connection. Set `--env DISPLAY=:1` or `--env WAYLAND_DISPLAY=...`
+  to choose a display yourself. Use `--bind` if its socket is outside the
+  shared paths. Detection can start an on-demand Xwayland server.
+- **Desktop permissions.** On Linux, `--shared-display` also shares sound and
+  D-Bus. For permission errors with Wayland, sound or D-Bus, the guest user may
+  need the same numeric user ID as your desktop account. If a connection stops
+  working after a desktop service restarts, close and reopen the guest session.
 - **Graphics on Linux.** Normal sessions can use your GPU and matching
   NVIDIA drivers. GPU sharing is off for containers that use an emulator and
   when you use `--minimal` or `--isolated`.

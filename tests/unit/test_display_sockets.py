@@ -13,6 +13,7 @@ import pytest
 
 from chroot_distro.commands.login import bindings
 from chroot_distro.helpers import display, isolation, x11
+from chroot_distro.helpers.display_socket import find_display_socket
 
 
 @pytest.fixture
@@ -23,6 +24,8 @@ def display_dirs(monkeypatch):
     monkeypatch.setattr(display, "get_host_env_var", lambda name: settings.get(name, ""))
     monkeypatch.setattr(x11, "get_invoking_env", lambda: {})
     monkeypatch.setattr(display, "resolve_invoking_uid", os.getuid)
+    source_info = display._source_info
+    monkeypatch.setattr(display, "_source_info", lambda path: None if path == "/tmp/.X11-unix" else source_info(path))
     with tempfile.TemporaryDirectory(prefix="cd-desktop-") as location:
         root = Path(location)
         runtime = root / "some-runtime~"
@@ -34,6 +37,7 @@ def display_dirs(monkeypatch):
 def listen(stack, path):
     server = stack.enter_context(socket.socket(socket.AF_UNIX))
     server.bind(str(path))
+    server.listen()
     return server
 
 
@@ -44,7 +48,8 @@ def test_runtime_survives_missing_and_recreated_sockets(display_dirs, monkeypatc
     (runtime / "pulse").mkdir()
     bus = runtime / "bus"
     bus.touch()
-    env, sources = display.resolve_display_env()
+    setup = display.resolve_display_env()
+    env, sources = setup.env, setup.binds
     assert env["XDG_RUNTIME_DIR"] == str(runtime)
     assert "DBUS_SESSION_BUS_ADDRESS" not in env
     assert list(sources) == [(str(runtime), str(runtime))]
@@ -52,7 +57,8 @@ def test_runtime_survives_missing_and_recreated_sockets(display_dirs, monkeypatc
     with ExitStack() as stack:
         for path in (bus, runtime / "pipewire-0", runtime / "pulse/native", external, runtime / "wayland-0"):
             listen(stack, path)
-        env, sources = display.resolve_display_env()
+        setup = display.resolve_display_env()
+        env, sources = setup.env, setup.binds
         assert "%7E/bus" in env["DBUS_SESSION_BUS_ADDRESS"]
         assert env["WAYLAND_DISPLAY"] == "wayland-0"
         assert env["PULSE_SERVER"] == f"unix:{runtime}/pulse/native"
@@ -61,7 +67,7 @@ def test_runtime_survives_missing_and_recreated_sockets(display_dirs, monkeypatc
         bus.unlink()
         listen(stack, bus)
         assert not os.path.samestat(first, bus.stat())
-        assert list(display.resolve_display_env()[1]) == list(sources)
+        assert list(display.resolve_display_env().binds) == list(sources)
     assert stat.S_ISSOCK(bus.stat().st_mode)
 
 
@@ -83,7 +89,8 @@ def test_external_wayland_pulse_pipewire_and_dbus(display_dirs, monkeypatch):
     with ExitStack() as stack:
         for path in (wayland, pulse, pipewire, bus_one, bus_two):
             listen(stack, path)
-        env, sources = display.resolve_display_env()
+        setup = display.resolve_display_env()
+        env, sources = setup.env, setup.binds
         assert env["PULSE_SERVER"] == os.environ["PULSE_SERVER"]
         assert env["DBUS_SESSION_BUS_ADDRESS"] == settings["DBUS_SESSION_BUS_ADDRESS"]
         assert env["PIPEWIRE_RUNTIME_DIR"] == str(root)
@@ -93,11 +100,13 @@ def test_external_wayland_pulse_pipewire_and_dbus(display_dirs, monkeypatch):
             (str(pipewire), str(pipewire)), (str(bus_one), str(bus_one)), (str(bus_two), str(bus_two)),
         }
         monkeypatch.setenv("WAYLAND_DISPLAY", "wayland-0")
-        env, sources = display.resolve_display_env()
+        setup = display.resolve_display_env()
+        env, sources = setup.env, setup.binds
         assert env["WAYLAND_DISPLAY"] == str(wayland)
         assert (str(wayland), str(wayland)) in sources
         assert all(not dest.startswith(str(runtime) + "/") for _, dest in sources)
-        env, sources = display.resolve_display_env({"WAYLAND_DISPLAY", "PULSE_SERVER", "PIPEWIRE_REMOTE"})
+        setup = display.resolve_display_env({"WAYLAND_DISPLAY", "PULSE_SERVER", "PIPEWIRE_REMOTE"})
+        env, sources = setup.env, setup.binds
         assert {"WAYLAND_DISPLAY", "PULSE_SERVER", "PIPEWIRE_REMOTE"}.isdisjoint(env)
         assert all(src not in {str(wayland), str(pulse), str(pipewire)} for src, _ in sources)
 
@@ -122,7 +131,8 @@ def test_runtime_rejects_unusable_directories(display_dirs, invalid):
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(display, "_source_info", source_info)
-        env, sources = display.resolve_display_env()
+        setup = display.resolve_display_env()
+        env, sources = setup.env, setup.binds
     assert "XDG_RUNTIME_DIR" not in env
     assert all(not stat.S_ISDIR(info.st_mode) for info in sources.values())
 
@@ -131,14 +141,19 @@ def test_get_bindings_respects_destination_and_recurses_for_runtime(display_dirs
     root, runtime, _ = display_dirs
     monkeypatch.setattr(bindings, "IS_TERMUX", False)
     info = runtime.stat()
+    x_sockets = root / ".X11-unix"
+    x_sockets.mkdir()
     optional = set()
     binds, recursive = bindings.get_bindings(
         str(root / "guest"), shared_display=True,
-        display_binds={(str(runtime), "/run/desktop"): info}, optional_sources=optional,
+        display_binds={(str(runtime), "/run/desktop"): info, (str(x_sockets), "/tmp/.X11-unix"): x_sockets.stat()},
+        optional_sources=optional,
     )
     assert (str(runtime), str(root / "guest/run/desktop")) in binds
     assert str(root / "guest/run/desktop") in recursive
     assert str(runtime) in optional
+    assert (str(x_sockets), str(root / "guest/tmp/.X11-unix")) in binds
+    assert str(root / "guest/tmp/.X11-unix") not in recursive
 
 
 def test_socket_replaced_after_planning_skips_mount(display_dirs, monkeypatch):
@@ -169,3 +184,91 @@ def test_socket_replaced_after_planning_skips_mount(display_dirs, monkeypatch):
         with pytest.raises(OSError) as closed:
             os.fstat(fd)
         assert closed.value.errno == errno.EBADF
+
+
+def test_numbered_socket_skips_replaced_listener_and_orders_numerically(display_dirs):
+    _, runtime, _ = display_dirs
+    default = runtime / "X0"
+    with ExitStack() as stack:
+        listen(stack, default)
+        default.unlink()
+        stale = stack.enter_context(socket.socket(socket.AF_UNIX))
+        stale.bind(str(default))
+        (runtime / "X1").touch()
+        (runtime / "X2").symlink_to(runtime / "X10")
+        listen(stack, runtime / "X10")
+        listen(stack, runtime / "X9")
+        result = find_display_socket(str(runtime), "X", (os.getuid(),))
+        assert result is not None
+        assert result[0] == "X9"
+        assert find_display_socket(str(runtime), "X", (os.getuid() + 1,)) is None
+        default.unlink()
+        listen(stack, default)
+        result = find_display_socket(str(runtime), "X", (os.getuid(),))
+        assert result is not None and result[0] == "X0"
+
+
+@pytest.mark.parametrize("shared_tmp", [False, True])
+def test_termux_discovers_x11_and_wayland_without_sharing_private_tmp(
+    display_dirs, monkeypatch, shared_tmp,
+):
+    root, runtime, settings = display_dirs
+    prefix = root / "usr"
+    tmp = prefix / "tmp"
+    x_sockets = tmp / ".X11-unix"
+    x_sockets.mkdir(parents=True)
+    monkeypatch.setattr(display, "termux_home_owner_ids", lambda: (os.getuid(), os.getgid()))
+    settings["XDG_RUNTIME_DIR"] = str(tmp)
+    with ExitStack() as stack:
+        listen(stack, x_sockets / "X1")
+        listen(stack, tmp / "wayland-4")
+        listen(stack, tmp / "custom")
+        setup = display.resolve_display_env(termux_prefix=str(prefix), shared_tmp=shared_tmp)
+        target = "/tmp/wayland-4" if shared_tmp else "/run/chroot-distro/wayland"
+        assert setup.env == {"DISPLAY": ":1", "WAYLAND_DISPLAY": target}
+        assert set(setup.binds) == {(str(x_sockets), "/tmp/.X11-unix"), (str(tmp / "wayland-4"), target)}
+        settings["WAYLAND_DISPLAY"] = "custom"
+        setup = display.resolve_display_env({"DISPLAY"}, termux_prefix=str(prefix), shared_tmp=shared_tmp)
+        target = "/tmp/custom" if shared_tmp else target
+        assert setup.env == {"WAYLAND_DISPLAY": target}
+        assert list(setup.binds) == [(str(tmp / "custom"), target)]
+        assert str(runtime) not in {source for source, _ in setup.binds}
+
+
+def test_explicit_host_values_bypass_display_probing(display_dirs, monkeypatch):
+    _, _, settings = display_dirs
+    settings["DISPLAY"] = "localhost:11.0"
+    monkeypatch.setenv("WAYLAND_DISPLAY", "custom-wayland")
+    probe = Mock(side_effect=AssertionError("explicit display was probed"))
+    monkeypatch.setattr(display, "find_display_socket", probe)
+    setup = display.resolve_display_env()
+    assert setup.env["DISPLAY"] == "localhost:11.0"
+    assert setup.env["WAYLAND_DISPLAY"] == "custom-wayland"
+    assert setup.endpoints == {}
+    assert not {"DISPLAY", "WAYLAND_DISPLAY"} & display.resolve_display_env({"DISPLAY", "WAYLAND_DISPLAY"}).env.keys()
+
+
+@pytest.mark.parametrize("namespaced", [False, True])
+def test_guest_display_verification_follows_guest_symlinks_and_rejects_stale_socket(display_dirs, namespaced):
+    root, _, _ = display_dirs
+    guest = root / "guest"
+    sockets = guest / "sockets"
+    sockets.mkdir(parents=True)
+    (guest / "tmp").symlink_to("/sockets")
+    path = sockets / "X1"
+
+    def call(check, *, prepare):
+        fd = prepare()
+        try:
+            return check(rootfs_fd=fd)
+        finally:
+            os.close(fd)
+
+    holder = Mock(call=call) if namespaced else None
+    with ExitStack() as stack:
+        listen(stack, path)
+        endpoints = {"DISPLAY": ("/tmp/X1", path.stat())}
+        assert display.visible_display_endpoints(str(guest), holder, endpoints) == {"DISPLAY"}
+        path.unlink()
+        listen(stack, path)
+        assert display.visible_display_endpoints(str(guest), holder, endpoints) == set()

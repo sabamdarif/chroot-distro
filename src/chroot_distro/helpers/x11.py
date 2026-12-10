@@ -41,6 +41,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 GUEST_XAUTHORITY_PREFIX = "/dev/.chroot-distro-xauthority-"
+X11_SOCKET_DIR = "/tmp/.X11-unix"
 
 
 def resolve_invoking_uid() -> int:
@@ -179,13 +180,12 @@ def _discover_runtime_xauthority(runtime: str, display: str) -> str:
     return ""
 
 
-def resolve_host_display(socket_dir: str) -> str:
-    return get_host_env_var("DISPLAY") or (":0" if socket_exists(os.path.join(socket_dir, "X0")) else "")
-
-
-def resolve_host_x11_env(runtime: str, *, include_auth: bool = True) -> dict[str, str]:
+def resolve_host_x11_env(
+    runtime: str, *, include_auth: bool = True, display: str | None = None,
+) -> dict[str, str]:
     """Resolve the host display and discover a suitable Xauthority source."""
-    display = resolve_host_display("/tmp/.X11-unix")
+    if display is None:
+        display = get_host_env_var("DISPLAY")
     if not display:
         return {}
     env = {"DISPLAY": display}

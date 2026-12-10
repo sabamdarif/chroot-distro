@@ -113,7 +113,7 @@ from chroot_distro.constants import (
 from chroot_distro.exceptions import ChrootDistroError, MountError, MountRollbackError
 from chroot_distro.helpers import isolation, session_stop
 from chroot_distro.helpers.android import termux_home_owner_ids
-from chroot_distro.helpers.display import _source_info, resolve_display_env
+from chroot_distro.helpers.display import DisplaySetup, _source_info, resolve_display_env, visible_display_endpoints
 from chroot_distro.helpers.isolation import resolve_isolated, safe_hostname
 from chroot_distro.helpers.namespace import NamespaceError, NamespaceHolder
 from chroot_distro.helpers.nvidia import (
@@ -130,7 +130,7 @@ from chroot_distro.helpers.x11 import (
     provision_guest_xauthority,
     read_display_cookie,
     remote_xauthority_source,
-    resolve_host_display,
+    resolve_host_x11_env,
     resolve_invoking_uid,
 )
 from chroot_distro.helpers.xauthority import XauthEntry, local_display_number
@@ -964,35 +964,36 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
                     append_termux_bin=append_termux_bin and dist_type == "normal",
                 )
 
-    display_binds: dict[tuple[str, str], os.stat_result] = {}
+    desktop = DisplaySetup()
     cookie: list[XauthEntry] = []
     if shared_display and dist_type == "normal" and not minimal:
         if IS_TERMUX:
-            if "DISPLAY" not in user_keys and (display := resolve_host_display(f"{TERMUX_PREFIX}/tmp/.X11-unix")):
-                child_env["DISPLAY"] = display
+            desktop = resolve_display_env(user_keys, termux_prefix=TERMUX_PREFIX, shared_tmp=shared_tmp)
         else:
-            display_env, display_binds = resolve_display_env(user_keys)
-            xauth = display_env.pop("XAUTHORITY", "")
-            x_display = child_env.get("DISPLAY") if "DISPLAY" in user_keys else display_env.get("DISPLAY")
-            if xauth and x_display:
-                runtime = next((src for (src, _), info in display_binds.items() if stat.S_ISDIR(info.st_mode)), "")
+            desktop = resolve_display_env(user_keys)
+            xauth = desktop.env.pop("XAUTHORITY", "")
+            x_display = child_env.get("DISPLAY") if "DISPLAY" in user_keys else desktop.env.get("DISPLAY")
+            if x_display:
                 if local_display_number(x_display) is not None:
-                    cookie = read_display_cookie(xauth, runtime, x_display)
-                    if not cookie:
-                        warn(f"Could not read an X11 cookie for display {quote_path(x_display)}.")
-                elif source := remote_xauthority_source(xauth, runtime):
+                    if "DISPLAY" in user_keys and "XAUTHORITY" not in user_keys:
+                        xauth = resolve_host_x11_env(desktop.runtime_source, display=x_display).get("XAUTHORITY", "")
+                    if xauth:
+                        cookie = read_display_cookie(xauth, desktop.runtime_source, x_display)
+                        if not cookie:
+                            warn(f"Could not read an X11 cookie for display {quote_path(x_display)}.")
+                elif xauth and "DISPLAY" not in user_keys and (source := remote_xauthority_source(xauth, desktop.runtime_source)):
                     info = _source_info(source)
                     if info is not None and stat.S_ISREG(info.st_mode):
-                        display_binds[(source, source)] = info
-                        display_env["XAUTHORITY"] = source
-            child_env.update(display_env)
-            if display_env.get("DBUS_SESSION_BUS_ADDRESS") and login_uid is not None:
+                        desktop.binds[(source, source)] = info
+                        desktop.env["XAUTHORITY"] = source
+            if desktop.env.get("DBUS_SESSION_BUS_ADDRESS") and login_uid is not None:
                 invoking_uid = resolve_invoking_uid()
                 if int(login_uid) != invoking_uid:
                     warn(
                         f"Guest UID {login_uid} differs from desktop UID {invoking_uid}. "
                         f"Use a guest account with UID {invoking_uid} to access the host session bus."
                     )
+        child_env.update(desktop.env)
 
     # Decide the effective namespace state up front: only the mount namespace
     # is mandatory; everything else warns and proceeds.
@@ -1028,7 +1029,7 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
         shared_home=use_shared_home,
         shared_tmp=shared_tmp,
         shared_display=shared_display,
-        display_binds=display_binds,
+        display_binds=desktop.binds,
         resolved_custom_binds=custom_binds,
         login_home=login_home or "/root",
         login_user=login_user,
@@ -1038,7 +1039,7 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
         guest_arch=guest_arch,
         optional_sources=optional_sources,
     )
-    display_source_stats = {src: info for (src, _), info in display_binds.items()}
+    display_source_stats = {src: info for (src, _), info in desktop.binds.items()}
 
     if login_wd:
         login_wd = _translate_host_path_to_guest(login_wd, rootfs, resolved_binds)
@@ -1220,6 +1221,13 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
                 for key, val in nvidia_env_vars().items():
                     if key not in user_keys:
                         child_env[key] = val
+
+        visible = visible_display_endpoints(rootfs, holder, desktop.endpoints)
+        for key in desktop.endpoints.keys() - visible:
+            child_env.pop(key, None)
+            warn(f"Could not share the selected {key} socket with the guest.")
+            if key == "DISPLAY":
+                cookie = []
 
         if cookie and login_uid is not None:
             guest_xauth = provision_guest_xauthority(

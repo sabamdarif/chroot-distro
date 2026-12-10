@@ -1106,8 +1106,8 @@ def test_shared_display_preserves_guest_home_and_uid(
     display_env = {"DISPLAY": ":42", "XAUTHORITY": "/host/cookie", "XDG_RUNTIME_DIR": "/host/runtime"}
     if bus_source != "absent":
         display_env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/host/runtime/bus"
-    monkeypatch.setattr(login, "resolve_display_env", lambda overrides: (
-        {key: value for key, value in display_env.items() if key not in overrides}, {},
+    monkeypatch.setattr(login, "resolve_display_env", lambda overrides: login.DisplaySetup(
+        env={key: value for key, value in display_env.items() if key not in overrides},
     ))
     cookie_entries = [Mock()]
     monkeypatch.setattr(login, "read_display_cookie", Mock(return_value=cookie_entries))
@@ -2391,15 +2391,18 @@ def test_gpu_probe_runs_only_for_native_linux_guests(session_setup, monkeypatch,
 @pytest.mark.parametrize(("shared_display", "override", "expected"), [
     (True, None, ":12"),
     (True, ":19", ":19"),
+    (True, "", ""),
     (False, None, None),
 ])
 def test_termux_display_env_precedence(session_setup, monkeypatch, shared_display, override, expected):
     login, args, _ = session_setup
     monkeypatch.setattr(login, "IS_TERMUX", True)
-    monkeypatch.setattr(login, "resolve_host_display", Mock(return_value=":12"))
+    monkeypatch.setattr(login, "resolve_display_env", Mock(side_effect=lambda overrides, **kwargs: login.DisplaySetup(
+        env={"DISPLAY": ":12"} if "DISPLAY" not in overrides else {},
+    )))
     args.shared_display = shared_display
     args.shared_tmp = True
-    args.env = [f"DISPLAY={override}"] if override else []
+    args.env = [f"DISPLAY={override}"] if override is not None else []
     login._command_login_inner_once("demo", args)
     env = login.chroot_and_run.call_args.kwargs["env"]
     assert env.get("DISPLAY") == expected
@@ -2408,7 +2411,7 @@ def test_termux_display_env_precedence(session_setup, monkeypatch, shared_displa
 
 def test_explicit_xauthority_stays_in_guest_env(session_setup, monkeypatch):
     login, args, _ = session_setup
-    monkeypatch.setattr(login, "resolve_display_env", Mock(return_value=({"DISPLAY": ":4"}, {})))
+    monkeypatch.setattr(login, "resolve_display_env", Mock(return_value=login.DisplaySetup(env={"DISPLAY": ":4"})))
     monkeypatch.setattr(login, "read_display_cookie", Mock())
     monkeypatch.setattr(login, "provision_guest_xauthority", Mock())
     args.shared_display = True
@@ -2418,3 +2421,16 @@ def test_explicit_xauthority_stays_in_guest_env(session_setup, monkeypatch):
     assert login.chroot_and_run.call_args.kwargs["env"]["XAUTHORITY"] == "/guest/cookie"
     login.read_display_cookie.assert_not_called()
     login.provision_guest_xauthority.assert_not_called()
+
+
+def test_explicit_local_display_looks_up_its_own_cookie(session_setup, monkeypatch):
+    login, args, _ = session_setup
+    monkeypatch.setattr(login, "IS_TERMUX", False)
+    monkeypatch.setattr(login, "resolve_display_env", Mock(return_value=login.DisplaySetup(runtime_source="/desktop")))
+    monkeypatch.setattr(login, "resolve_host_x11_env", Mock(return_value={"XAUTHORITY": "/desktop/auth"}))
+    monkeypatch.setattr(login, "read_display_cookie", Mock(return_value=[]))
+    args.shared_display = True
+    args.env = ["DISPLAY=:8"]
+    login._command_login_inner_once("demo", args)
+    login.resolve_host_x11_env.assert_called_once_with("/desktop", display=":8")
+    login.read_display_cookie.assert_called_once_with("/desktop/auth", "/desktop", ":8")
