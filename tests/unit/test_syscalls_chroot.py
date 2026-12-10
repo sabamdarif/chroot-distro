@@ -1,5 +1,6 @@
 import ctypes
 import errno
+import json
 import os
 import select
 import signal
@@ -174,6 +175,19 @@ def test_chroot_and_run_captures_child_failure(tmp_path):
     # branch and exits 127. (The child's stderr message goes to the real fd 2,
     # which pytest's capture replaces, so we assert on the exit code only.)
     assert result.returncode == 127
+
+
+@pytest.mark.parametrize("json_mode", ["0", "1"])
+def test_launch_error_reports_missing_guest_path(tmp_path, monkeypatch, json_mode):
+    missing = str(tmp_path / "missing\nshéll")
+    monkeypatch.setenv("CD_JSON", json_mode)
+    monkeypatch.setattr(chroot, "enter_chroot", lambda *a, **kw: None)
+    result = chroot.chroot_and_run(str(tmp_path), [missing], capture_output=True, text=True)
+
+    assert result.returncode == 127
+    line, = result.stderr.splitlines()
+    message = json.loads(line)["message"] if json_mode == "1" else line
+    assert message == f"chroot-distro: [Errno {errno.ENOENT}] {os.strerror(errno.ENOENT)}: {missing!r}"
 
 
 def test_wait_for_child_decodes_normal_exit():
