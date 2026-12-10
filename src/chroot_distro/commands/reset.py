@@ -2,14 +2,14 @@
 # Copyright (C) 2025-2026 Md Arif
 """`chroot-distro reset`: clear the rootfs and install the same image again.
 
-Reset requires a registry tag in `manifest.json`. Validate the reference and
-architecture before removing the rootfs, then call the registry install path
+Reset requires a registry reference in `manifest.json`. Validate it and the
+architecture before clearing the rootfs, then call the registry install path
 under the existing container name and lock.
 
 Check sessions and mounts under an exclusive `ContainerLock`. The installer
 marks the pinned rootfs incomplete before clearing it and retains the old
 manifest until it can publish the replacement. A failed reset can be retried
-using the saved registry tag.
+using the saved registry reference.
 """
 
 import contextlib
@@ -22,7 +22,7 @@ from chroot_distro import dirfd
 from chroot_distro.arch import get_device_cpu_arch, normalize_arch
 from chroot_distro.commands.install import _run_install
 from chroot_distro.helpers import session_stop
-from chroot_distro.helpers.docker import InvalidReferenceError, parse_tag_reference
+from chroot_distro.helpers.docker import InvalidReferenceError, parse_reference
 from chroot_distro.locking import ContainerLock
 from chroot_distro.message import crit_error, escape_controls
 from chroot_distro.names import require_valid_name
@@ -35,7 +35,7 @@ from chroot_distro.paths import (
 
 
 def command_reset(args) -> None:
-    """Wipe the rootfs and reinstall from the cached image manifest."""
+    """Wipe the rootfs and reinstall from the saved registry reference."""
     container_name = args.container_name
 
     require_valid_name(container_name)
@@ -62,9 +62,9 @@ def command_reset(args) -> None:
         raw_ref = manifest_data.get("image_ref")
         image_ref = raw_ref if isinstance(raw_ref, str) else ""
         try:
-            parse_tag_reference(image_ref)
+            parse_reference(image_ref)
         except InvalidReferenceError:
-            crit_error(f"container '{container_name}' has no valid registry tag for reset.")
+            crit_error(f"container '{container_name}' has no valid registry reference for reset.")
             sys.exit(1)
         arch = manifest_data.get("arch")
         dist_arch: str | None
@@ -96,4 +96,7 @@ def command_reset(args) -> None:
             crit_error(f"Failed mount safety check: {escape_controls(str(exc))}")
             sys.exit(1)
 
-        _run_install(container_name, image_ref, None, None, dist_arch, reset_from=(container_fd, rootfs_fd))
+        _run_install(
+            container_name, image_ref, None, None, dist_arch, insecure=getattr(args, "insecure", False),
+            reset_from=(container_fd, rootfs_fd),
+        )

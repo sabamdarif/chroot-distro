@@ -294,6 +294,7 @@ def _reset(sub):
     p = sub.add_parser("reset", add_help=False)
     p._cd_command = "reset"
     p.add_argument("container_name", nargs="?", default=None)
+    p.add_argument("--allow-insecure", dest="insecure", action="store_true")
     p.add_argument("-q", "--quiet", action="store_true")
     p.add_argument("-h", "--help", action="store_true")
 

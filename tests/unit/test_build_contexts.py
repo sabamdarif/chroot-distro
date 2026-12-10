@@ -169,7 +169,8 @@ def test_from_a_named_local_context_is_scratch_plus_the_tree(scratch, tmp_path, 
     assert [h["created_by"] for h in result.image_config["history"]] == ["COPY . / # --build-context app=" + str(context)]
 
 
-def test_from_a_named_image_context_pulls_the_named_reference(scratch, tmp_path, monkeypatch):
+@pytest.mark.parametrize("ref", ["registry.example.com/real/image:1", "alpine@sha256:" + "a" * 64])
+def test_from_a_named_image_context_pulls_the_named_reference(scratch, tmp_path, monkeypatch, ref):
     context = tmp_path / "ctx"
     context.mkdir()
     pulled = []
@@ -180,9 +181,10 @@ def test_from_a_named_image_context_pulls_the_named_reference(scratch, tmp_path,
 
     monkeypatch.setattr("chroot_distro.helpers.build_engine.engine.pull_image", fake_pull)
 
-    _solve(scratch, context, "FROM base\n", {"base": "registry.example.com/real/image:1"})
+    contexts = build_contexts.parse_build_contexts([f"base={ref}"])
+    _solve(scratch, context, "FROM base\n", contexts)
 
-    assert pulled == ["registry.example.com/real/image:1"]
+    assert pulled == [ref]
 
 
 def test_copy_from_a_named_image_context_pulls_it(scratch, tmp_path, monkeypatch, packed):

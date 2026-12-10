@@ -2,11 +2,11 @@
 # Copyright (C) 2025-2026 Md Arif
 """Resolve an image reference to one platform's manifest, then fill the rootfs.
 
-`pull_image` is the whole entry point. It answers from the manifest cache when it can,
-authenticates and fetches when it cannot, downloads every missing layer in parallel,
-then applies them in order into a rootfs the caller has already validated. The platform
-it is given is the whole platform, which is what picks a manifest out of an index and
-what addresses the manifest cache.
+`pull_image` checks the manifest cache for tagged references. Pinned references fetch
+metadata from the registry and verify it against the requested digest. Both download
+missing layers in parallel and apply layers in order into a rootfs the caller has
+already validated. The whole platform selects a manifest from an index and addresses
+the manifest cache.
 
 The rootfs arrives as a *descriptor*, not a path. `install` walks
 `containers/<name>/rootfs` with O_NOFOLLOW and hands the result straight down, so no
@@ -20,8 +20,9 @@ the body's own `mediaType` for deciding which shape arrived, kept as `_ct` on th
 parsed dict, and the digest of the bytes that arrived is kept beside it as `_digest`,
 which is what a build records as the base image it resolved to. Both are private keys
 a caller strips before a manifest goes back to a registry (`push._strip_private_keys`).
-Selected child manifests and config blobs must match the descriptor size and SHA-256
-digest over the received bytes. Both documents must pass before the cache is updated.
+A digest request verifies the SHA-256 of the response bytes before JSON parsing.
+Selected child manifests and config blobs must also match their descriptor sizes.
+All metadata must pass before the cache is updated.
 
 Each missing digest gets one download, up to `layer_download_workers()` in
 parallel. Every manifest position is applied in order, including repeated layers.
@@ -59,7 +60,7 @@ from chroot_distro.helpers.docker.media import (
     normalized_variant,
     read_descriptor,
 )
-from chroot_distro.helpers.docker.refs import parse_image_ref, parse_reference
+from chroot_distro.helpers.docker.refs import parse_reference
 from chroot_distro.helpers.docker.transport import (
     _ua,
     auth_denied_msg,
@@ -175,7 +176,9 @@ def _download_layers_parallel(
             if dl_err.code in (401, 403):
                 raise RuntimeError(auth_denied_msg(image_ref, dl_err.code)) from dl_err
             if dl_err.code == 429:
-                raise RuntimeError(rate_limited_msg(image_ref, parse_image_ref(image_ref), dl_err)) from dl_err
+                parsed = parse_reference(image_ref)
+                ref = (parsed.registry, parsed.repo, parsed.manifest_ref)
+                raise RuntimeError(rate_limited_msg(image_ref, ref, dl_err)) from dl_err
             raise RuntimeError(f"Could not download layer {i + 1}/{n_layers}: {registry_failure(dl_err)}") from dl_err
         except NETWORK_ERRORS as dl_err:
             failure = registry_failure(dl_err)
@@ -206,7 +209,12 @@ def _download_layers_parallel(
 
 
 def _fetch_metadata(
-    req: urllib.request.Request, label: str, insecure: bool, expected: tuple[str, int] | None = None
+    req: urllib.request.Request,
+    label: str,
+    insecure: bool,
+    *,
+    expected_digest: str | None = None,
+    expected_size: int | None = None,
 ) -> tuple[dict[str, typing.Any], str, str]:
 
     def _attempt():
@@ -221,12 +229,10 @@ def _fetch_metadata(
 
     body, content_type = typing.cast(tuple[bytes, str], retry_http(_attempt, what=f"Fetching {label}"))
     digest = "sha256:" + hashlib.sha256(body).hexdigest()
-    if expected is not None:
-        expected_digest, expected_size = expected
-        if len(body) != expected_size:
-            raise RuntimeError(f"{label} size mismatch (expected {expected_size}, got {len(body)} bytes).")
-        if digest != expected_digest:
-            raise RuntimeError(f"{label} digest mismatch (expected {expected_digest}).")
+    if expected_size is not None and len(body) != expected_size:
+        raise RuntimeError(f"{label} size mismatch (expected {expected_size}, got {len(body)} bytes).")
+    if expected_digest is not None and digest != expected_digest:
+        raise RuntimeError(f"{label} digest mismatch (expected {expected_digest}).")
     try:
         data = json.loads(body)
     except (ValueError, RecursionError) as exc:
@@ -244,9 +250,11 @@ def _get_manifest(
     if auth:
         headers["Authorization"] = auth
     req = new_request(url, headers=headers)
-    expected = (ref, expected_size) if expected_size is not None else None
-    label = "Child manifest" if expected is not None else "Manifest"
-    data, content_type, digest = _fetch_metadata(req, label, insecure, expected)
+    label = "Child manifest" if expected_size is not None else "Manifest"
+    data, content_type, digest = _fetch_metadata(
+        req, label, insecure,
+        expected_digest=ref if ref.startswith("sha256:") else None, expected_size=expected_size,
+    )
     media_type = content_type.split(";")[0].strip() or data.get("mediaType", "")
     if not isinstance(media_type, str):
         raise RuntimeError(f"{label} mediaType must be a string.")
@@ -310,7 +318,7 @@ class _Image(typing.NamedTuple):
 def _resolve_image(image_ref: str, platform: Platform, insecure: bool = False) -> tuple[_Image, str, str]:
     """Resolve and verify the selected manifest and config."""
     parsed = parse_reference(image_ref)
-    registry, repo, tag = parsed.registry, parsed.repo, parsed.manifest_ref
+    registry, repo, selector = parsed.registry, parsed.repo, parsed.manifest_ref
 
     log_info(f"Authenticating with registry{auth_note()}...")
     auth, base = get_auth_token(repo, registry, insecure=insecure)
@@ -323,7 +331,7 @@ def _resolve_image(image_ref: str, platform: Platform, insecure: bool = False) -
             if exc.code in (401, 403):
                 raise RuntimeError(auth_denied_msg(image_ref, exc.code)) from exc
             if exc.code == 429:
-                ref = (registry, repo, tag)
+                ref = (registry, repo, selector)
                 raise RuntimeError(rate_limited_msg(image_ref, ref, exc)) from exc
             raise RuntimeError(f"Could not fetch image config for '{image_ref}': {registry_failure(exc)}") from exc
         except NETWORK_ERRORS as exc:
@@ -331,7 +339,7 @@ def _resolve_image(image_ref: str, platform: Platform, insecure: bool = False) -
         return _Image(manifest, config, layers, sizes)
 
     log_info(f"Fetching manifest for '{image_ref}'...")
-    manifest = _get_manifest(repo, tag, auth, base, insecure=insecure)
+    manifest = _get_manifest(repo, selector, auth, base, insecure=insecure)
     if manifest.get("artifactType"):
         raise RuntimeError(f"'{image_ref}' is an artifact rather than an image.")
     if not _is_index(manifest):
@@ -409,13 +417,20 @@ def _fetch_config_blob(
     if auth:
         headers["Authorization"] = auth
     req = new_request(f"{base}/v2/{repo}/blobs/{digest}", headers=headers)
-    config, _, _ = _fetch_metadata(req, "Image config", insecure, (digest, size))
+    config, _, _ = _fetch_metadata(req, "Image config", insecure, expected_digest=digest, expected_size=size)
     if config.get("config") is not None and not isinstance(config["config"], dict):
         raise RuntimeError("Image config field 'config' must be an object or null.")
     return config
 
 
-def pull_image(image_ref: str, rootfs_fd: int, platform: Platform, insecure: bool = False) -> dict[str, typing.Any]:
+def pull_image(
+    image_ref: str,
+    rootfs_fd: int,
+    platform: Platform,
+    insecure: bool = False,
+    *,
+    before_apply: typing.Callable[[], None] | None = None,
+) -> dict[str, typing.Any]:
     """Pull an OCI/Docker image and extract all layers into the *rootfs_fd* tree.
 
     The rootfs is a **descriptor**, not a path: `install` validates
@@ -427,20 +442,21 @@ def pull_image(image_ref: str, rootfs_fd: int, platform: Platform, insecure: boo
     out of an index and it addresses the manifest cache, so an `arm` variant is a
     cache entry of its own rather than one shared with every other `arm`.
 
-    The manifest is checked in the local cache first.
+    The parsed manifest cache cannot prove which bytes supplied it, so a digest
+    reference always fetches metadata. *before_apply* runs after metadata and
+    missing layers are fetched, including for images with no layers.
     """
     auth = ""
     base = None
 
-    # The grammar again, since build's FROM and COPY --from reach here with a
-    # Dockerfile's text, and a digest is a pin this program cannot verify, so it
-    # does not pull by one.
     parsed = parse_reference(image_ref)
-    if parsed.digest:
-        raise RuntimeError("pulling an image by digest is not supported; use a tag")
     registry, repo = parsed.registry, parsed.repo
-    ref = (parsed.registry, parsed.repo, parsed.tag)
-    manifest, _cached_repo, image_config = load_manifest_cache(image_ref, platform)
+    ref = (registry, repo, parsed.manifest_ref)
+    if parsed.digest:
+        manifest = None
+        image_config: dict[str, typing.Any] = {}
+    else:
+        manifest, _cached_repo, image_config = load_manifest_cache(image_ref, platform)
     # Docker Hub is verified HTTPS whatever --allow-insecure says; decided
     # here, once, so no request below can use the insecure opener for it.
     insecure = insecure_for(registry, insecure)
@@ -480,13 +496,16 @@ def pull_image(image_ref: str, rootfs_fd: int, platform: Platform, insecure: boo
                     raise RuntimeError(rate_limited_msg(image_ref, ref, net_err)) from net_err
                 if net_err.code == 404:
                     raise RuntimeError(f"Image not found: '{image_ref}' does not exist on the registry.") from net_err
-            log_error(f"No cached manifest found for '{image_ref}' ({platform}).")
+            if not parsed.digest:
+                log_error(f"No cached manifest found for '{image_ref}' ({platform}).")
             raise RuntimeError(f"Network error: {registry_failure(net_err)}") from net_err
         save_manifest_cache(image_ref, platform, manifest, repo, image_config)
 
     n_layers = len(layers)
     if base is not None:
         _download_layers_parallel(repo, layers, sizes, auth, base, image_ref, insecure=insecure)
+    if before_apply is not None:
+        before_apply()
 
     for i, layer in enumerate(layers):
         digest = layer["digest"]

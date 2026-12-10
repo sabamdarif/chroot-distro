@@ -7,6 +7,7 @@ import io
 import json
 import os
 import urllib.error
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -14,9 +15,11 @@ from unittest.mock import Mock
 import pytest
 
 from chroot_distro.arch import Platform
+from chroot_distro.commands import install, reset
 from chroot_distro.helpers import download
 from chroot_distro.helpers.docker import cache, layers, pull
 from chroot_distro.helpers.docker.media import OCI_INDEX_MEDIA, OCI_MANIFEST_MEDIA
+from chroot_distro.parser import build_parser
 
 BASE = "https://registry.example"
 REF = "registry.example/project/image:latest"
@@ -77,10 +80,10 @@ def registry(tmp_path, monkeypatch):
     monkeypatch.setattr(pull, "_download_layers_parallel", download_layers)
     monkeypatch.setattr(pull, "apply_layer", apply_layer)
 
-    def pull_image(platform=PLATFORM):
+    def pull_image(platform=PLATFORM, *, image_ref=REF):
         root_fd = os.open(root, os.O_RDONLY)
         try:
-            return pull.pull_image(REF, root_fd, platform)
+            return pull.pull_image(image_ref, root_fd, platform)
         finally:
             os.close(root_fd)
 
@@ -125,6 +128,142 @@ def test_verified_image_caches_exact_metadata_and_can_be_reused_offline(registry
     registry.requests.clear()
     assert registry.pull() == result
     assert registry.requests == []
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_pinned_pull_verifies_the_top_response_and_uses_the_selected_manifest(registry, indexed):
+    config = _descriptor(CONFIG)
+    manifest = _manifest(config)
+    child = _descriptor(manifest)
+    manifest_url = API + "/manifests/" + child["digest"]
+    registry.routes[manifest_url] = [_response(manifest, OCI_MANIFEST_MEDIA)]
+    registry.routes[API + "/blobs/" + config["digest"]] = [_response(CONFIG)]
+    top = child
+    if indexed:
+        index = json.loads(_index(child))
+        index["manifests"].insert(0, {**_descriptor(b"other"), "platform": {"os": "linux", "architecture": "arm64"}})
+        body = b"\n" + json.dumps(index, indent=2).encode() + b"\n"
+        top = _descriptor(body)
+        registry.routes[API + "/manifests/" + top["digest"]] = [_response(body, OCI_INDEX_MEDIA)]
+    ref = REF if indexed else REF.removesuffix(":latest")
+
+    result = registry.pull(image_ref=f"{ref}@{top['digest']}")
+
+    assert registry.requests == (
+        ([API + "/manifests/" + top["digest"]] if indexed else [])
+        + [manifest_url, API + "/blobs/" + config["digest"]]
+    )
+    assert result["manifest"]["_digest"] == child["digest"]
+
+
+def test_pinned_pull_rejects_a_wrong_body_before_parsing_despite_the_digest_header(registry):
+    digest = _descriptor(_index(_descriptor(b"manifest")))["digest"]
+    url = API + "/manifests/" + digest
+    response = _response(b"invalid JSON", OCI_INDEX_MEDIA)
+    response.headers["Docker-Content-Digest"] = digest
+    registry.routes[url] = [response]
+
+    with pytest.raises(RuntimeError, match="Manifest digest mismatch"):
+        registry.pull(image_ref=f"{REF}@{digest}")
+
+    assert registry.requests == [url]
+    assert not list(registry.manifest_dir.iterdir())
+    registry.download_layers.assert_not_called()
+    registry.apply_layer.assert_not_called()
+
+
+def test_pinned_pull_ignores_decoded_cache_metadata_and_reuses_verified_layers(registry, monkeypatch):
+    layer_data = bytes(10240)
+    layer = _descriptor(layer_data)
+    config = _descriptor(CONFIG)
+    manifest = _manifest(config, [layer])
+    digest = _descriptor(manifest)["digest"]
+    ref = f"{REF}@{digest}"
+    cached_layer = Path(cache.layer_cache_path(layer["digest"]))
+    cached_layer.write_bytes(layer_data)
+    cached_manifest = {"layers": [], "_digest": digest}
+    cache.save_manifest_cache(ref, PLATFORM, cached_manifest, "project/image", {})
+    registry.routes[API + "/manifests/" + digest] = [_response(manifest, OCI_MANIFEST_MEDIA) for _ in range(2)]
+    registry.routes[API + "/blobs/" + config["digest"]] = [_response(CONFIG) for _ in range(2)]
+    monkeypatch.setattr(pull, "apply_layer", Mock(wraps=layers.apply_layer))
+    monkeypatch.setattr(pull, "_download_layers_parallel", registry.original_download_layers)
+    monkeypatch.setattr(pull, "download_blob", Mock())
+
+    for _ in range(2):
+        assert registry.pull(image_ref=ref)["manifest"]["layers"] == [layer]
+
+    assert registry.requests == [API + "/manifests/" + digest, API + "/blobs/" + config["digest"]] * 2
+    assert pull.apply_layer.call_count == 2
+    pull.download_blob.assert_not_called()
+    assert cache.referenced_blob_digests() == ({layer["digest"], config["digest"]}, [])
+
+
+def test_pinned_layer_rate_limit_keeps_digest_in_mirror_advice(registry, monkeypatch):
+    config = _descriptor(CONFIG)
+    manifest = _manifest(config)
+    digest = _descriptor(manifest)["digest"]
+    url = API + "/blobs/" + LAYER_DIGEST
+    error = urllib.error.HTTPError(url, 429, "Limited", {"Docker-RateLimit-Source": "fixture"}, None)
+    registry.routes[API + "/manifests/" + digest] = [_response(manifest)]
+    registry.routes[API + "/blobs/" + config["digest"]] = [_response(CONFIG)]
+    monkeypatch.delenv("CD_DOCKER_AUTH", raising=False)
+    monkeypatch.setattr(pull, "_download_layers_parallel", registry.original_download_layers)
+    monkeypatch.setattr(pull, "download_blob", Mock(side_effect=error))
+
+    with pytest.raises(RuntimeError, match=f"install it from there: 'project/image@{digest}'"):
+        registry.pull(image_ref=f"{REF}@{digest}")
+
+
+@pytest.mark.parametrize("failure", ["metadata", "download", None])
+def test_reset_prepares_a_pinned_install_before_clearing(registry, monkeypatch, tmp_path, failure):
+    containers = tmp_path / "containers"
+    monkeypatch.setattr("chroot_distro.paths.CONTAINERS_DIR", str(containers))
+    monkeypatch.setattr(install, "IS_TERMUX", False)
+    monkeypatch.setattr(install, "ContainerLock", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(reset, "ContainerLock", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(reset.session, "get_active_chroot_pids", lambda _: [])
+    monkeypatch.setattr(reset.session, "has_active_session", lambda _: False)
+    monkeypatch.setattr(reset.session_stop, "cleanup_idle", lambda *_: None)
+    config = _descriptor(CONFIG)
+    manifest = _manifest(config, [] if failure is None else None)
+    digest = _descriptor(manifest)["digest"]
+    manifest_url = API + "/manifests/" + digest
+    config_url = API + "/blobs/" + config["digest"]
+    registry.routes[manifest_url] = [_response(manifest)]
+    registry.routes[config_url] = [_response(CONFIG)]
+    ref = f"{REF}@{digest}"
+    parser = build_parser()
+    install.command_install(parser.parse_args(["install", "--architecture", "x86_64", ref]))
+    container = containers / "image"
+    record = container / "manifest.json"
+    original = record.read_bytes()
+    assert json.loads(original)["image_ref"] == ref
+    data = container / "rootfs" / "kept"
+    data.touch()
+    marker = container / ".install-incomplete"
+    registry.requests.clear()
+    registry.routes[manifest_url] = [_response(b"wrong" if failure == "metadata" else manifest)]
+    registry.routes[config_url] = [_response(CONFIG)]
+
+    def prepare_layers(*args, **kwargs):
+        assert data.exists()
+        assert not marker.exists()
+        if failure == "download":
+            raise RuntimeError("Download failed")
+
+    registry.download_layers.side_effect = prepare_layers
+    args = parser.parse_args(["reset", "--allow-insecure", "image"])
+    if failure:
+        with pytest.raises(SystemExit, match="1"):
+            reset.command_reset(args)
+    else:
+        reset.command_reset(args)
+
+    assert data.exists() is bool(failure)
+    assert not marker.exists()
+    assert record.read_bytes() == original
+    assert registry.requests == ([manifest_url] if failure == "metadata" else [manifest_url, config_url])
+    pull.get_auth_token.assert_called_with("project/image", "registry.example", insecure=True)
 
 
 @pytest.mark.parametrize("target", ["Child manifest", "Image config"])

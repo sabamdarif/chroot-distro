@@ -12,8 +12,8 @@ The manifest key is a sha256 of `canonical_ref()` plus the platform, so a refere
 one spelling per platform no matter how the user typed it, and
 `linux/arm/v7` is not the same entry as another `arm` variant: the key carries the whole
 platform because the entry decides what a container or a build stage stands on. The key
-is over the *tag*, not a digest, so re-pulling a moved tag overwrites the entry, which is
-the intended behaviour.
+uses the tag or digest in the reference. Re-pulling a moved tag overwrites its entry.
+Pinned pulls save a parsed record so pruning can retain their layers.
 
 `load_manifest_cache` reports any failure as a miss, because a re-fetch is always
 correct, and it holds an entry to the platform it was asked for twice over: against the

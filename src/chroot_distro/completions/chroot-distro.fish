@@ -253,6 +253,8 @@ complete -c chroot-distro -f -n '__chroot_distro_seen_command reset' \
     -s q -l quiet      -d 'Suppress non-error output'
 complete -c chroot-distro -f -n '__chroot_distro_seen_command reset' \
     -s h -l help       -d 'Show help'
+complete -c chroot-distro -f -n '__chroot_distro_seen_command reset' \
+	-l allow-insecure -d 'Allow insecure transport to a custom registry'
 
 # ---------------------------------------------------------------------------
 # login (+ alias sh)

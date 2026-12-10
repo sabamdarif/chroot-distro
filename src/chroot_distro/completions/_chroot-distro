@@ -182,6 +182,7 @@ _chroot_distro() {
 			_arguments \
 				'(-h --help)'{-h,--help}'[show help]' \
 				'(-q --quiet)'{-q,--quiet}'[suppress non-error output]' \
+				'--allow-insecure[allow insecure transport to a custom registry]' \
 				'1:container:_chroot_distro_containers'
 			;;
 

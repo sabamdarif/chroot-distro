@@ -365,9 +365,9 @@ def rate_limited_msg(
 ) -> str:
     """Return the error shown when a registry answers 429 Too Many Requests.
 
-    *ref* is the parsed *image_ref*, and *action* is "pull" or "push". The
-    advice depends on whose limit it is. With CD_DOCKER_AUTH set it is the
-    account's, and there is nothing to do but wait. Anonymous pulls from
+    *ref* holds the registry, repository and manifest selector. *action* is
+    "pull" or "push". With CD_DOCKER_AUTH set, the account's limit applies.
+    Anonymous pulls from
     Docker Hub are counted per network address, which a mobile carrier's
     NAT shares among many people. A front end relaying Docker Hub is one
     address to Docker Hub however many people pull through it, so its
@@ -382,7 +382,7 @@ def rate_limited_msg(
     first.
     """
     pulling = action == "pull"
-    registry, repo, tag = ref
+    registry, repo, selector = ref
     who = f"Registry '{registry}'" if registry else "Docker Hub"
     text = (
         f"{who} refused to {'serve' if pulling else 'accept'} "
@@ -412,7 +412,8 @@ def rate_limited_msg(
         )
         if not pulling:
             return f"{shared} Try again {when}, or {hub_account}."
-        hub_ref = f"{repo}:{tag}" if tag else repo
+        separator = "@" if selector.startswith("sha256:") else ":"
+        hub_ref = f"{repo}{separator}{selector}" if selector else repo
         return (
             f"{shared} If the image is published on Docker Hub too, "
             f"install it from there: '{hub_ref}'. Otherwise try again "

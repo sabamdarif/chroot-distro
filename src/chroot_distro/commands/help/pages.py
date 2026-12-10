@@ -77,7 +77,8 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
             f"'{PROGRAM_NAME} install FILE' also understands."
             "\n\n"
             "Use --install-as NAME to turn the freshly built image "
-            "into a container in one step."
+            "into a container in one step. Dockerfile image sources accept "
+            "SHA-256 pins such as 'alpine@sha256:<digest>'."
         ),
         "options": [
             ("-h, --help", "Show this help."),
@@ -438,18 +439,18 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
         ],
     },
     "install": {
-        "usage": "install [OPTIONS] (IMAGE:TAG or URL or FILE)...",
+        "usage": "install [OPTIONS] (IMAGE or URL or FILE)...",
         "aliases": ("add", "i", "in", "ins"),
         "summary": (
             "Create a chroot container from a given source: Docker image, "
             "OCI image archive, rootfs tarball or a web URL providing "
             "either of supported archive file formats."
             "\n\n"
-            "Installation from Docker image require specifying a reference, "
-            "for example 'ubuntu:24.04'. Official images can be specified by "
-            "name alone ('ubuntu'), while user images require the "
-            "'user/image' form. If no tag (version) specified, the 'latest' "
-            "will be used instead."
+            "Use a tag such as 'ubuntu:24.04' or pin the image with "
+            "'ubuntu@sha256:<digest>'. When both are present, the digest "
+            "selects the image. A pin requires registry access to verify "
+            "metadata. You can use an official image's name alone ('ubuntu') "
+            "or 'user/image' for other Docker Hub images. A bare name uses 'latest'."
             "\n\n"
             "By default Docker images will be pulled from Docker Hub. Custom "
             "registry needs to be specified as part of image reference. "
@@ -712,17 +713,23 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
         ],
     },
     "reset": {
-        "usage": "reset CONTAINER",
+        "usage": "reset [OPTIONS] CONTAINER",
         "summary": (
-            "Rebuild the specified container from the registry tag stored "
+            "Rebuild the specified container from the registry reference stored "
             "in its manifest. All current data inside the container will be lost."
             "\n\n"
-            "Archive installs also need a registry tag. A stored archive URL "
-            "cannot be used for reset. Run reset again to retry an incomplete reset."
+            "A digest pin requires registry access before clearing files. "
+            "Archive installs need a saved registry tag. "
+            "Run reset again to retry an incomplete reset."
         ),
         "options": [
             ("-h, --help", "Show this help."),
             ("-q, --quiet", "Hide progress and informational output."),
+            (
+                "--allow-insecure",
+                "Allow HTTP or untrusted certificates for a custom registry for this reset. "
+                "Docker Hub always uses verified HTTPS.",
+            ),
         ],
         "examples": [
             f"{PROGRAM_NAME} reset ubuntu",

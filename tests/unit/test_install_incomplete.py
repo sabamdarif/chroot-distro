@@ -142,7 +142,7 @@ def test_marker_exists_while_install_runs(mock_log, mock_pull, containers):
     cdir, rootfs, marker = _paths(containers, "alpine")
     seen = {}
 
-    def _pull(image_ref, rootfs_dir, arch, insecure=False):
+    def _pull(image_ref, rootfs_dir, arch, **kwargs):
         seen["marker_during_pull"] = marker.exists()
         return
 
@@ -245,7 +245,7 @@ def test_install_url_diagnostics_keep_request_credentials_private(containers, mo
 @pytest.mark.parametrize("metadata", [
     {"image_ref": "https://user:password@example.com/archive.tar?token=secret#fragment"},
     {"image_ref": ""},
-    {"image_ref": "image@sha256:" + "a" * 64},
+    {"image_ref": "image@sha256:" + "a" * 63},
     {"image_ref": "example.com/image:stable", "arch": ["amd64"]},
     [],
 ])

@@ -20,7 +20,8 @@ those either. A git source is refused by name too, naming the alternative
 no git protocol client in the stdlib, and a checkout passed as a local
 directory context covers the same ground. Neither refusal is silent, because
 a value read as an image reference instead would fail on a pull of a name
-that never existed.
+that never existed. A valid pin such as `alpine@sha256:...` can also match
+the SCP syntax, so image reference validation resolves that overlap.
 
 Which kind a value is lands as late as the resolver, not here: `os.path.isdir`
 answers it, because a path that exists is the directory the user named and a
@@ -33,6 +34,7 @@ import re
 
 from chroot_distro.helpers.build_engine.errors import BuildError
 from chroot_distro.helpers.build_engine.parsing import looks_like_git, looks_like_url, refuse_git_message
+from chroot_distro.helpers.docker.refs import InvalidReferenceError, parse_reference
 
 # Lowercased keys of the context table that cannot be taken over, so the name
 # a Dockerfile uses to refer to the main context keeps its meaning. Docker
@@ -67,7 +69,10 @@ def parse_build_contexts(raw: list[str]) -> dict[str, str]:
             )
         value = value.strip()
         if looks_like_git(value):
-            raise BuildError(f"--build-context {key}: {refuse_git_message(value)}")
+            try:
+                parse_reference(value)
+            except InvalidReferenceError:
+                raise BuildError(f"--build-context {key}: {refuse_git_message(value)}") from None
         if looks_like_url(value):
             raise BuildError(
                 f"--build-context {key}={value}: a remote archive is not a build context here; "

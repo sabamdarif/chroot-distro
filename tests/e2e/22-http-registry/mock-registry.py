@@ -2,17 +2,69 @@
 # Copyright (C) 2025-2026 Md Arif
 """Mock registry and HTTP server for e2e network tests."""
 
+import gzip
+import hashlib
 import http.server
+import io
+import json
 import socketserver
+import tarfile
 import threading
 
+from chroot_distro.arch import get_device_platform
+from chroot_distro.helpers.docker.media import OCI_CONFIG_MEDIA, OCI_LAYER_MEDIA, OCI_MANIFEST_MEDIA
+
 BASIC_AUTH = "Basic dXNlcjpwYXNz"
+_DIGEST_REPO = "/v2/test/digest-fixture/"
+_WRONG_DIGEST = "sha256:" + "0" * 64
 
 # Bodies are sent with their Content-Length: under HTTP/1.1 a client reads
 # until the connection closes otherwise, and this server never closes one.
 _ERR_429 = b'{"errors":[{"code":"TOOMANYREQUESTS"}]}'
 _ERR_401 = b'{"errors":[{"code":"UNAUTHORIZED"}]}'
 _ERR_401_BAD = b'{"errors":[{"code":"UNAUTHORIZED","message":"bad credentials"}]}'
+
+
+def _digest(body: bytes) -> str:
+    return "sha256:" + hashlib.sha256(body).hexdigest()
+
+
+def _descriptor(body: bytes, media_type: str) -> dict:
+    return {"digest": _digest(body), "size": len(body), "mediaType": media_type}
+
+
+def _digest_fixture() -> dict[str, tuple[str, bytes, str]]:
+    payload = b"from the pinned image\n"
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        member = tarfile.TarInfo("pinned.txt")
+        member.size = len(payload)
+        archive.addfile(member, io.BytesIO(payload))
+    tar = stream.getvalue()
+    layer = gzip.compress(tar, mtime=0)
+    platform = get_device_platform()
+    config = json.dumps({
+        "os": platform.os,
+        "architecture": platform.architecture,
+        "variant": platform.variant,
+        "rootfs": {"type": "layers", "diff_ids": [_digest(tar)]},
+    }).encode()
+    config_desc = _descriptor(config, OCI_CONFIG_MEDIA)
+    layer_desc = _descriptor(layer, OCI_LAYER_MEDIA)
+    manifest = json.dumps({
+        "schemaVersion": 2, "mediaType": OCI_MANIFEST_MEDIA, "config": config_desc, "layers": [layer_desc],
+    }, indent=2).encode() + b"\n"
+    digest = _digest(manifest)
+    return {
+        "manifests/source": (OCI_MANIFEST_MEDIA, manifest, digest),
+        f"manifests/{digest}": (OCI_MANIFEST_MEDIA, manifest, digest),
+        f"manifests/{_WRONG_DIGEST}": (OCI_MANIFEST_MEDIA, manifest, _WRONG_DIGEST),
+        f"blobs/{config_desc['digest']}": (OCI_CONFIG_MEDIA, config, config_desc["digest"]),
+        f"blobs/{layer_desc['digest']}": (OCI_LAYER_MEDIA, layer, layer_desc["digest"]),
+    }
+
+
+_DIGEST_FIXTURE = _digest_fixture()
 
 
 def _send_body(handler, body: bytes) -> None:
@@ -64,8 +116,19 @@ class MainRegistryHandler(http.server.BaseHTTPRequestHandler):
                 self.send_header("Www-Authenticate", 'Basic realm="mock-registry"')
                 _send_body(self, _ERR_401)
             elif auth == BASIC_AUTH:
-                self.send_response(200)
-                _send_body(self, b"{}")
+                if self.path.startswith(_DIGEST_REPO):
+                    fixture = _DIGEST_FIXTURE.get(self.path.removeprefix(_DIGEST_REPO))
+                    if fixture is None:
+                        self.send_error(404)
+                        return
+                    media_type, body, digest = fixture
+                    self.send_response(200)
+                    self.send_header("Content-Type", media_type)
+                    self.send_header("Docker-Content-Digest", digest)
+                    _send_body(self, body)
+                else:
+                    self.send_response(200)
+                    _send_body(self, b"{}")
             else:
                 self.send_response(401)
                 self.send_header("Www-Authenticate", 'Basic realm="mock-registry"')

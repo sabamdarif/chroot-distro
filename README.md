@@ -96,8 +96,9 @@ Aliases: add, i, in, ins
 Install an image such as `ubuntu:24.04` from Docker Hub or
 `ghcr.io/org/image:tag` from another image registry. You can also use an archive
 file (`./rootfs.tar.gz`) or a download link. Start local file paths with `./`
-so the command reads them as files. Leave out the tag to use the default tag.
-Image names with `@sha256:...` are not supported.
+so the command reads them as files. A bare image name uses the `latest` tag.
+Use `ubuntu@sha256:<digest>` to pin an image. If you also give a tag, the digest
+selects the image. Pinned installs fetch metadata and reuse cached layers.
 
 | Option                                       | What it does                                                                                                                       |
 | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
@@ -317,13 +318,15 @@ before using `unmount`.
 ### reset
 
 ```text
-chroot-distro reset [-q] CONTAINER
+chroot-distro reset [-q] [--allow-insecure] CONTAINER
 ```
 
-**Delete the container's files** and reinstall using the saved image name and
-tag. For containers installed from an archive, this needs a saved registry tag.
-If the reinstall fails after deleting files, run `reset` again.
-Use `-q` or `--quiet` to hide status messages.
+**Delete the container's files** and reinstall from the saved tag or digest.
+Digest pins require registry access before clearing files. Archive installs need
+a saved registry tag. If reinstalling fails after clearing files, run `reset`
+again. Use `-q` or `--quiet` to hide status messages. `--allow-insecure` allows
+HTTP or untrusted certificates for a custom registry. Docker Hub uses verified
+HTTPS.
 
 ### backup
 
@@ -487,6 +490,8 @@ COPY --from=assets logo.png /usr/share/myapp/
 
 You can also use the name in `FROM`. Each local folder can have its own
 `.dockerignore`. If a stage has the same name, the Dockerfile uses that stage.
+Dockerfile image sources and named image contexts accept pins such as
+`alpine@sha256:<digest>`.
 
 #### Platforms and output
 

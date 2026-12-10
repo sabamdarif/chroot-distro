@@ -128,7 +128,7 @@ _chroot_distro() {
 	# -----------------------------------------------------------------------
 	reset)
 		if [[ "${cur}" == -* ]]; then
-			_chroot_distro_compgen_words "-q --quiet -h --help" "${cur}"
+			_chroot_distro_compgen_words "--allow-insecure -q --quiet -h --help" "${cur}"
 		else
 			_chroot_distro_complete_containers "${cur}"
 		fi

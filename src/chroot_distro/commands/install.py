@@ -13,7 +13,9 @@ The container and rootfs are pinned for marker, metadata, extraction and guest
 configuration writes. Publish and sync the marker before creating or clearing
 a rootfs. A retry clears only children of the pinned rootfs. Completion checks
 storage identities and syncs marker removal, attempting restoration if
-finalization fails. Reset retains the old manifest until replacement.
+finalization fails. Reset retains the old manifest until replacement. A reset
+by digest validates registry metadata and downloads missing layers before
+marking and clearing an existing rootfs.
 
 An archive downloaded from a URL stays on one anonymous file descriptor from
 download through extraction.
@@ -57,6 +59,7 @@ from chroot_distro.helpers.docker import (
     parse_reference,
     parse_tag_reference,
     pull_image,
+    with_explicit_tag,
 )
 from chroot_distro.helpers.docker.cache import open_cache_directory
 from chroot_distro.helpers.download import MAX_METADATA_BYTES, download_file
@@ -200,15 +203,9 @@ def _install_one(image_ref: str, args, custom_container_name) -> None:
     # used to reach the registry as a name no client can use.
     if local_path is None and url is None:
         try:
-            parsed = parse_reference(image_ref)
+            parse_reference(image_ref)
         except InvalidReferenceError as exc:
             crit_error(f"cannot install '{quote_path(image_ref)}': {exc}.")
-            sys.exit(1)
-        if parsed.digest:
-            crit_error(
-                f"cannot install '{quote_path(image_ref)}': installing by digest is not "
-                f"supported. Use a tag."
-            )
             sys.exit(1)
 
     install_name = _resolve_install_name(
@@ -358,22 +355,28 @@ def _run_install(
         elif url is not None:
             log_info(f"Installing archive from URL as '{install_name}'...")
         else:
-            last_component = image_ref.rsplit("/", maxsplit=1)[-1]
-            display_ref = image_ref if ":" in last_component else f"{image_ref}:latest"
+            display_ref = with_explicit_tag(image_ref)
             log_info(f"Installing '{display_ref}' as '{install_name}'...")
             workers = layer_download_workers()
             if workers != DEFAULT_LAYER_DOWNLOAD_WORKERS:
                 log_info(f"Parallel download workers: {workers}")
 
+        before_apply = None
         if rootfs_fd is None:
             rootfs_fd = create_install_rootfs(container_fd, rootfs_leaf, marker, incomplete=incomplete)
         else:
-            write_incomplete_marker(marker, dir_fd=container_fd)
-            if reset_from is None:
-                log_info(f"Found remnants of an interrupted install of '{install_name}'. Removing and reinstalling...")
+            def clear_existing_rootfs() -> None:
+                write_incomplete_marker(marker, dir_fd=container_fd)
+                if reset_from is None:
+                    log_info(f"Found remnants of an interrupted install of '{install_name}'. Removing and reinstalling...")
+                else:
+                    log_info(f"Clearing rootfs of '{install_name}'...")
+                clear_incomplete_rootfs(install_name, container_fd, rootfs_fd)
+
+            if reset_from is not None and parse_reference(image_ref).digest:
+                before_apply = clear_existing_rootfs
             else:
-                log_info(f"Clearing rootfs of '{install_name}'...")
-            clear_incomplete_rootfs(install_name, container_fd, rootfs_fd)
+                clear_existing_rootfs()
         if reset_from is None:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(manifest_leaf, dir_fd=container_fd)
@@ -392,7 +395,9 @@ def _run_install(
                 log_info("Extracting rootfs from archive...")
                 metadata = install_from_archive(archive, rootfs_fd, dist_arch, require_platform=require_platform)
         else:
-            metadata = pull_image(image_ref, rootfs_fd, platform_from_arch(dist_arch), insecure=insecure)
+            metadata = pull_image(
+                image_ref, rootfs_fd, platform_from_arch(dist_arch), insecure=insecure, before_apply=before_apply,
+            )
 
         if metadata is not None:
             saved_ref = metadata.get("image_ref") or ""
