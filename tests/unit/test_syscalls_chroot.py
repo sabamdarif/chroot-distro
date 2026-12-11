@@ -956,11 +956,25 @@ def test_termux_keyring_requires_a_matching_rootfs_key(monkeypatch, parent, ring
         assert changes == [(8, 32, -2), (1, None), (8, 32, 42), (9, 32, -2)]
 
 
-@pytest.mark.parametrize("enabled,found", [(False, False), (True, True), (True, False)])
-def test_denied_android_policy_keyring_opt_in(monkeypatch, enabled, found):
-    monkeypatch.setenv("CD_ANDROID_FSCRYPT_KEYRING", "1" if enabled else "0")
+@pytest.mark.parametrize("override,found", [("0", False), ("1", True), ("1", False), (None, True), (None, False)])
+def test_denied_android_policy_keyring(monkeypatch, override, found):
+    if override is None:
+        monkeypatch.delenv("CD_ANDROID_FSCRYPT_KEYRING", raising=False)
+    else:
+        monkeypatch.setenv("CD_ANDROID_FSCRYPT_KEYRING", override)
+
+    def ioctl(fd, request, arg):
+        if request == chroot._FS_IOC_GET_ENCRYPTION_POLICY:
+            raise PermissionError(errno.EACCES, "policy denied")
+        assert override is None
+        if request == chroot._FS_IOC_GETFLAGS:
+            arg[:] = (0x800).to_bytes(4, sys.byteorder)
+            return 0
+        assert (request, arg) == (chroot._FS_IOC_GET_ENCRYPTION_KEY_STATUS, 0)
+        raise OSError(errno.ENOTTY, "legacy filesystem")
+
     monkeypatch.setattr(chroot, "IS_TERMUX", True)
-    monkeypatch.setattr(chroot.fcntl, "ioctl", Mock(side_effect=PermissionError(errno.EACCES, "policy denied")))
+    monkeypatch.setattr(chroot.fcntl, "ioctl", ioctl)
     monkeypatch.setattr(ctypes, "sizeof", lambda scalar: 8)
     searches = []
     changes = []
@@ -983,7 +997,7 @@ def test_denied_android_policy_keyring_opt_in(monkeypatch, enabled, found):
 
     monkeypatch.setattr(chroot, "syscall_libc", lambda: Mock(syscall=syscall))
     with patch("chroot_distro.arch.get_device_cpu_arch", return_value="aarch64"):
-        if enabled and not found:
+        if override == "1" and not found:
             with pytest.raises(OSError, match="neither fscrypt nor e4crypt") as error:
                 chroot._join_session_keyring()
             assert error.value.errno == errno.ENOKEY
@@ -991,7 +1005,27 @@ def test_denied_android_policy_keyring_opt_in(monkeypatch, enabled, found):
         else:
             chroot._join_session_keyring()
             assert changes == ([(8, 31, -2), (1, None), (8, 31, 42), (9, 31, -2)] if found else [(1, None)])
-    assert searches == ([b"fscrypt", b"e4crypt"] * 2 if enabled else [])
+    assert searches == ([] if override == "0" else [b"fscrypt", b"e4crypt"] * 2)
+
+
+@pytest.mark.parametrize("flags, status_errno", [(0, None), (None, None), (0x800, errno.EFAULT), (0x800, errno.EACCES)])
+def test_denied_android_policy_skips_unconfirmed_legacy_storage(monkeypatch, flags, status_errno):
+    monkeypatch.delenv("CD_ANDROID_FSCRYPT_KEYRING", raising=False)
+
+    def ioctl(fd, request, arg):
+        if request == chroot._FS_IOC_GET_ENCRYPTION_POLICY:
+            raise PermissionError(errno.EACCES, "policy denied")
+        if request == chroot._FS_IOC_GETFLAGS:
+            if flags is None:
+                raise PermissionError(errno.EACCES, "flags denied")
+            arg[:] = flags.to_bytes(4, sys.byteorder)
+            return 0
+        assert (request, arg) == (chroot._FS_IOC_GET_ENCRYPTION_KEY_STATUS, 0)
+        assert status_errno is not None
+        raise OSError(status_errno, "key status")
+
+    monkeypatch.setattr(chroot.fcntl, "ioctl", ioctl)
+    assert chroot._legacy_fscrypt_descriptor() is None
 
 
 @pytest.mark.parametrize("failure", [None, "process link", "join", "session link", "unlink"])

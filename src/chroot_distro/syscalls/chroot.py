@@ -25,8 +25,8 @@ holder be forked the same way.
 kernels search both the process's session and its UID's user-session keyring
 for v1 fscrypt keys. When the filesystem itself has no active key, look for
 the matching key in Android's filesystem keyring under either session.
-If Android denies the policy query, the caller can opt in to selecting
-the filesystem keyring by name alone.
+If Android denies the policy query, use the named ring when the rootfs is
+encrypted and the filesystem lacks the fscrypt key status ioctl.
 Linking that ring lets Android remove the key while the guest is running.
 
 The guest waits at a startup gate when login or run needs to publish a session.
@@ -166,6 +166,8 @@ KEY_SPEC_SESSION_KEYRING = -3
 
 _FS_IOC_GET_ENCRYPTION_POLICY = 0x400C6615
 _FS_IOC_GET_ENCRYPTION_KEY_STATUS = 0xC080661A
+_FS_IOC_GETFLAGS = 0x80006601 | (struct.calcsize("l") << 16)
+_FS_ENCRYPT_FL = 0x800
 _FSCRYPT_POLICY_V1 = 0
 _FSCRYPT_KEY_SPEC_TYPE_DESCRIPTOR = 1
 _FSCRYPT_KEY_STATUS_PRESENT = 2
@@ -189,6 +191,19 @@ def _set_no_new_privs() -> None:
     check_syscall(libc_prctl(PR_SET_NO_NEW_PRIVS, 1), "prctl(PR_SET_NO_NEW_PRIVS)")
 
 
+def _needs_legacy_fscrypt_keyring(fd: int) -> bool:
+    """Check the encrypted inode flag and probe filesystem key support on the same fd."""
+    flags = bytearray(4)
+    fcntl.ioctl(fd, _FS_IOC_GETFLAGS, flags)
+    if not (int.from_bytes(flags, sys.byteorder) & _FS_ENCRYPT_FL):
+        return False
+    try:
+        fcntl.ioctl(fd, _FS_IOC_GET_ENCRYPTION_KEY_STATUS, 0)
+    except OSError as exc:
+        return exc.errno == errno.ENOTTY
+    return False
+
+
 def _legacy_fscrypt_descriptor() -> bytes | None:
     """Return a v1 descriptor, empty bytes for name-only lookup, or None to skip."""
     policy = bytearray(12)
@@ -198,9 +213,10 @@ def _legacy_fscrypt_descriptor() -> bytes | None:
             try:
                 fcntl.ioctl(fd, _FS_IOC_GET_ENCRYPTION_POLICY, policy)
             except PermissionError:
-                if os.environ.get("CD_ANDROID_FSCRYPT_KEYRING") == "1":
+                override = os.environ.get("CD_ANDROID_FSCRYPT_KEYRING")
+                if override == "1" or (override is None and _needs_legacy_fscrypt_keyring(fd)):
                     return b""
-                raise
+                return None
             if policy[0] != _FSCRYPT_POLICY_V1:
                 return None
             descriptor = policy[4:]
@@ -292,7 +308,7 @@ def _join_session_keyring() -> None:
         if keyring is not None:
             _transfer_legacy_fscrypt_keyring(keyctl, keyring)
             return
-        if descriptor == b"":
+        if descriptor == b"" and os.environ.get("CD_ANDROID_FSCRYPT_KEYRING") == "1":
             raise OSError(
                 errno.ENOKEY, "Android denied the fscrypt policy query and neither fscrypt nor e4crypt is accessible"
             )
