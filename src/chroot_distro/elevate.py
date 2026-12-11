@@ -117,7 +117,7 @@ def _module_entry_point() -> ModuleSpec | None:
 def _forwarded_env(*, termux: bool = False) -> dict[str, str]:
     names: tuple[str, ...] = (*_FORWARDED_ENV_VARS, *_FORWARDED_DISPLAY_VARS, *ANDROID_HOST_ENV_VARS)
     if termux:
-        names += ("TERMUX_APP__APP_VERSION_NAME", "TERMUX_VERSION")
+        names += ("TERMUX_APP__APP_VERSION_NAME", "TERMUX_VERSION", "CD_ANDROID_FSCRYPT_KEYRING")
     values = {name: os.environ[name] for name in names if name in os.environ}
     if termux:
         values.update(

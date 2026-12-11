@@ -866,6 +866,8 @@ def test_termux_keyring_uses_32bit_python_abi(monkeypatch, kernel_arch, keyctl_n
         (None, 0, -errno.EACCES, b"00ff010203040506"),
         (errno.ENODATA, 0, None, None),
         (errno.ENOTTY, 0, None, None),
+        (errno.EACCES, 0, None, b""),
+        (errno.EPERM, 0, None, b""),
         (None, 2, None, None),
     ],
 )
@@ -889,6 +891,7 @@ def test_legacy_fscrypt_descriptor(monkeypatch, policy_errno, version, key_statu
         return 0
 
     with monkeypatch.context() as m:
+        m.setenv("CD_ANDROID_FSCRYPT_KEYRING", "1")
         open_root = Mock(return_value=99)
         close_root = Mock()
         m.setattr(chroot.os, "open", open_root)
@@ -909,6 +912,7 @@ def test_legacy_fscrypt_descriptor(monkeypatch, policy_errno, version, key_statu
     ],
 )
 def test_termux_keyring_requires_a_matching_rootfs_key(monkeypatch, parent, ring_name, prefix):
+    monkeypatch.setenv("CD_ANDROID_FSCRYPT_KEYRING", "1")
     descriptor = bytes.fromhex("0123456789abcdef")
     rings = {
         (-3, b"keyring", b"fscrypt"): 31,
@@ -950,6 +954,44 @@ def test_termux_keyring_requires_a_matching_rootfs_key(monkeypatch, parent, ring
         assert changes == [(1, None)]
     else:
         assert changes == [(8, 32, -2), (1, None), (8, 32, 42), (9, 32, -2)]
+
+
+@pytest.mark.parametrize("enabled,found", [(False, False), (True, True), (True, False)])
+def test_denied_android_policy_keyring_opt_in(monkeypatch, enabled, found):
+    monkeypatch.setenv("CD_ANDROID_FSCRYPT_KEYRING", "1" if enabled else "0")
+    monkeypatch.setattr(chroot, "IS_TERMUX", True)
+    monkeypatch.setattr(chroot.fcntl, "ioctl", Mock(side_effect=PermissionError(errno.EACCES, "policy denied")))
+    monkeypatch.setattr(ctypes, "sizeof", lambda scalar: 8)
+    searches = []
+    changes = []
+
+    def syscall(nr, *args):
+        if nr.value == 218:
+            kind, name, callout, dest = args
+            assert kind == b"keyring" and callout is None and dest == 0
+            searches.append(name)
+            return 31 if found and name == b"e4crypt" else -1
+        assert nr.value == 219
+        values = tuple(arg.value for arg in args)
+        if values[0] == 10:
+            _, parent, kind, name, dest = values
+            assert (parent, kind, dest) == (-3, b"keyring", 0)
+            searches.append(name)
+            return -1
+        changes.append(values)
+        return 42 if values == (1, None) else 0
+
+    monkeypatch.setattr(chroot, "syscall_libc", lambda: Mock(syscall=syscall))
+    with patch("chroot_distro.arch.get_device_cpu_arch", return_value="aarch64"):
+        if enabled and not found:
+            with pytest.raises(OSError, match="neither fscrypt nor e4crypt") as error:
+                chroot._join_session_keyring()
+            assert error.value.errno == errno.ENOKEY
+            assert not changes
+        else:
+            chroot._join_session_keyring()
+            assert changes == ([(8, 31, -2), (1, None), (8, 31, 42), (9, 31, -2)] if found else [(1, None)])
+    assert searches == ([b"fscrypt", b"e4crypt"] * 2 if enabled else [])
 
 
 @pytest.mark.parametrize("failure", [None, "process link", "join", "session link", "unlink"])

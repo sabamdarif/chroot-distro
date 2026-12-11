@@ -171,12 +171,11 @@ chroot-distro login ubuntu --bind "$PWD:/work:ro" --work-dir /work
   conflict with mounts already in use.
 - **Guest commands on Termux.** Programs use paths inside the container
   independently of the host's `termux-exec` preload.
-- **Legacy Android file-based encryption.** On a rootfs with a v1 fscrypt
-  policy, the kernel may already hold the key on the filesystem. Otherwise,
-  Chroot-Distro searches the keyrings available to the launcher for Android's
-  filesystem keyring. If it contains the rootfs key, the guest gets a link to
-  that ring. It can also hold keys for other Android storage. Android controls
-  when those keys are available.
+- **Legacy Android file-based encryption.** If a v1 rootfs needs a key from
+  Android's filesystem keyring, the guest gets a link to the matching ring.
+  If Android denies the policy query, set `CD_ANDROID_FSCRYPT_KEYRING=1` to
+  allow lookup by name alone. Use this with a trusted guest. The ring can hold
+  keys for other Android storage. Android controls when they are available.
 
 ### run
 
@@ -656,6 +655,7 @@ Session records and device-wide locks use `/run/chroot-distro` on Linux or
 | `CD_USE_ISOLATION`                | Set to `1` to use `--isolated` behavior, also for build `RUN`. Overrides `CD_USE_NS`.                                        |
 | `CD_NO_NEW_PRIVS`                 | Set to `1` to prevent extra permissions for container commands, also for build `RUN`. Stops if the kernel refuses.           |
 | `CD_NO_SECCOMP`                   | Set to `1` to disable the container's system-call filter. If the kernel refuses the filter, the command warns and continues. |
+| `CD_ANDROID_FSCRYPT_KEYRING`       | Set to `1` to allow the [legacy Android keyring fallback](#login) when the rootfs policy query is denied.                    |
 | `CD_FORCE_NO_COLORS`              | Turn off colored output.                                                                                                     |
 | `CD_JSON`                         | Set to `1` for [JSON output](#json-output).                                                                                  |
 | `TERMUX__PREFIX`                  | Use a different Termux installation folder.                                                                                  |

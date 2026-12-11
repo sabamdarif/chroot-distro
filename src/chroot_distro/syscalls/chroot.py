@@ -25,6 +25,8 @@ holder be forked the same way.
 kernels search both the process's session and its UID's user-session keyring
 for v1 fscrypt keys. When the filesystem itself has no active key, look for
 the matching key in Android's filesystem keyring under either session.
+If Android denies the policy query, the caller can opt in to selecting
+the filesystem keyring by name alone.
 Linking that ring lets Android remove the key while the guest is running.
 
 The guest waits at a startup gate when login or run needs to publish a session.
@@ -188,12 +190,17 @@ def _set_no_new_privs() -> None:
 
 
 def _legacy_fscrypt_descriptor() -> bytes | None:
-    """Return the v1 descriptor unless the filesystem already holds its key."""
+    """Return a v1 descriptor, empty bytes for name-only lookup, or None to skip."""
     policy = bytearray(12)
     try:
         fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
-            fcntl.ioctl(fd, _FS_IOC_GET_ENCRYPTION_POLICY, policy)
+            try:
+                fcntl.ioctl(fd, _FS_IOC_GET_ENCRYPTION_POLICY, policy)
+            except PermissionError:
+                if os.environ.get("CD_ANDROID_FSCRYPT_KEYRING") == "1":
+                    return b""
+                raise
             if policy[0] != _FSCRYPT_POLICY_V1:
                 return None
             descriptor = policy[4:]
@@ -230,6 +237,8 @@ def _find_legacy_fscrypt_keyring(
             keyring = syscall_libc().syscall(ctypes.c_long(request_key_nr), b"keyring", name, None, 0)
         if keyring < 0:
             continue
+        if descriptor == b"":
+            return keyring
         for prefix in (b"ext4:", b"f2fs:", b"fscrypt:"):
             key = keyctl(
                 KEYCTL_SEARCH,
@@ -283,6 +292,10 @@ def _join_session_keyring() -> None:
         if keyring is not None:
             _transfer_legacy_fscrypt_keyring(keyctl, keyring)
             return
+        if descriptor == b"":
+            raise OSError(
+                errno.ENOKEY, "Android denied the fscrypt policy query and neither fscrypt nor e4crypt is accessible"
+            )
 
     try:
         result = keyctl(KEYCTL_JOIN_SESSION_KEYRING, ctypes.c_char_p(None))
