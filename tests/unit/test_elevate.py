@@ -127,7 +127,12 @@ def test_android_host_vars_survive_elevation():
         "BOOTCLASSPATH": "/apex/com.android.art/javalib/core-oj.jar",
         "ANDROID_ART_ROOT": "/apex/com.android.art",
     }
-    termux = {"TERMUX_APP__APP_VERSION_NAME": "0.119", "TERMUX_VERSION": "0.119", "CD_USER": "guest"}
+    termux = {
+        "TERMUX_APP__APP_VERSION_NAME": "0.119",
+        "TERMUX_VERSION": "0.119",
+        "CD_USER": "guest",
+        "CD_ANDROID_FSCRYPT_KEYRING": "1",
+    }
     with (
         patch.dict("os.environ", {**android, **termux, "XDG_DATA_HOME": "/ignored"}, clear=True),
         patch("chroot_distro.elevate.TERMUX_APP_PACKAGE", "com.example"),
