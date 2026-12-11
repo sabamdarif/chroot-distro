@@ -23,7 +23,9 @@ from typing import Any
 
 from chroot_distro import dirfd
 from chroot_distro.helpers.owner import resolve_owner
+from chroot_distro.helpers.shifted_rootfs import transfer_attributes
 from chroot_distro.message import crit_error, log_error, log_info, quote_path, warn
+from chroot_distro.ownership import OwnerMap, transfer_owner
 from chroot_distro.paths import (
     PinnedPath,
     container_locks_for_spec_pair,
@@ -49,12 +51,17 @@ class _Ctx:
         verbose: bool,
         use_checksum: bool,
         owner: tuple[int, int] | None = None,
+        source_map: OwnerMap | None = None,
+        destination_map: OwnerMap | None = None,
     ) -> None:
         self.src_root = src_root
         self.dest_spec = dest_spec
         self.verbose = verbose
         self.use_checksum = use_checksum
-        self.owner = owner
+        self.owner = destination_map.to_host(*owner) if owner is not None and destination_map is not None else owner
+        self.source_map = source_map
+        self.destination_map = destination_map
+        self.attributes = transfer_attributes(source_map, destination_map)
         self.total = 1
         self.done = 0
         self.src_rels: set[str] = set()
@@ -62,6 +69,9 @@ class _Ctx:
         self.failures = 0
         self.destination_root: os.stat_result | None = None
         self.source_root: os.stat_result | None = None
+
+    def owner_for(self, info: os.stat_result) -> tuple[int, int] | None:
+        return self.owner if self.owner is not None else transfer_owner(info, self.source_map, self.destination_map)
 
     def saw(self, rel: str) -> None:
         """Record a source entry, keeping the progress total in step.
@@ -158,7 +168,7 @@ def _needs_update(
     return int(src_st.st_mtime) != int(dst_st.st_mtime)
 
 
-def _sync_dir(dst_fd: int, name: str) -> bool:
+def _sync_dir(dst_fd: int, name: str, mapping: OwnerMap | None = None) -> bool:
     """Create a directory while preserving any conflicting entry."""
     try:
         dst_st = dirfd.lstat_at(dst_fd, name)
@@ -174,6 +184,12 @@ def _sync_dir(dst_fd: int, name: str) -> bool:
     except PermissionError:
         dirfd.make_writable(dst_fd)
         os.mkdir(name, 0o700, dir_fd=dst_fd)
+    if mapping is not None:
+        fd = dirfd.opendir_at(dst_fd, name)
+        try:
+            os.fchown(fd, mapping.uid, mapping.gid)
+        finally:
+            os.close(fd)
     return True
 
 
@@ -184,6 +200,7 @@ def _sync_symlink(
     dst_name: str,
     src_st: os.stat_result | None = None,
     owner: tuple[int, int] | None = None,
+    default_uid: int | None = None,
 ) -> bool:
     """Replace a link when its target or metadata differs."""
     if src_st is None:
@@ -192,7 +209,8 @@ def _sync_symlink(
     try:
         dst_st = dirfd.lstat_at(dst_fd, dst_name)
     except FileNotFoundError:
-        pass
+        if owner is not None and owner[0] == -1 and default_uid is not None:
+            owner = default_uid, owner[1]
     else:
         if stat.S_ISDIR(dst_st.st_mode):
             raise OSError(errno.EISDIR, "cannot replace directory with a symlink", dst_name)
@@ -294,7 +312,7 @@ def _file_outcome(
 ) -> int:
     if _needs_update(src_fd, src_name, src_st, dst_fd, dst_name, ctx.use_checksum):
         return _META_REWRITE
-    return _refresh_file_metadata(src_st, dst_fd, dst_name, ctx.owner)
+    return _refresh_file_metadata(src_st, dst_fd, dst_name, ctx.owner_for(src_st))
 
 
 def _sync_file(
@@ -315,11 +333,15 @@ def _sync_file(
         if dst_st is not None and stat.S_ISDIR(dst_st.st_mode):
             raise OSError(errno.EISDIR, "cannot replace directory with a file", dst_name)
 
-        owner = ctx.owner
-        if owner is not None and owner[0] == -1 and dst_st is not None:
-            owner = (dst_st.st_uid, owner[1])
+        owner = ctx.owner_for(dirfd.lstat_at(src_fd, src_name))
+        if owner is not None and owner[0] == -1:
+            if dst_st is not None:
+                owner = (dst_st.st_uid, owner[1])
+            elif ctx.destination_map is not None:
+                owner = (ctx.destination_map.uid, owner[1])
         dirfd.copy_file_at(
-            src_fd, src_name, dst_fd, dst_name, replace=True, replace_other=True, owner=owner, retry_permissions=True, strict=True
+            src_fd, src_name, dst_fd, dst_name, replace=True, replace_other=True, owner=owner, retry_permissions=True,
+            strict=True, attributes=ctx.attributes,
         )
     except OSError as exc:
         warn(f"cannot sync '{ctx.src_shown(rel)}' to '{where}': {quote_path(str(exc))}")
@@ -417,7 +439,7 @@ def _mirror_entries(src_fd: int, dst_fd: int, rel: str, ctx: _Ctx) -> list[str]:
             try:
                 if ctx.aliases_destination(src_st, child):
                     continue
-                created = _sync_dir(dst_fd, name)
+                created = _sync_dir(dst_fd, name, ctx.destination_map)
             except OSError as exc:
                 warn(f"cannot create directory '{ctx.shown(child)}': {quote_path(str(exc))}")
                 ctx.note_failure(child)
@@ -428,7 +450,10 @@ def _mirror_entries(src_fd: int, dst_fd: int, rel: str, ctx: _Ctx) -> list[str]:
         elif stat.S_ISLNK(mode):
             op = "Modified" if dirfd.exists_at(dst_fd, name) else "New"
             try:
-                changed = _sync_symlink(src_fd, name, dst_fd, name, src_st, ctx.owner)
+                changed = _sync_symlink(
+                    src_fd, name, dst_fd, name, src_st, ctx.owner_for(src_st),
+                    default_uid=ctx.destination_map.uid if ctx.destination_map is not None else None,
+                )
             except OSError as exc:
                 warn(f"cannot copy symlink '{ctx.src_shown(child)}': {quote_path(str(exc))}")
                 ctx.note_failure(child)
@@ -471,7 +496,7 @@ def _mirror_at(src_fd: int, dst_fd: int, rel: str, ctx: _Ctx) -> None:
                     levels.pop()
                     if owned:
                         try:
-                            dirfd.copy_metadata(sfd, dfd, owner=ctx.owner, strict=True)
+                            dirfd.copy_metadata(sfd, dfd, owner=ctx.owner_for(os.fstat(sfd)), strict=True, attributes=ctx.attributes)
                         except OSError as exc:
                             warn(f"cannot update '{ctx.shown(cur)}' ({quote_path(str(exc))}).")
                             ctx.note_failure(cur)
@@ -694,7 +719,7 @@ def _do_sync(src: str, dest: str, verbose: bool, use_checksum: bool, delete: boo
         log_info("Synchronizing files...")
         log_info(f"Source: '{quote_path(src_path)}'")
         log_info(f"Destination: '{quote_path(dest_path)}'")
-        ctx = _Ctx(src_path, dest, verbose, use_checksum, owner)
+        ctx = _Ctx(src_path, dest, verbose, use_checksum, owner, src_pin.owner_map, dest_pin.owner_map)
         try:
             if src_is_dir:
                 _sync_directory(src_pin, dest_pin, ctx, delete)
@@ -746,7 +771,7 @@ def _sync_directory(src_pin: PinnedPath, dest_pin: PinnedPath, ctx: _Ctx, delete
             _mirror_at(src_fd, dst_fd, "", ctx)
             clear_bar()
 
-            dirfd.copy_metadata(src_fd, dst_fd, owner=ctx.owner, strict=True)
+            dirfd.copy_metadata(src_fd, dst_fd, owner=ctx.owner_for(ctx.source_root), strict=True, attributes=ctx.attributes)
             if delete:
                 _prune(dst_fd, ctx)
         finally:

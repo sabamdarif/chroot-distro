@@ -8,6 +8,8 @@ is why it returns a `HolderPids` pair: the *holder* is the grandchild whose
 namespaces are joined or killed, the *launcher* is this process's own child and
 therefore the one to wait for. The launcher stops outbound mount propagation
 before the holder can attach an idmapped root or signal readiness.
+With shifted on-disk ownership, the holder sets up mounts first, adopts the
+mapped host IDs and then creates its user namespace.
 
 A holder exists because namespaces die with their last member. Given a *rootfs* it
 chroots itself, which closes the `chroot /proc/1/root` escape a namespace whose PID
@@ -193,6 +195,8 @@ def create_holder_process(
     idmap_tree_fd: int = -1,
     control_fd: int = -1,
     on_ready: typing.Callable[[int], None] | None = None,
+    shifted_ids: tuple[int, int] | None = None,
+    prepare_shifted: typing.Callable[[str], None] | None = None,
 ) -> HolderPids:
     """Start a parked holder and acknowledge only after verifying its host PID.
 
@@ -206,7 +210,10 @@ def create_holder_process(
             parent.close()
             try:
                 os.setsid()
-                _launch_holder(child, flags, rootfs, idmap_tree_fd, control_fd)
+                if shifted_ids is None:
+                    _launch_holder(child, flags, rootfs, idmap_tree_fd, control_fd)
+                else:
+                    _launch_holder(child, flags, rootfs, idmap_tree_fd, control_fd, shifted_ids, prepare_shifted)
             except BaseException:
                 log.debug("namespace launcher failed", exc_info=True)
             os._exit(1)
@@ -224,20 +231,19 @@ def create_holder_process(
                         raise HolderIdmapError(f"could not idmap the rootfs clone: {exc}") from exc
                 os.write(parent.fileno(), b"M")
                 status = _read_startup(parent.fileno(), 1, deadline)
+            if status == b"S":
+                mapped_pid = _read_holder_pid(parent.fileno(), deadline)
+                _write_id_mappings(mapped_pid, id_map)
+                os.write(parent.fileno(), b"M")
+                status = _read_startup(parent.fileno(), 1, deadline)
             if status == b"P":
                 raise MountError("Could not stop propagation from the new mount namespace")
             if status == b"I":
                 raise HolderIdmapError("could not attach the idmapped rootfs in the mount namespace")
             if status != b"H":
                 raise RuntimeError("namespace holder exited before readiness")
-            payload = b""
-            while len(payload) < _PID_WIDTH:
-                chunk = _read_startup(parent.fileno(), _PID_WIDTH - len(payload), deadline)
-                if not chunk:
-                    raise RuntimeError("namespace holder did not send a complete PID")
-                payload += chunk
-            holder = int(payload) if payload.isdigit() else 0
-            if holder <= 1 or (holder != launcher and not flags & CLONE_NEWPID):
+            holder = _read_holder_pid(parent.fileno(), deadline)
+            if holder != launcher and not flags & CLONE_NEWPID:
                 raise RuntimeError("namespace holder sent an invalid PID")
             if on_ready is not None:
                 on_ready(holder)
@@ -255,6 +261,18 @@ def create_holder_process(
     return HolderPids(holder, launcher)
 
 
+def _read_holder_pid(fd: int, deadline: float) -> int:
+    payload = b""
+    while len(payload) < _PID_WIDTH:
+        chunk = _read_startup(fd, _PID_WIDTH - len(payload), deadline)
+        if not chunk:
+            raise RuntimeError("namespace holder did not send a complete PID")
+        payload += chunk
+    if not payload.isdigit() or int(payload) <= 1:
+        raise RuntimeError("namespace holder sent an invalid PID")
+    return int(payload)
+
+
 def _read_startup(fd: int, size: int, deadline: float) -> bytes:
     poll = select.poll()
     poll.register(fd, select.POLLIN)
@@ -264,9 +282,15 @@ def _read_startup(fd: int, size: int, deadline: float) -> bytes:
 
 
 def _launch_holder(
-    link: socket.socket, flags: int, rootfs: str | None, idmap_tree_fd: int, control_fd: int
+    link: socket.socket, flags: int, rootfs: str | None, idmap_tree_fd: int, control_fd: int,
+    shifted_ids: tuple[int, int] | None = None,
+    prepare_shifted: typing.Callable[[str], None] | None = None,
 ) -> None:
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    if shifted_ids is not None:
+        if rootfs is None or not flags & CLONE_NEWUSER or idmap_tree_fd >= 0:
+            raise ValueError("invalid shifted namespace request")
+        flags &= ~CLONE_NEWUSER
     try:
         py_unshare(flags)
     except OSError:
@@ -307,6 +331,10 @@ def _launch_holder(
             os.close(idmap_tree_fd)
 
     if not flags & CLONE_NEWPID:
+        if shifted_ids is not None:
+            assert rootfs is not None
+            _prepare_mapped_root(rootfs, shifted_ids, link.fileno(), link.fileno(), b"U", prepare_shifted)
+            rootfs = os.curdir
         _run_holder(link.fileno(), rootfs, control_fd=control_fd, acknowledgement=link)
         return
 
@@ -319,10 +347,14 @@ def _launch_holder(
         stack.callback(os.close, parent_w)
         holder = os.fork()
         if holder == 0:
-            link.close()
             os.close(ready_r)
             os.close(parent_w)
             try:
+                if shifted_ids is not None:
+                    assert rootfs is not None
+                    _prepare_mapped_root(rootfs, shifted_ids, ready_w, link.fileno(), b"S", prepare_shifted)
+                    rootfs = os.curdir
+                link.close()
                 check_syscall(libc_prctl(_PR_SET_PDEATHSIG, signal.SIGKILL), "prctl(PR_SET_PDEATHSIG)")
                 try:
                     os.read(parent_r, 1)
@@ -336,7 +368,11 @@ def _launch_holder(
         os.close(ready_w)
         os.close(parent_r)
         try:
-            if os.read(ready_r, 1) != b"K":
+            status = os.read(ready_r, 1)
+            if status == b"S" and shifted_ids is not None:
+                os.write(link.fileno(), b"S" + f"{holder:010d}".encode("ascii"))
+                status = os.read(ready_r, 1)
+            if status != b"K":
                 return
             os.write(link.fileno(), b"H" + f"{holder:010d}".encode("ascii"))
             if os.read(link.fileno(), 1) == b"A":
@@ -352,6 +388,38 @@ def _launch_holder(
                 os.kill(holder, signal.SIGKILL)
             _reap_child(holder)
             os._exit(1)
+
+
+def adopt_host_ids(uid: int, gid: int) -> None:
+    """Adopt the namespace owner's identity while still in the host user namespace."""
+    os.setgroups([])
+    os.setresgid(gid, gid, gid)
+    os.setresuid(uid, uid, uid)
+
+
+def require_mapped_root() -> None:
+    """Require the full mapped root identity before exposing a guest."""
+    if os.getresuid() != (0, 0, 0) or os.getresgid() != (0, 0, 0) or os.getgroups():
+        raise PermissionError("the subordinate IDs did not map to guest root")
+
+
+def _prepare_mapped_root(
+    rootfs: str, ids: tuple[int, int], notify: int, reply: int, message: bytes,
+    prepare: typing.Callable[[str], None] | None,
+) -> None:
+    root_fd = os.open(rootfs, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        if prepare is not None:
+            prepare(rootfs)
+        os.fchdir(root_fd)
+    finally:
+        os.close(root_fd)
+    adopt_host_ids(*ids)
+    py_unshare(CLONE_NEWUSER)
+    os.write(notify, message)
+    if os.read(reply, 1) != b"M":
+        raise PermissionError("the parent did not install the subordinate ID mappings")
+    require_mapped_root()
 
 
 def _cancel_launcher(pid: int) -> None:

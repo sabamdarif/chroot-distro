@@ -41,6 +41,7 @@ from chroot_distro.message import (
     stdout_output,
 )
 from chroot_distro.names import require_valid_name
+from chroot_distro.ownership import read_owner_map
 from chroot_distro.paths import container_incomplete_marker, container_manifest, container_rootfs, open_container_dir
 from chroot_distro.progress import (
     REDRAW_THRESHOLD_BYTES,
@@ -236,7 +237,7 @@ def _run_backup(
 
             tar_write.write_tree(
                 tf, rootfs_fd, f"{name}/rootfs", on_read=on_read, on_entry=on_entry,
-                output=output, check_mount=check_mount,
+                output=output, check_mount=check_mount, owner_map=read_owner_map(rootfs_fd),
             )
             mount_manager.refuse_rootfs_mounts(rootfs_fd)
             current = open_container_dir(name)

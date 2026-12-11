@@ -55,6 +55,7 @@ from chroot_distro.exceptions import (
 from chroot_distro.locking import ContainerLock
 from chroot_distro.message import escape_controls, quote_path, warn
 from chroot_distro.names import is_valid_name, require_valid_name
+from chroot_distro.ownership import DEFAULT_ROOTFS, OwnerMap, read_owner_map, rootfs_leaf
 
 
 def container_dir(name: str) -> str:
@@ -129,9 +130,16 @@ def open_container_log(name: str, *, state_fd: int | None = None) -> int:
         os.close(parent_fd)
 
 
-def container_rootfs(name: str) -> str:
+def container_rootfs(name: str, *, dir_fd: int | None = None) -> str:
     """Return the absolute path to a container's rootfs directory."""
-    return os.path.join(container_dir(name), "rootfs")
+    with contextlib.ExitStack() as stack:
+        if dir_fd is None:
+            try:
+                dir_fd = open_container_dir(name)
+            except (FileNotFoundError, NotADirectoryError):
+                return os.path.join(container_dir(name), DEFAULT_ROOTFS)
+            stack.callback(os.close, dir_fd)
+        return os.path.join(container_dir(name), rootfs_leaf(dir_fd))
 
 
 def container_manifest(name: str) -> str:
@@ -414,7 +422,7 @@ def open_container_rootfs(name: str, *, create: bool = False, same_mount: bool =
     """Pin a rootfs, optionally requiring the container directory's mount."""
     fd = open_container_dir(name, create=create)
     try:
-        return dirfd.descend_at(fd, (os.path.basename(container_rootfs(name)),), create=create, same_mount=same_mount)
+        return dirfd.descend_at(fd, (rootfs_leaf(fd),), create=create, same_mount=same_mount)
     finally:
         os.close(fd)
 
@@ -438,7 +446,7 @@ def _unusable_storage(name: str, exc: OSError) -> ChrootDistroError:
     """The error for a container directory that must not be followed."""
     return ChrootDistroError(
         f"the storage of container '{name}' is not usable: "
-        f"'{quote_path(container_rootfs(name))}' is not a directory this program created "
+        f"'{quote_path(container_dir(name))}' has an unusable root filesystem "
         f"({exc.strerror}). Refusing to follow it; remove or move that entry and try again."
     )
 
@@ -464,7 +472,7 @@ def container_is_installed(name: str) -> bool:
 def _container_state_at(fd: int, name: str) -> str:
     if _incomplete_at(fd, name):
         return "incomplete"
-    rootfs_fd = dirfd.opendir_at(fd, os.path.basename(container_rootfs(name)))
+    rootfs_fd = dirfd.opendir_at(fd, rootfs_leaf(fd))
     os.close(rootfs_fd)
     return "installed"
 
@@ -619,12 +627,13 @@ class PinnedPath:
     dirfd.reopen() turns such a pin into a readable fd when one is needed.
     """
 
-    __slots__ = ("dir_fd", "leaf", "path")
+    __slots__ = ("dir_fd", "leaf", "owner_map", "path")
 
-    def __init__(self, path: str, dir_fd: int, leaf: str = "") -> None:
+    def __init__(self, path: str, dir_fd: int, leaf: str = "", owner_map: OwnerMap | None = None) -> None:
         self.path = path
         self.dir_fd = dir_fd
         self.leaf = leaf
+        self.owner_map = owner_map
 
     def __str__(self) -> str:
         return self.path
@@ -690,7 +699,7 @@ def _is_link_at(fd: int, part: str) -> bool:
         return False
 
 
-def _descend(fd: int, part: str, create: bool) -> int:
+def _descend(fd: int, part: str, create: bool, owner_map: OwnerMap | None = None) -> int:
     """Open *part* under *fd*, close *fd*, and return the new fd.
 
     With create=True a missing component is made on the way down. The mkdir is
@@ -711,7 +720,12 @@ def _descend(fd: int, part: str, create: bool) -> int:
         if not create:
             raise
         with contextlib.suppress(FileExistsError):
-            os.mkdir(part, 0o777, dir_fd=fd)
+            if owner_map is None:
+                os.mkdir(part, 0o777, dir_fd=fd)
+            else:
+                from chroot_distro.syscalls.capabilities import mkdir_as
+
+                mkdir_as(fd, part, 0o777, owner_map.uid, owner_map.gid)
         nxt = os.open(part, _O_DIR | os.O_NOFOLLOW, dir_fd=fd)
     except OSError as exc:
         if dirfd.is_refusal(exc) and _is_link_at(fd, part):
@@ -752,6 +766,7 @@ def pin_path(spec: str, resolved: str, *, inside: bool = False, create: bool = F
     """
     name = container_from_spec(spec)
     fd = None
+    owner_map = None
     try:
         try:
             if name is None:
@@ -766,8 +781,9 @@ def pin_path(spec: str, resolved: str, *, inside: bool = False, create: bool = F
                 parts = [] if rel == os.curdir else rel.split(os.sep)
                 leaf = "" if inside else (parts.pop() if parts else "")
                 fd = open_container_rootfs(name)
+                owner_map = read_owner_map(fd)
                 for part in parts:
-                    fd = _descend(fd, part, create)
+                    fd = _descend(fd, part, create, owner_map)
         except OSError as exc:
             if fd is not None:
                 os.close(fd)
@@ -779,7 +795,7 @@ def pin_path(spec: str, resolved: str, *, inside: bool = False, create: bool = F
             if isinstance(exc, FileNotFoundError):
                 raise _MissingPinPathError(f"cannot open '{quote_path(spec)}' ({exc.strerror}).") from None
             raise ChrootDistroError(f"cannot open '{spec}': {exc.strerror}.") from None
-        yield PinnedPath(resolved, fd, leaf)
+        yield PinnedPath(resolved, fd, leaf, owner_map)
     finally:
         if fd is not None:
             with contextlib.suppress(OSError):

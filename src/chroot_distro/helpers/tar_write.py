@@ -20,6 +20,7 @@ else:
     from backports.zstd import tarfile
 
 from chroot_distro import dirfd
+from chroot_distro.ownership import OwnerMap
 from chroot_distro.syscalls.mount import fd_path
 
 
@@ -53,6 +54,7 @@ def add_entry(
     on_read: Callable[[int], None],
     output: os.stat_result | None,
     linkname: str = "",
+    owner_map: OwnerMap | None = None,
 ) -> bool:
     """Add a pinned directory, symlink, regular file or hardlink."""
     if output is not None and os.path.samestat(st, output):
@@ -60,8 +62,7 @@ def add_entry(
 
     info = tarfile.TarInfo(arcname)
     info.mode = stat.S_IMODE(st.st_mode)
-    info.uid = st.st_uid
-    info.gid = st.st_gid
+    info.uid, info.gid = owner_map.to_guest(st.st_uid, st.st_gid) if owner_map else (st.st_uid, st.st_gid)
     info.mtime = st.st_mtime
     if stat.S_ISDIR(st.st_mode):
         info.type = tarfile.DIRTYPE
@@ -100,6 +101,7 @@ def write_tree(
     output: os.stat_result | None,
     on_entry: Callable[[str], None] | None = None,
     check_mount: Callable[[int], None] | None = None,
+    owner_map: OwnerMap | None = None,
 ) -> None:
     """Write a tree without following guest symlinks or reopening guest paths."""
     root_st = os.fstat(root_fd)
@@ -117,7 +119,7 @@ def write_tree(
                 pending = dirfd.listdir_at(parent)
                 pending.reverse()
                 frame[4] = pending
-                add_entry(tf, parent, parent_st, arcname, on_read=on_read, output=output)
+                add_entry(tf, parent, parent_st, arcname, on_read=on_read, output=output, owner_map=owner_map)
                 if on_entry is not None:
                     on_entry(arcname)
             if not pending:
@@ -151,7 +153,7 @@ def write_tree(
                     _check_version(original, st, arcname)
                     if linkname == arcname:
                         linkname = ""
-                if add_entry(tf, fd, st, arcname, on_read=on_read, output=output, linkname=linkname):
+                if add_entry(tf, fd, st, arcname, on_read=on_read, output=output, linkname=linkname, owner_map=owner_map):
                     _check_version(st, dirfd.lstat_at(parent, name), arcname)
                     if on_entry is not None:
                         on_entry(arcname)

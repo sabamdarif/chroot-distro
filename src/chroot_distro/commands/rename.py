@@ -66,7 +66,6 @@ def command_rename(args) -> None:
     if orig == new:
         raise ChrootDistroError("Original and new names must differ.")
 
-    rootfs = container_rootfs(orig)
     first, second = sorted((orig, new))
     with (
         ContainerLock(first, exclusive=True, command="rename"),
@@ -78,6 +77,7 @@ def command_rename(args) -> None:
             pins.callback(os.close, containers)
             source = dirfd.opendir_at(containers, orig)
             pins.callback(os.close, source)
+            rootfs = container_rootfs(orig, dir_fd=source)
             rootfs_fd = dirfd.opendir_at(source, os.path.basename(rootfs))
             pins.callback(os.close, rootfs_fd)
         except FileNotFoundError:

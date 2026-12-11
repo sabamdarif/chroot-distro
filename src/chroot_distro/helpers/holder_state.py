@@ -135,6 +135,7 @@ class HolderRecord:
     namespaces: dict[int, tuple[int, int]]
     fifo: tuple[int, int]
     maximum: bool
+    shifted_ids: tuple[int, int] | None = None
 
     @property
     def flags(self) -> int:
@@ -176,9 +177,14 @@ def load(fd: int, name: str) -> HolderRecord | None:
     namespaces = {int(flag): _pair(identity) for flag, identity in state["namespaces"].items()}
     if CLONE_NEWNS not in namespaces or any(flag not in NS_FILE_MAP for flag in namespaces):
         raise ValueError("invalid holder namespaces")
+    shifted_ids = None if state.get("shifted_ids") is None else _pair(state["shifted_ids"])
+    if shifted_ids is not None:
+        from chroot_distro.ownership import OwnerMap
+
+        OwnerMap(*shifted_ids)
     return HolderRecord(
         pid, start, state["boot"], generation, _pair(state["root"]), _pair(state["target"]),
-        namespaces, _pair(state["fifo"]), maximum,
+        namespaces, _pair(state["fifo"]), maximum, shifted_ids,
     )
 
 

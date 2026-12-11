@@ -17,15 +17,12 @@ and bind mounts inside one, so it is gated on a real mount smoke test through a
 disposable holder and dropped when that fails, with `userns_mounts_ok` left behind
 so the user can be told why.
 
-Three tiers come out of that: A is the identity-mapped user namespace, B adds a
-subordinate uid range with an idmapped rootfs, C is no user namespace and a
-capability-bounding-set drop instead. Tier B is what an idmapped mount makes
-honest: the guest runs as subordinate host uids, the rootfs appears unchanged
-inside because the mount idmap is the guest's own userns, and a file the guest
-writes lands on disk as the same uid it sees (the idmap cancels the userns
-translation), so it is a containment upgrade, not a filesystem-integrity one.
-B applies to the chrooted sleeping holder only; A is kept where host binds
-must stay usable.
+The ordinary holder uses an identity user namespace where its mounts work.
+Maximum isolation can use subordinate IDs with an idmapped rootfs or with
+shifted ownership on disk. A holder for shifted storage has host-owned mount
+and PID namespaces. Trusted setup uses those namespaces before the holder
+creates its user namespace, and guest entry adopts the recorded IDs before
+joining that user namespace.
 
 Holder state in the guest-visible data directory is diagnostic. The protected
 host record owns one generation, and a shutdown FIFO lets callers stop it on
@@ -54,6 +51,7 @@ from chroot_distro.atomic import atomic_write
 from chroot_distro.constants import IS_TERMUX, PROGRAM_NAME
 from chroot_distro.exceptions import ChrootDistroError, MountError
 from chroot_distro.helpers import holder_state
+from chroot_distro.ownership import OwnerMap
 from chroot_distro.paths import open_container_data_dir
 from chroot_distro.syscalls._constants import (
     CLONE_NEWCGROUP,
@@ -145,28 +143,36 @@ def _root_subid_ranges(path: str) -> list[tuple[int, int]]:
     return sorted(ranges)
 
 
-def _subid_base() -> int | None:
+def _allocated_owners() -> OwnerMap | None:
     raw = os.environ.get("CD_SUBID_BASE", "").strip()
     if raw:
         if raw.isascii() and raw.isdecimal() and len(raw) <= 10:
             base = int(raw)
             if 0 < base <= _MAX_ID_END - _USERNS_MAP_SIZE:
-                return base
+                return OwnerMap(base, base)
         raise ChrootDistroError("CD_SUBID_BASE must start a positive range of 65536 Linux IDs.")
     if IS_TERMUX:
         return None
-    uids = iter(_root_subid_ranges("/etc/subuid"))
-    gids = iter(_root_subid_ranges("/etc/subgid"))
+    uid_ranges = _root_subid_ranges("/etc/subuid")
+    gid_ranges = _root_subid_ranges("/etc/subgid")
+    uids, gids = iter(uid_ranges), iter(gid_ranges)
     uid, gid = next(uids, None), next(gids, None)
     while uid is not None and gid is not None:
         base = max(uid[0], gid[0])
         if min(uid[1], gid[1]) - base >= _USERNS_MAP_SIZE:
-            return base
+            return OwnerMap(base, base)
         if uid[1] <= gid[1]:
             uid = next(uids, None)
         else:
             gid = next(gids, None)
+    if uid_ranges and gid_ranges:
+        return OwnerMap(uid_ranges[0][0], gid_ranges[0][0])
     return None
+
+
+def _subid_base() -> int | None:
+    mapping = _allocated_owners()
+    return mapping.uid if mapping is not None else None
 
 
 def _userns_map(base: int) -> tuple[str, str]:
@@ -176,8 +182,8 @@ def _userns_map(base: int) -> tuple[str, str]:
 
 def resolve_userns_map(tier: str) -> tuple[str, str]:
     """Map guest IDs onto a reserved host range, or use an identity map."""
-    base = _subid_base() if tier == ISOLATION_TIER_REMAP else None
-    return _userns_map(base or 0)
+    mapping = _allocated_owners() if tier == ISOLATION_TIER_REMAP else None
+    return mapping.proc_maps() if mapping is not None else _userns_map(0)
 
 
 def use_ns_env_enabled() -> bool:
@@ -311,7 +317,7 @@ class NamespaceProbeResult:
         return _userns_map(self.subid_base or 0) if self.isolation_tier == ISOLATION_TIER_REMAP else _userns_map(0)
 
 
-def probe_and_report_namespaces() -> NamespaceProbeResult:
+def probe_and_report_namespaces(*, shifted: bool = False) -> NamespaceProbeResult:
     """Probe all namespace types and build a structured report.
 
     Returns a :class:`NamespaceProbeResult` with a per-tier breakdown and
@@ -328,13 +334,13 @@ def probe_and_report_namespaces() -> NamespaceProbeResult:
     supported = _probe_ns_support(_ALL_PROBE_FLAGS)
 
     userns_mounts_ok = True
-    if supported & CLONE_NEWUSER:
+    if not shifted and supported & CLONE_NEWUSER:
         userns_mounts_ok = _userns_mounts_ok_cached()
         if not userns_mounts_ok:
             log.debug("user namespace present but mounts rejected inside it; dropping CLONE_NEWUSER")
             supported &= ~CLONE_NEWUSER
 
-    idmapped = bool(supported & CLONE_NEWUSER) and _idmapped_mounts_supported()
+    idmapped = not shifted and bool(supported & CLONE_NEWUSER) and _idmapped_mounts_supported()
 
     missing_mandatory = _MANDATORY_NS_FLAGS & ~supported
     missing_recommended = _RECOMMENDED_NS_FLAGS & ~supported
@@ -432,7 +438,7 @@ def _idmapped_mounts_supported() -> bool:
         return False
 
 
-def probe_unshare_flags() -> int:
+def probe_unshare_flags(*, shifted: bool = False) -> int:
     """Return a bitmask of supported namespace flags; mount NS is required.
 
     ``CLONE_NEWUSER`` is included only when the kernel both supports it and
@@ -441,7 +447,7 @@ def probe_unshare_flags() -> int:
     """
     supported = _probe_ns_support(_ALL_PROBE_FLAGS)
 
-    if (supported & CLONE_NEWUSER) and not _userns_mounts_ok_cached():
+    if not shifted and (supported & CLONE_NEWUSER) and not _userns_mounts_ok_cached():
         supported &= ~CLONE_NEWUSER
 
     if not (supported & CLONE_NEWNS):
@@ -548,14 +554,28 @@ class NamespaceHolder:
         finally:
             os.close(fd)
 
-    def enter(self, flags: int, *, regain_ids: bool = True) -> None:
+    @property
+    def shifted_ids(self) -> tuple[int, int] | None:
+        return self.record.shifted_ids if self.record is not None else None
+
+    def enter(self, flags: int, *, regain_ids: bool = True, guest_root: str | None = None) -> None:
         if not flags:
             return
         if self.record is None:
             enter_namespaces(self.pid, flags, regain_ids=regain_ids)
             return
+        saved = self.record
+        shifted_entry = None
+        if saved.shifted_ids is not None:
+            if guest_root is None:
+                flags &= ~CLONE_NEWUSER
+            else:
+                shifted_entry = (guest_root, saved.root, saved.shifted_ids)
         with self.process() as fd:
-            enter_namespaces(self.pid, flags, regain_ids=regain_ids, proc_fd=fd, namespace_ids=self.record.namespaces)
+            extras = {"shifted_entry": shifted_entry} if shifted_entry is not None else {}
+            enter_namespaces(
+                self.pid, flags, regain_ids=regain_ids, proc_fd=fd, namespace_ids=saved.namespaces, **extras,
+            )
 
     def _live_ns_flags(self) -> int:
         """Return ns_flags minus any namespace not openable right now."""
@@ -580,7 +600,8 @@ class NamespaceHolder:
         try:
             with self.process() as fd:
                 return call_in_namespaces(
-                    self.pid, self.record.flags, fn, prepare=prepare, proc_fd=fd, namespace_ids=self.record.namespaces
+                    self.pid, self.record.flags & ~CLONE_NEWUSER if self.shifted_ids else self.record.flags,
+                    fn, prepare=prepare, proc_fd=fd, namespace_ids=self.record.namespaces,
                 )
         except (FileNotFoundError, ProcessLookupError):
             return None
@@ -823,6 +844,8 @@ def _create_holder(
     authority_fd: int,
     name: str,
     target: tuple[int, int],
+    shift: OwnerMap | None = None,
+    prepare_shifted: Callable[[str], None] | None = None,
 ) -> NamespaceHolder:
     """Start and publish a new holder while the caller holds the transaction."""
     generation = uuid.uuid4().hex
@@ -852,9 +875,15 @@ def _create_holder(
                     }
                     if CLONE_NEWNS not in actual:
                         raise NamespaceError("Namespace holder did not enter a separate mount namespace.")
+                    shifted_ids = None
+                    if shift is not None:
+                        if CLONE_NEWUSER not in actual:
+                            raise NamespaceError("Shifted rootfs requires a separate user namespace.")
+                        _verify_owner_map(proc_fd, shift)
+                        shifted_ids = (shift.uid, shift.gid)
                     record = holder_state.HolderRecord(
                         pid, start, boot, generation, root_id, target, actual,
-                        holder_state.file_id(os.fstat(control_fd)), rootfs is not None,
+                        holder_state.file_id(os.fstat(control_fd)), rootfs is not None, shifted_ids,
                     )
                 finally:
                     os.close(proc_fd)
@@ -866,14 +895,24 @@ def _create_holder(
                 holder_state.publish(authority_fd, name, record)
 
             tree_fd = -1
-            if id_map is None and flags & CLONE_NEWUSER:
-                base = _subid_base() if rootfs is not None else None
-                if rootfs is not None and base is not None:
+            if shift is not None:
+                if not flags & CLONE_NEWUSER:
+                    raise NamespaceError("Shifted rootfs requires a usable user namespace.")
+                id_map = shift.proc_maps()
+            elif id_map is None and flags & CLONE_NEWUSER:
+                mapping = _allocated_owners() if rootfs is not None else None
+                if rootfs is not None and mapping is not None:
                     tree_fd = _open_rootfs_clone(rootfs)
-                id_map = _userns_map(base if base is not None and tree_fd >= 0 else 0)
+                id_map = mapping.proc_maps() if mapping is not None and tree_fd >= 0 else _userns_map(0)
 
             try:
-                pids = _spawn_holder(flags, rootfs, id_map, tree_fd, control_fd, on_ready=register)
+                if shift is None:
+                    pids = _spawn_holder(flags, rootfs, id_map, tree_fd, control_fd, on_ready=register)
+                else:
+                    pids = _spawn_holder(
+                        flags, rootfs, id_map, tree_fd, control_fd, on_ready=register,
+                        shift=shift, prepare_shifted=prepare_shifted,
+                    )
             except HolderIdmapError as exc:
                 log.warning("Idmapped rootfs unavailable (%s). Retrying with the identity user map.", exc)
                 pids = _spawn_holder(
@@ -907,6 +946,51 @@ def _open_rootfs_clone(rootfs: str) -> int:
         return -1
 
 
+def _verify_owner_map(proc_fd: int, mapping: OwnerMap) -> None:
+    for name, expected in zip(("uid_map", "gid_map"), mapping.proc_maps(), strict=True):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=proc_fd)
+        with os.fdopen(fd) as stream:
+            if stream.read(4096).split() != expected.split():
+                raise NamespaceError("The namespace holder did not receive the requested ID map.")
+
+
+def probe_rootfs_remap(
+    rootfs: str, mapping: OwnerMap, *, shifted: bool, prepare: Callable[[str], None] | None = None,
+) -> bool:
+    """Try the real mount and mapping in a disposable holder."""
+    try:
+        flags = probe_unshare_flags(shifted=shifted)
+        if not flags & CLONE_NEWUSER:
+            return False
+        with contextlib.ExitStack() as stack:
+            control, stop_fd = os.pipe()
+            stack.callback(os.close, control)
+            stack.callback(os.close, stop_fd)
+            tree_fd = -1 if shifted else _open_rootfs_clone(rootfs)
+            if tree_fd < 0 and not shifted:
+                return False
+
+            def verify(pid: int) -> None:
+                fd = holder_state.open_process(pid)
+                try:
+                    _verify_owner_map(fd, mapping)
+                finally:
+                    os.close(fd)
+
+            pids = _spawn_holder(
+                flags, rootfs, mapping.proc_maps(), tree_fd, control, on_ready=verify,
+                shift=mapping if shifted else None, prepare_shifted=prepare,
+            )
+            try:
+                os.write(stop_fd, b"Q")
+            finally:
+                _, status = os.waitpid(pids.launcher, 0)
+            return status == 0
+    except (OSError, NamespaceError, HolderIdmapError) as exc:
+        log.debug("Could not set up %s ID remapping: %s", "shifted" if shifted else "native", exc)
+        return False
+
+
 def _spawn_holder(
     flags: int,
     rootfs: str | None,
@@ -915,8 +999,15 @@ def _spawn_holder(
     control_fd: int,
     *,
     on_ready: Callable[[int], None],
+    shift: OwnerMap | None = None,
+    prepare_shifted: Callable[[str], None] | None = None,
 ) -> HolderPids:
     try:
+        if shift is not None:
+            return create_holder_process(
+                flags, rootfs=rootfs, id_map=id_map, control_fd=control_fd, on_ready=on_ready,
+                shifted_ids=(shift.uid, shift.gid), prepare_shifted=prepare_shifted,
+            )
         return create_holder_process(
             flags, rootfs=rootfs, id_map=id_map, idmap_tree_fd=tree_fd, control_fd=control_fd, on_ready=on_ready
         )
@@ -941,6 +1032,8 @@ def acquire_holder(
     *,
     state_fd: int | None = None,
     target_rootfs: str | None = None,
+    shift: OwnerMap | None = None,
+    prepare_shifted: Callable[[str], None] | None = None,
 ) -> NamespaceHolder:
     """Reuse or create a holder under the pinned directory's transaction."""
     target_rootfs = target_rootfs or rootfs or "/"
@@ -957,13 +1050,22 @@ def acquire_holder(
                 if record is None or record.maximum != (rootfs is not None):
                     raise ChrootDistroError(f"Container '{container_name}' has a different isolation mode.")
                 _check_holder_rootfs(container_name, target_rootfs, record)
+                if record.shifted_ids != ((shift.uid, shift.gid) if shift is not None else None):
+                    raise NamespaceError("The running holder uses a different ownership map.")
                 return existing
             if record is not None:
                 _discard_record(authority_fd, name, record)
             _remove_holder_state(container_name, state_fd=fd)
+            target = holder_state.file_id(os.stat(target_rootfs))
+            if shift is not None:
+                return _create_holder(
+                    container_name, probe_unshare_flags(shifted=True), rootfs, id_map,
+                    state_fd=fd, authority_fd=authority_fd, name=name, target=target,
+                    shift=shift, prepare_shifted=prepare_shifted,
+                )
             return _create_holder(
                 container_name, probe_unshare_flags(), rootfs, id_map, state_fd=fd, authority_fd=authority_fd,
-                name=name, target=holder_state.file_id(os.stat(target_rootfs)),
+                name=name, target=target,
             )
     except OSError as exc:
         raise ChrootDistroError(f"Cannot create protected namespace holder state for '{container_name}': {exc}") from exc

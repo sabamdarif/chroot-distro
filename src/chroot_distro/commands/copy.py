@@ -18,8 +18,10 @@ from contextlib import ExitStack
 
 from chroot_distro import dirfd
 from chroot_distro.helpers.owner import resolve_owner
+from chroot_distro.helpers.shifted_rootfs import transfer_attributes
 from chroot_distro.helpers.transfer import discard_moved_source
 from chroot_distro.message import crit_error, log_error, log_info, quote_path, warn
+from chroot_distro.ownership import transfer_owner
 from chroot_distro.paths import (
     PinnedPath,
     container_locks_for_spec_pair,
@@ -104,17 +106,24 @@ def _copy_tree_pinned(
                 done[0] += 1
                 warn(f"cannot copy '{src_shown(rel)}': {quote_path(exc.strerror or str(exc))}.")
 
+            def owner_for(info: os.stat_result) -> tuple[int, int] | None:
+                return owner if owner is not None else transfer_owner(info, src_pin.owner_map, dest_pin.owner_map)
+
+            attributes = transfer_attributes(src_pin.owner_map, dest_pin.owner_map)
+
             dirfd.copy_tree_at(
                 src_fd,
                 dst_fd,
                 merge=merge,
                 owner=owner,
+                owner_for=owner_for if src_pin.owner_map != dest_pin.owner_map else None,
+                attributes=attributes,
                 inventory=inventory,
                 on_entry=on_entry,
                 on_skip=on_skip,
                 on_error=on_error,
             )
-            dirfd.copy_metadata(src_fd, dst_fd, src_st, owner=owner, strict=True)
+            dirfd.copy_metadata(src_fd, dst_fd, src_st, owner=owner_for(src_st), strict=True, attributes=attributes)
         finally:
             clear_bar()
             os.close(dst_fd)
@@ -147,7 +156,7 @@ def _move_across_devices(
 ) -> int:
     inventory: dict[str, os.stat_result] = {}
     with dirfd.scratch_dir_at(dest.dir_fd) as (_temporary, fd):
-        stage = PinnedPath(str(dest), fd, "transfer")
+        stage = PinnedPath(str(dest), fd, "transfer", dest.owner_map)
         try:
             if stat.S_ISDIR(source.st_mode):
                 failures, skipped = _copy_tree_pinned(src, stage, verbose, str(dest), owner=owner, inventory=inventory)
@@ -156,11 +165,14 @@ def _move_across_devices(
                     return failures + skipped
             elif stat.S_ISLNK(source.st_mode):
                 inventory[""] = dirfd.copy_symlink_at(
-                    src.dir_fd, src.leaf, fd, stage.leaf, source, owner=owner, stable=True
+                    src.dir_fd, src.leaf, fd, stage.leaf, source,
+                    owner=owner if owner is not None else transfer_owner(source, src.owner_map, dest.owner_map), stable=True,
                 )
             else:
                 inventory[""] = dirfd.copy_file_at(
-                    src.dir_fd, src.leaf, fd, stage.leaf, owner=owner, stable=True, strict=True
+                    src.dir_fd, src.leaf, fd, stage.leaf,
+                    owner=owner if owner is not None else transfer_owner(source, src.owner_map, dest.owner_map),
+                    stable=True, strict=True, attributes=transfer_attributes(src.owner_map, dest.owner_map),
                 )
             if dirfd.source_version(inventory[""]) != dirfd.source_version(source):
                 raise OSError(errno.ESTALE, "source changed during cross-device move", src.leaf)
@@ -187,6 +199,8 @@ def _move_pinned(
         source = os.fstat(pin)
         if not (stat.S_ISREG(source.st_mode) or stat.S_ISDIR(source.st_mode) or stat.S_ISLNK(source.st_mode)):
             raise OSError(errno.EINVAL, "source is not a regular file, directory or symlink", src_pin.leaf)
+        if src_pin.owner_map != dest_pin.owner_map:
+            return _move_across_devices(src_pin, dest_pin, source, verbose, owner)
         try:
             os.rename(src_pin.leaf, dest_pin.leaf, src_dir_fd=src_pin.dir_fd, dst_dir_fd=dest_pin.dir_fd)
         except OSError as exc:
@@ -234,6 +248,10 @@ def _do_copy(src: str, dest: str, verbose: bool, move_mode: bool, recursive: boo
             refuse_src_dest_overlap(src, src_path, dest, dest_path, deref_leaf=not move_mode)
             dest_pin = pins.enter_context(pin_path(dest, dest_path, create=True))
             refuse_pinned_overlap(src_pin, dest_pin)
+            if owner is not None and dest_pin.owner_map is not None:
+                owner = dest_pin.owner_map.to_host(*owner)
+                if owner[0] == -1 and (not move_mode or src_pin.owner_map != dest_pin.owner_map):
+                    owner = (dest_pin.owner_map.uid, owner[1])
 
             log_info(f"Source: '{quote_path(src_path)}'")
             log_info(f"Destination: '{quote_path(dest_path)}'")
@@ -250,7 +268,9 @@ def _do_copy(src: str, dest: str, verbose: bool, move_mode: bool, recursive: boo
                 if verbose:
                     log_info(f"Copying: '{quote_path(src_path)}' -> '{quote_path(dest_path)}'")
                 dirfd.copy_file_at(
-                    src_pin.dir_fd, src_pin.leaf, dest_pin.dir_fd, dest_pin.leaf, replace=True, owner=owner, strict=True
+                    src_pin.dir_fd, src_pin.leaf, dest_pin.dir_fd, dest_pin.leaf, replace=True,
+                    owner=owner if owner is not None else transfer_owner(src_pin.stat(), src_pin.owner_map, dest_pin.owner_map),
+                    strict=True, attributes=transfer_attributes(src_pin.owner_map, dest_pin.owner_map),
                 )
     except KeyboardInterrupt:
         clear_bar()

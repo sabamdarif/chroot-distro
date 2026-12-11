@@ -216,6 +216,7 @@ def _host_target(rootfs: str, target_abs: str, root_fd: int) -> str:
 def _prepare_target(
     root_fd: int, parts: list[str], *, directory: bool,
     created: list[tuple[tuple[str, ...], os.stat_result]],
+    owner: tuple[int, int] | None = None,
 ) -> None:
     fd = dirfd.reopen(root_fd)
     try:
@@ -228,7 +229,12 @@ def _prepare_target(
                     new_fd, info = dirfd.open_regular_at(fd, part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
                     os.close(new_fd)
                 else:
-                    os.mkdir(part, 0o755, dir_fd=fd)
+                    if owner is None:
+                        os.mkdir(part, 0o755, dir_fd=fd)
+                    else:
+                        from chroot_distro.syscalls.capabilities import mkdir_as
+
+                        mkdir_as(fd, part, 0o755, *owner)
                     info = dirfd.lstat_at(fd, part)
                 created.append((tuple(parts[: i + 1]), info))
             if not leaf_is_file:
@@ -543,12 +549,16 @@ def run_mount_session(
                     host_tgt = _host_target(rootfs, target_abs, root_fd)
                     _check_mount_overlaps(host_tgt, mounted)
                     parts = os.path.relpath(host_tgt, rootfs).split(os.sep)
-                    _prepare_target(root_fd, parts, directory=True, created=created)
+                    shifted = getattr(holder, "shifted_ids", None)
+                    _prepare_target(root_fd, parts, directory=True, created=created, owner=shifted)
+                    options = [f"mode={m.mode:o}"] if m.mode is not None else []
+                    if shifted is not None:
+                        options.extend((f"uid={shifted[0]}", f"gid={shifted[1]}"))
                     sm = SpecialMount(
                         fstype="tmpfs",
                         source="tmpfs",
                         target="/" + os.path.relpath(host_tgt, rootfs),
-                        options=f"mode={m.mode:o}" if m.mode is not None else "",
+                        options=",".join(options),
                         optional=False,
                     )
                     mount_manager.apply_special_mount(rootfs, sm, holder=holder)

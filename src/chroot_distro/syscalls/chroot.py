@@ -60,7 +60,7 @@ import sys
 import time
 import typing
 
-from chroot_distro.syscalls._constants import PR_SET_NO_NEW_PRIVS
+from chroot_distro.syscalls._constants import CAP_SETFCAP, PR_CAPBSET_DROP, PR_SET_NO_NEW_PRIVS
 from chroot_distro.syscalls._libc import check_syscall, get_libc, libc_prctl, syscall_libc
 from chroot_distro.syscalls.capabilities import clear_ambient_caps, drop_bounding_caps
 from chroot_distro.syscalls.launch_gate import LaunchGate, reap_cancelled_launch
@@ -228,6 +228,7 @@ def enter_chroot(
     no_new_privs: bool = False,
     regain_ids: bool = False,
     expected_root: tuple[int, int] | None = None,
+    shifted: bool = False,
 ) -> None:
     """Chroot into *rootfs* and take on the target identity, without exec'ing.
 
@@ -258,6 +259,9 @@ def enter_chroot(
         from chroot_distro.syscalls.nsenter import _regain_mapped_root
 
         _regain_mapped_root()
+
+    if shifted:
+        check_syscall(libc_prctl(PR_CAPBSET_DROP, CAP_SETFCAP), "prctl(PR_CAPBSET_DROP)")
 
     _join_session_keyring()
 

@@ -63,6 +63,7 @@ import sys
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
+from functools import partial
 
 import chroot_distro.helpers.mount_manager as mount_manager
 import chroot_distro.helpers.namespace as namespace
@@ -125,6 +126,7 @@ from chroot_distro.helpers.nvidia import (
 )
 from chroot_distro.helpers.rootfs import ensure_hosts_entry, write_resolv_conf
 from chroot_distro.helpers.session_registry import SessionHandle, register_session, storage_identity
+from chroot_distro.helpers.shifted_rootfs import recover_rootfs, switch_rootfs
 from chroot_distro.helpers.tar_extract import safe_resolve_parts_at
 from chroot_distro.helpers.x11 import (
     provision_guest_xauthority,
@@ -137,11 +139,13 @@ from chroot_distro.helpers.xauthority import XauthEntry, local_display_number
 from chroot_distro.locking import ContainerLock
 from chroot_distro.message import StdoutError, crit_error, log_info, quote_path, warn
 from chroot_distro.names import require_valid_name
+from chroot_distro.ownership import OwnerMap, read_owner_map
 from chroot_distro.paths import (
     container_dir,
     container_is_installed,
     container_log_path,
     container_rootfs,
+    open_container_dir,
     open_container_log,
     open_container_rootfs,
 )
@@ -176,6 +180,11 @@ class _PreparedLogin:
     user: str
     isolated: bool
     minimal: bool
+    shifted: bool = False
+
+
+class ShiftedStartupError(ChrootDistroError):
+    """An isolated startup failed before running anything in a shifted tree."""
 
 
 def _exit_teardown(container_name: str, rootfs: str, handle: SessionHandle) -> None:
@@ -207,14 +216,87 @@ def command_login(args) -> None:
     container_name = args.container_name
     require_valid_name(container_name)
 
-    try:
+    from_run = getattr(args, "_run_manifest", None) is not None
+
+    def start() -> None:
         with ContainerLock(container_name, exclusive=False, command="login"):
             _command_login_inner(container_name, args)
+
+    try:
+        if not from_run:
+            prepare_container_ownership(container_name, args)
+        try:
+            start()
+        except ShiftedStartupError as exc:
+            if from_run:
+                raise
+            warn(f"Could not start with shifted IDs: {exc}. Retrying with ordinary file ownership.")
+            args._disable_shifted_storage = True
+            prepare_container_ownership(container_name, args)
+            start()
     except PtyOutputError as exc:
         stream = sys.__stdout__
         if exc.errno == errno.EPIPE or (exc.errno == errno.EBADF and stream is None):
             raise StdoutError(stream) from exc
         raise ChrootDistroError(f"could not forward guest output to stdout: {exc}") from exc
+
+
+def prepare_container_ownership(container_name: str, args) -> None:
+    """Change the selected rootfs generation before taking the session's shared lock."""
+    isolated = resolve_isolated(args)
+    if getattr(args, "get_chroot_cmd", False) or (isolated and getattr(args, "minimal", False)):
+        return
+    try:
+        root_fd = open_container_rootfs(container_name)
+    except FileNotFoundError:
+        return
+    try:
+        current = read_owner_map(root_fd)
+    finally:
+        os.close(root_fd)
+    if not isolated and current is None:
+        return
+    lock = ContainerLock(container_name, exclusive=True, command="prepare ownership")
+    if not lock.acquire():
+        return
+    try:
+        with session.lock(container_name) as state_fd, contextlib.ExitStack() as pins:
+            if not container_is_installed(container_name):
+                return
+            mounts = session.load_mount_state(container_name, state_fd)
+            if (mounts is not None and mounts.pending) or session.has_active_session(container_name):
+                return
+            directory = open_container_dir(container_name)
+            pins.callback(os.close, directory)
+            rootfs = container_rootfs(container_name, dir_fd=directory)
+            holder = namespace.get_live_holder(container_name, state_fd=state_fd, target_rootfs=rootfs)
+            if session.get_active_chroot_pids(container_name, holder=holder):
+                return
+            if mounts is not None or holder is not None:
+                session_stop.mark_pending(container_name, state_fd, mounts)
+                session_stop.finish_mount_cleanup(container_name, rootfs, state_fd, holder)
+            recover_rootfs(directory)
+            root_fd = open_container_rootfs(container_name)
+            pins.callback(os.close, root_fd)
+            current = read_owner_map(root_fd)
+            remap = isolated and not getattr(args, "_disable_shifted_storage", False)
+            selected = isolation.choose_ownership(rootfs, current) if remap else None
+            if selected == current:
+                return
+            if selected is not None:
+                try:
+                    switch_rootfs(directory, selected, validate=lambda path: isolation.validate_shifted_rootfs(path, selected))
+                except (OSError, MountError, NamespaceError) as exc:
+                    warn(f"Could not shift rootfs ownership: {exc}. Continuing with the remaining isolation.")
+                else:
+                    return
+            if current is not None:
+                try:
+                    switch_rootfs(directory, None)
+                except (OSError, MountError) as exc:
+                    raise ChrootDistroError(f"Cannot recover ordinary file ownership for '{container_name}': {exc}") from exc
+    finally:
+        lock.release()
 
 
 def _detect_dist_type(rootfs: str) -> str:
@@ -660,7 +742,13 @@ def _create_missing_guest_directory(
     if not parts:
         return
 
-    parent_fd = dirfd.descend_at(root_fd, parts[:-1], create=home, mkdir_mode=0o755, same_mount=True)
+    shift = read_owner_map(root_fd)
+    if shift is not None:
+        uid, gid = shift.to_host(uid, gid)
+    parent_fd = dirfd.descend_at(
+        root_fd, parts[:-1], create=home, mkdir_mode=0o755, same_mount=True,
+        mkdir_owner=(shift.uid, shift.gid) if shift is not None else None,
+    )
     try:
         if dirfd.exists_at(parent_fd, parts[-1]):
             return
@@ -742,7 +830,9 @@ def _rollback_start(
         raise
 
 
-def _prepare_login(container_name: str, args, state_fd: int, manifest, image_config, image_env) -> _PreparedLogin:
+def _prepare_login(
+    container_name: str, args, state_fd: int, manifest, image_config, image_env, *, shift: OwnerMap | None = None,
+) -> _PreparedLogin:
     isolated = resolve_isolated(args)
     minimal = getattr(args, "minimal", False)
     if minimal and isolated:
@@ -750,6 +840,8 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
     skip_extra_mounts = isolated
     use_ns_requested = namespace.should_use_namespaces(isolated)
     max_isolation = isolated and not getattr(args, "_disable_max_isolation", False)
+    if shift is not None and not max_isolation:
+        raise ChrootDistroError("Stop the current session before opening the shifted rootfs without isolation.")
 
     rootfs = container_rootfs(container_name)
     mount_state = session.load_mount_state(container_name, state_fd)
@@ -904,7 +996,7 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
                 )
             except OSError as exc:
                 warn(f"cannot align user for shared home: {quote_path(str(exc))}")
-        elif not minimal:
+        elif not minimal and shift is None:
             user = _align_login_account(container_name, user_spec, user, state_fd=state_fd)
 
         login_uid = user["uid"]
@@ -1001,8 +1093,10 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
     # has_userns decides the capability drop further down.
     has_userns = False
     if use_namespaces:
-        probe_result = isolation.probe_isolation()
+        probe_result = isolation.probe_isolation(shifted=True) if shift is not None else isolation.probe_isolation()
         if probe_result.missing_mandatory:
+            if shift is not None:
+                raise NamespaceError("Cannot safely enter the shifted rootfs without a mount namespace.")
             if max_isolation:
                 warn(
                     "Mount namespace (CLONE_NEWNS) is not supported on this "
@@ -1107,16 +1201,25 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
     try:
         if mount_state is None:
             if use_namespaces:
-                holder = namespace.acquire_holder(
-                    container_name, rootfs=rootfs if max_isolation else None, state_fd=state_fd, target_rootfs=rootfs
-                )
+                if shift is None:
+                    holder = namespace.acquire_holder(
+                        container_name, rootfs=rootfs if max_isolation else None, state_fd=state_fd, target_rootfs=rootfs,
+                    )
+                else:
+                    holder = namespace.acquire_holder(
+                        container_name, rootfs=rootfs, state_fd=state_fd, shift=shift,
+                        prepare_shifted=partial(isolation.prepare_shifted_mounts, mapping=shift),
+                    )
                 isolation.finalize_holder(holder, container_name, hostname=hostname_arg, state_fd=state_fd)
                 has_userns = bool(holder.ns_flags & CLONE_NEWUSER)
             else:
                 namespace.write_isolation_mode(container_name, namespace.ISOLATION_MODE_HOST, state_fd=state_fd)
             with _open_setup_rootfs(container_name) as root_fd:
                 if root_fd is not None:
-                    write_resolv_conf(rootfs, root_fd=root_fd, same_mount=True)
+                    if shift is None:
+                        write_resolv_conf(rootfs, root_fd=root_fd, same_mount=True)
+                    else:
+                        write_resolv_conf(rootfs, root_fd=root_fd, same_mount=True, owner=(shift.uid, shift.gid))
             _prepare_guest_directories(container_name, image_volumes, chroot_config.uid or 0, chroot_config.gid or 0)
 
             non_dev_binds, dev_binds = isolation.split_dev_binds(resolved_binds, rootfs)
@@ -1139,7 +1242,7 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
                         )
 
             try:
-                host_dev = isolation.apply_special_mounts(
+                host_dev = False if shift is not None else isolation.apply_special_mounts(
                     rootfs, holder, max_isolation=isolated, minimal=minimal, use_userns=has_userns
                 )
             except (OSError, RuntimeError) as exc:
@@ -1246,6 +1349,8 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
     except BaseException as exc:
         _rollback_start(container_name, rootfs, state_fd, holder, mount_state, added)
         if mount_state is None and isinstance(exc, NamespaceError):
+            if shift is not None:
+                raise
             if _can_fall_back_to_old_isolated(max_isolation, args):
                 raise _MaxIsolationFallback(str(exc)) from exc
             crit_error(str(exc))
@@ -1258,6 +1363,7 @@ def _prepare_login(container_name: str, args, state_fd: int, manifest, image_con
     )
     return _PreparedLogin(
         chroot_config, child_env, holder, has_userns, committed, mount_state, added, login_user, isolated, minimal,
+        shift is not None,
     )
 
 
@@ -1279,7 +1385,14 @@ def _command_login_inner_once(container_name: str, args) -> None:
         startup.callback(os.close, root_fd)
         root_info = os.fstat(root_fd)
         expected_root = (root_info.st_dev, root_info.st_ino)
-        prepared = _prepare_login(container_name, args, state_fd, manifest, image_config, image_env)
+        shift = read_owner_map(root_fd)
+        if shift is None:
+            prepared = _prepare_login(container_name, args, state_fd, manifest, image_config, image_env)
+        else:
+            try:
+                prepared = _prepare_login(container_name, args, state_fd, manifest, image_config, image_env, shift=shift)
+            except (NamespaceError, _MaxIsolationFallback) as exc:
+                raise ShiftedStartupError(str(exc)) from exc
         config, holder = prepared.config, prepared.holder
         handle: SessionHandle | None = None
         waiting = False
@@ -1332,9 +1445,11 @@ def _command_login_inner_once(container_name: str, args) -> None:
                     expected_root=expected_root,
                 ).returncode
             else:
+                shifted = prepared.shifted
+
                 def enter() -> None:
                     enter_chroot(
-                        config.rootfs,
+                        os.curdir if shifted else config.rootfs,
                         uid=config.uid,
                         gid=config.gid,
                         groups=config.groups,
@@ -1342,9 +1457,16 @@ def _command_login_inner_once(container_name: str, args) -> None:
                         fallback_workdir=config.fallback_workdir,
                         drop_caps=not prepared.has_userns,
                         no_new_privs=no_new_privs,
-                        regain_ids=prepared.has_userns,
+                        regain_ids=prepared.has_userns and not shifted,
                         expected_root=expected_root,
+                        shifted=shifted,
                     )
+
+                def join_guest(flags: int) -> None:
+                    if shifted:
+                        holder.enter(flags, regain_ids=False, guest_root=config.rootfs)
+                    else:
+                        holder.enter(flags, regain_ids=False)
 
                 exit_code = enter_and_run_with_pty(
                     holder.pid,
@@ -1352,7 +1474,7 @@ def _command_login_inner_once(container_name: str, args) -> None:
                     config.command,
                     env=prepared.env,
                     setup=enter,
-                    join=lambda flags: holder.enter(flags, regain_ids=False),
+                    join=join_guest,
                     on_ready=publish,
                 )
         except BaseException as exc:
@@ -1391,14 +1513,18 @@ def _run_detached(
     from chroot_distro.syscalls._constants import CLONE_NEWPID
 
     config, holder = prepared.config, prepared.holder
+    shifted = prepared.shifted
 
     def join_holder() -> None:
         assert holder is not None
-        holder.enter(ns_flags, regain_ids=False)
+        if shifted:
+            holder.enter(ns_flags, regain_ids=False, guest_root=config.rootfs)
+        else:
+            holder.enter(ns_flags, regain_ids=False)
 
     def become_guest() -> None:
         enter_chroot(
-            config.rootfs,
+            os.curdir if shifted else config.rootfs,
             uid=config.uid,
             gid=config.gid,
             groups=config.groups,
@@ -1406,8 +1532,9 @@ def _run_detached(
             fallback_workdir=config.fallback_workdir,
             drop_caps=not prepared.has_userns,
             no_new_privs=no_new_privs,
-            regain_ids=prepared.has_userns,
+            regain_ids=prepared.has_userns and not shifted,
             expected_root=expected_root,
+            shifted=shifted,
         )
 
     try:

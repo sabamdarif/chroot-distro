@@ -21,12 +21,12 @@ and as whom.
 import sys
 import typing
 
-from chroot_distro.commands.login import command_login
+from chroot_distro.commands.login import ShiftedStartupError, command_login, prepare_container_ownership
 from chroot_distro.commands.login.env import read_runtime_manifest, valid_exec_string
 from chroot_distro.commands.login.env import resolve_override as _resolve_override
 from chroot_distro.exceptions import ChrootDistroError
 from chroot_distro.locking import ContainerLock
-from chroot_distro.message import crit_error
+from chroot_distro.message import crit_error, warn
 from chroot_distro.names import require_valid_name
 from chroot_distro.paths import container_is_installed
 
@@ -87,10 +87,20 @@ def _string_field(img_cfg: dict, key: str, container_name: str) -> str:
 
 def command_run(args) -> None:
     """Execute the container image's Entrypoint/Cmd inside chroot."""
+    try:
+        _command_run_once(args)
+    except ShiftedStartupError as exc:
+        warn(f"Could not start with shifted IDs: {exc}. Retrying with ordinary file ownership.")
+        args._disable_shifted_storage = True
+        _command_run_once(args)
+
+
+def _command_run_once(args) -> None:
     container_name = args.container_name
     run_args = getattr(args, "run_args", []) or []
 
     require_valid_name(container_name)
+    prepare_container_ownership(container_name, args)
 
     with ContainerLock(container_name, exclusive=False, command="run"):
         if not container_is_installed(container_name):

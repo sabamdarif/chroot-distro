@@ -16,6 +16,7 @@ from collections.abc import Callable
 
 from chroot_distro import dirfd
 from chroot_distro.helpers.mount_manager import _rootfs_mount
+from chroot_distro.ownership import OwnerMap, read_owner_map, rootfs_leaf
 from chroot_distro.syscalls.mount import MountInfo, fd_path, read_mountinfo
 
 Fingerprint = tuple[str, int, int, int] | tuple[str, str, int, int] | tuple[str, int, str, int, int, int]
@@ -57,6 +58,7 @@ def snapshot_tree(
     *,
     exclude: Callable[[str], bool] | None = None,
     check_entry: Callable[[int, str, os.stat_result], None] | None = None,
+    owner_map: OwnerMap | None = None,
 ) -> Snapshot:
     """Read content, permissions, ownership and link targets from one pinned tree."""
     state: Snapshot = {}
@@ -88,15 +90,16 @@ def snapshot_tree(
                     check_entry(pin, rel, st)
                 entry_version = dirfd.source_version(st)
                 mode = stat.S_IMODE(st.st_mode)
+                uid, gid = owner_map.to_guest(st.st_uid, st.st_gid) if owner_map else (st.st_uid, st.st_gid)
                 if stat.S_ISDIR(st.st_mode):
-                    state[rel] = ("dir", mode, st.st_uid, st.st_gid)
+                    state[rel] = ("dir", mode, uid, gid)
                     sub = dirfd.reopen(pin)
                     levels.push([sub, None, None, (rel + "/", entry_version), True])
                     continue
                 if stat.S_ISREG(st.st_mode):
-                    state[rel] = ("file", st.st_size, _file_hash(pin, st.st_size, rel), mode, st.st_uid, st.st_gid)
+                    state[rel] = ("file", st.st_size, _file_hash(pin, st.st_size, rel), mode, uid, gid)
                 elif stat.S_ISLNK(st.st_mode):
-                    state[rel] = ("symlink", os.readlink("", dir_fd=pin), st.st_uid, st.st_gid)
+                    state[rel] = ("symlink", os.readlink("", dir_fd=pin), uid, gid)
                 _check_version(pin, entry_version, rel)
             finally:
                 os.close(pin)
@@ -158,7 +161,10 @@ def _snapshot_live(directory: int, name: str) -> tuple[Snapshot, set[str]]:
                     raise OSError(errno.ESTALE, "entry path or mount changed during scan", rel)
                 _check_mount_events(watcher)
 
-            state = snapshot_tree(root_fd, exclude=lambda rel: excluded_path(rel, excluded), check_entry=check_entry)
+            state = snapshot_tree(
+                root_fd, exclude=lambda rel: excluded_path(rel, excluded), check_entry=check_entry,
+                owner_map=read_owner_map(root_fd),
+            )
             if root_mount is None:
                 _check_mount_events(watcher)
             current = read_mountinfo()
@@ -174,8 +180,9 @@ def _snapshot_live(directory: int, name: str) -> tuple[Snapshot, set[str]]:
             os.close(root_fd)
 
 
-def snapshot_live(directory: int, name: str) -> tuple[Snapshot, set[str]]:
+def snapshot_live(directory: int, name: str | None = None) -> tuple[Snapshot, set[str]]:
     """Compare the host-visible tree, retrying once when a change interrupts the scan."""
+    name = name if name is not None else rootfs_leaf(directory)
     try:
         return _snapshot_live(directory, name)
     except OSError as exc:

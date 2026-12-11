@@ -107,6 +107,7 @@ def check_ns_accessible(pid: int, nstype: int) -> bool:
 def enter_namespaces(
     target_pid: int, namespaces: int, *, regain_ids: bool = True, proc_fd: int | None = None,
     namespace_ids: dict[int, tuple[int, int]] | None = None,
+    shifted_entry: tuple[str, tuple[int, int], tuple[int, int]] | None = None,
 ) -> None:
     """Enter one or more namespaces of *target_pid*.
 
@@ -175,8 +176,27 @@ def enter_namespaces(
                 )
 
         if CLONE_NEWUSER in requested:
+            if shifted_entry is not None:
+                from chroot_distro.syscalls.unshare import adopt_host_ids
+
+                rootfs, expected, ids = shifted_entry
+                if len(entered) != len(requested) - 1:
+                    raise PermissionError("could not join the host-owned guest namespaces")
+                root_fd = os.open(rootfs, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+                try:
+                    info = os.fstat(root_fd)
+                    if (info.st_dev, info.st_ino) != expected:
+                        raise ProcessLookupError("shifted rootfs changed during entry")
+                    os.fchdir(root_fd)
+                finally:
+                    os.close(root_fd)
+                adopt_host_ids(*ids)
             py_setns(fds[CLONE_NEWUSER], CLONE_NEWUSER)
             entered.add(CLONE_NEWUSER)
+            if shifted_entry is not None:
+                from chroot_distro.syscalls.unshare import require_mapped_root
+
+                require_mapped_root()
 
         for nstype in requested:
             if nstype in entered:
@@ -189,7 +209,7 @@ def enter_namespaces(
                 target_pid,
             )
 
-        if CLONE_NEWUSER in entered and regain_ids:
+        if CLONE_NEWUSER in entered and regain_ids and shifted_entry is None:
             _regain_mapped_root()
     finally:
         for fd in fds.values():

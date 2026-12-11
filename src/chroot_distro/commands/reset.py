@@ -23,9 +23,11 @@ from chroot_distro.arch import get_device_cpu_arch, normalize_arch
 from chroot_distro.commands.install import _run_install
 from chroot_distro.helpers import session_stop
 from chroot_distro.helpers.docker import InvalidReferenceError, parse_reference
+from chroot_distro.helpers.shifted_rootfs import switch_rootfs
 from chroot_distro.locking import ContainerLock
 from chroot_distro.message import crit_error, escape_controls
 from chroot_distro.names import require_valid_name
+from chroot_distro.ownership import read_owner_map
 from chroot_distro.paths import (
     container_incomplete_marker,
     container_rootfs,
@@ -40,8 +42,8 @@ def command_reset(args) -> None:
 
     require_valid_name(container_name)
 
-    rootfs_dir = container_rootfs(container_name)
     with ContainerLock(container_name, exclusive=True, command="reset"), contextlib.ExitStack() as pins:
+        rootfs_dir = container_rootfs(container_name)
         try:
             container_fd = open_container_dir(container_name)
             pins.callback(os.close, container_fd)
@@ -92,6 +94,9 @@ def command_reset(args) -> None:
                     raise OSError("rootfs changed during mount cleanup")
                 mount_manager.refuse_rootfs_mounts(checked_fd)
                 rootfs_fd = checked_fd
+                if read_owner_map(checked_fd) is not None:
+                    rootfs_fd = dirfd.opendir_at(container_fd, switch_rootfs(container_fd, None))
+                    pins.callback(os.close, rootfs_fd)
         except Exception as exc:
             crit_error(f"Failed mount safety check: {escape_controls(str(exc))}")
             sys.exit(1)

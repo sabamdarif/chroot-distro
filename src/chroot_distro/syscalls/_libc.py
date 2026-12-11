@@ -137,6 +137,49 @@ def rename_noreplace_at(src_fd: int, src: str, dst_fd: int, dst: str) -> None:
     check_syscall(result, "renameat2")
 
 
+def get_xattr(fd: int, name: str, *, leaf: str | None = None) -> bytes:
+    """Read an extended attribute from an open file on Linux or Android."""
+    encoded = os.fsencode(name)
+    buffer = ctypes.create_string_buffer(65536)
+    libc = get_libc()
+    if leaf is None:
+        result = libc.fgetxattr(fd, encoded, buffer, ctypes.c_size_t(len(buffer)))
+    else:
+        path = os.fsencode(f"/proc/self/fd/{fd}/{leaf}")
+        result = libc.lgetxattr(path, encoded, buffer, ctypes.c_size_t(len(buffer)))
+    check_syscall(result, "fgetxattr")
+    return buffer.raw[:result]
+
+
+def list_xattrs(fd: int, *, leaf: str | None = None) -> list[str]:
+    """List the extended attributes of an open file."""
+    buffer = ctypes.create_string_buffer(65536)
+    libc = get_libc()
+    if leaf is None:
+        result = libc.flistxattr(fd, buffer, ctypes.c_size_t(len(buffer)))
+    else:
+        path = os.fsencode(f"/proc/self/fd/{fd}/{leaf}")
+        result = libc.llistxattr(path, buffer, ctypes.c_size_t(len(buffer)))
+    check_syscall(result, "flistxattr")
+    return [os.fsdecode(name) for name in buffer.raw[:result].split(b"\0") if name]
+
+
+def set_xattr(fd: int, name: str, value: bytes, *, leaf: str | None = None) -> None:
+    """Write an extended attribute to an open file."""
+    libc = get_libc()
+    if leaf is None:
+        result = libc.fsetxattr(fd, os.fsencode(name), value, ctypes.c_size_t(len(value)), 0)
+    else:
+        path = os.fsencode(f"/proc/self/fd/{fd}/{leaf}")
+        result = libc.lsetxattr(path, os.fsencode(name), value, ctypes.c_size_t(len(value)), 0)
+    check_syscall(result, "fsetxattr")
+
+
+def remove_xattr(fd: int, name: str) -> None:
+    """Remove an extended attribute from an open file."""
+    check_syscall(get_libc().fremovexattr(fd, os.fsencode(name)), "fremovexattr")
+
+
 # Python 3.10-3.11 backports for os.unshare / os.setns
 
 if sys.version_info >= (3, 12):

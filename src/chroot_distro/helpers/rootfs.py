@@ -140,16 +140,20 @@ def _open_etc(rootfs: str, root_fd: int | None, *, same_mount: bool = False) -> 
             os.close(own_fd)
 
 
-def _replace_at(etc_fd: int, name: str, content: str) -> None:
+def _replace_at(etc_fd: int, name: str, content: str, *, owner: tuple[int, int] | None = None) -> None:
     """Publish a complete world-readable file in the pinned etc directory."""
     try:
         with atomic_write(name, dir_fd=etc_fd, mode=0o644) as fh:
+            if owner is not None:
+                os.fchown(fh.fileno(), *owner)
             fh.write(content)
     except OSError as exc:
         log.warning("Failed to write /etc/%s into the rootfs: %s", name, exc)
 
 
-def write_resolv_conf(rootfs: str, *, root_fd: int | None = None, same_mount: bool = False) -> None:
+def write_resolv_conf(
+    rootfs: str, *, root_fd: int | None = None, same_mount: bool = False, owner: tuple[int, int] | None = None,
+) -> None:
     """Replace guest /etc/resolv.conf with a plain file using host DNS servers."""
     servers = host_nameservers()
     if not servers:
@@ -159,7 +163,7 @@ def write_resolv_conf(rootfs: str, *, root_fd: int | None = None, same_mount: bo
     if etc_fd is None:
         return
     try:
-        _replace_at(etc_fd, "resolv.conf", "".join(f"nameserver {ns}\n" for ns in servers))
+        _replace_at(etc_fd, "resolv.conf", "".join(f"nameserver {ns}\n" for ns in servers), owner=owner)
     finally:
         os.close(etc_fd)
 

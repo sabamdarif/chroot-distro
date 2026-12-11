@@ -128,6 +128,7 @@ def descend_at(
     *,
     create: bool = False,
     mkdir_mode: int = 0o777,
+    mkdir_owner: tuple[int, int] | None = None,
     mode: int | None = None,
     same_mount: bool = False,
 ) -> int:
@@ -164,7 +165,12 @@ def descend_at(
                 if not create:
                     raise
                 with contextlib.suppress(FileExistsError):
-                    os.mkdir(part, mkdir_mode, dir_fd=src)
+                    if mkdir_owner is None:
+                        os.mkdir(part, mkdir_mode, dir_fd=src)
+                    else:
+                        from chroot_distro.syscalls.capabilities import mkdir_as
+
+                        mkdir_as(src, part, mkdir_mode, *mkdir_owner)
                 nxt = opendir_at(src, part)
             if fd is not None:
                 os.close(fd)
@@ -361,6 +367,7 @@ def copy_metadata(
     *,
     owner: tuple[int, int] | None = None,
     strict: bool = False,
+    attributes: Callable[[int, int], None] | None = None,
 ) -> None:
     """Apply src's owner, mode, timestamps and xattrs to the open dst fd.
 
@@ -390,7 +397,10 @@ def copy_metadata(
         os.fchmod(dst_fd, stat.S_IMODE(src_st.st_mode))
     with _metadata_errors(dst_fd, strict):
         os.utime(dst_fd, ns=(src_st.st_atime_ns, src_st.st_mtime_ns))
-    _copy_xattrs(src_fd, dst_fd)
+    if attributes is None:
+        _copy_xattrs(src_fd, dst_fd)
+    else:
+        attributes(src_fd, dst_fd)
 
 
 def copy_link_metadata(
@@ -670,6 +680,7 @@ def copy_file_at(
     stable: bool = False,
     strict: bool = False,
     retry_permissions: bool = False,
+    attributes: Callable[[int, int], None] | None = None,
 ) -> os.stat_result:
     """Copy a regular file and return the stat of the opened source.
 
@@ -702,7 +713,7 @@ def copy_file_at(
                 retry_permissions = False
         try:
             copy_data(sfd, dfd, sfd_st)
-            copy_metadata(sfd, dfd, sfd_st, owner=owner, strict=strict)
+            copy_metadata(sfd, dfd, sfd_st, owner=owner, strict=strict, attributes=attributes)
             if stable and (
                 source_version(os.fstat(sfd)) != source_version(sfd_st)
                 or not _same_entry_at(src_dir_fd, src_name, sfd_st)
@@ -998,6 +1009,8 @@ def copy_tree_at(
     rel: str = "",
     merge: bool = False,
     owner: tuple[int, int] | None = None,
+    owner_for: Callable[[os.stat_result], tuple[int, int] | None] | None = None,
+    attributes: Callable[[int, int], None] | None = None,
     inventory: dict[str, os.stat_result] | None = None,
     on_entry: _OnEntry | None = None,
     on_skip: _OnEntry | None = None,
@@ -1070,7 +1083,10 @@ def copy_tree_at(
                     levels.pop()
                     if owned:
                         try:
-                            copy_metadata(src_fd, dst_fd, dir_st, owner=owner, strict=True)
+                            copy_metadata(
+                                src_fd, dst_fd, dir_st, owner=owner_for(dir_st) if owner_for else owner,
+                                strict=True, attributes=attributes,
+                            )
                         except OSError as exc:
                             if on_error is None:
                                 raise
@@ -1087,6 +1103,7 @@ def copy_tree_at(
             try:
                 src_st = lstat_at(src_fd, name)
                 mode = src_st.st_mode
+                entry_owner = owner_for(src_st) if owner_for else owner
                 if inventory is not None:
                     pin = open_entry_at(src_fd, name, same_mount=True)
                     try:
@@ -1096,7 +1113,9 @@ def copy_tree_at(
                         os.close(pin)
 
                 if stat.S_ISLNK(mode):
-                    copied = copy_symlink_at(src_fd, name, dst_fd, name, src_st, replace=merge, owner=owner, stable=inventory is not None)
+                    copied = copy_symlink_at(
+                        src_fd, name, dst_fd, name, src_st, replace=merge, owner=entry_owner, stable=inventory is not None,
+                    )
                     if inventory is not None:
                         inventory[child] = copied
                     if on_entry:
@@ -1125,7 +1144,10 @@ def copy_tree_at(
                     if not fresh:
                         make_writable(sub_dst)
                 elif stat.S_ISREG(mode):
-                    copied = copy_file_at(src_fd, name, dst_fd, name, replace=merge, owner=owner, stable=inventory is not None, strict=True)
+                    copied = copy_file_at(
+                        src_fd, name, dst_fd, name, replace=merge, owner=entry_owner, stable=inventory is not None, strict=True,
+                        attributes=attributes,
+                    )
                     if inventory is not None:
                         inventory[child] = copied
                     if on_entry:

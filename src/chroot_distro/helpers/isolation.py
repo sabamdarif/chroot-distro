@@ -55,14 +55,17 @@ import os
 import stat
 from collections.abc import Iterator
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING
 
+from chroot_distro import dirfd
 from chroot_distro.constants import IS_TERMUX, TERMUX_PREFIX
 from chroot_distro.exceptions import MountError, MountRollbackError
 from chroot_distro.helpers import holder_state, mount_manager, mount_targets, namespace
 from chroot_distro.helpers.namespace import NamespaceError, NamespaceHolder
 from chroot_distro.helpers.rootfs import write_resolv_conf
 from chroot_distro.message import warn
+from chroot_distro.ownership import OwnerMap
 from chroot_distro.syscalls._constants import CLONE_NEWUSER
 
 if TYPE_CHECKING:
@@ -356,6 +359,7 @@ def apply_special_mounts(
     max_isolation: bool,
     minimal: bool,
     use_userns: bool = False,
+    mapping: OwnerMap | None = None,
 ) -> bool:
     """Apply the special filesystem mounts (/dev, /sys, /proc, …) into *rootfs*.
 
@@ -385,6 +389,11 @@ def apply_special_mounts(
     shared_pts = False
     for special in specials:
         sm = replace(special, mkdir=False) if host_dev and special.target.startswith("/dev/") else special
+        if mapping is not None:
+            if sm.fstype == "tmpfs":
+                sm = replace(sm, options=f"{sm.options},uid={mapping.uid},gid={mapping.gid}")
+            elif sm.fstype == "devpts":
+                sm = replace(sm, options=sm.options.replace("gid=5,", f"gid={mapping.gid + 5},"))
         # binfmt_misc mounts under /proc/sys; the read-only mask there must
         # land first or it covers the binfmt mount.
         if sm.fstype == "binfmt_misc":
@@ -492,7 +501,7 @@ def _apply_masked_paths(
                 warn(f"Could not apply the mount protection for {path}.")
 
 
-def probe_isolation(*, warn_on_gaps: bool = True) -> NamespaceProbeResult:
+def probe_isolation(*, warn_on_gaps: bool = True, shifted: bool = False) -> NamespaceProbeResult:
     """Probe kernel namespace support, optionally emitting warnings for gaps.
 
     Thin wrapper over :func:`namespace.probe_and_report_namespaces` so callers
@@ -500,7 +509,7 @@ def probe_isolation(*, warn_on_gaps: bool = True) -> NamespaceProbeResult:
     namespaces" step. Inspect ``.missing_mandatory`` on the result to decide
     whether isolation can proceed at all.
     """
-    result = namespace.probe_and_report_namespaces()
+    result = namespace.probe_and_report_namespaces(shifted=True) if shifted else namespace.probe_and_report_namespaces()
     if not result.missing_mandatory:
         # Stay silent when everything is working; only speak up about gaps
         # (missing recommended/enhancement namespaces, or a user namespace whose
@@ -509,6 +518,49 @@ def probe_isolation(*, warn_on_gaps: bool = True) -> NamespaceProbeResult:
         if warn_on_gaps and has_gaps:
             namespace.emit_isolation_warnings(result)
     return result
+
+
+def prepare_shifted_mounts(rootfs: str, *, mapping: OwnerMap) -> None:
+    """Prepare guest mounts while PID 1 still has its host setup credentials."""
+    root = mount_targets.open_rootfs_fd(rootfs)
+    try:
+        mount_manager.refuse_rootfs_mounts(root)
+        owner = (mapping.uid, mapping.gid)
+        for parts in (("proc",), ("sys",), ("dev", "pts"), ("dev", "shm")):
+            target = dirfd.descend_at(root, parts, create=True, mkdir_mode=0o755, mkdir_owner=owner)
+            os.close(target)
+    finally:
+        os.close(root)
+    apply_special_mounts(rootfs, None, max_isolation=True, minimal=True, use_userns=False, mapping=mapping)
+
+
+def choose_ownership(rootfs: str, current: OwnerMap | None) -> OwnerMap | None:
+    """Choose on-disk ownership for an isolated start using the actual rootfs."""
+    mapping = namespace._allocated_owners()
+    if mapping is None:
+        warn("No reserved UID and GID ranges. Continuing without ID remapping.")
+        return None
+    if current is None and namespace.probe_rootfs_remap(rootfs, mapping, shifted=False):
+        return None
+    try:
+        available = namespace.probe_unshare_flags(shifted=True)
+    except NamespaceError as exc:
+        warn(f"ID remapping is unavailable: {exc}")
+        return None
+    if not available & CLONE_NEWUSER:
+        warn("A user namespace is unavailable. Continuing without ID remapping.")
+        return None
+    if current == mapping and not namespace.probe_rootfs_remap(rootfs, mapping, shifted=True):
+        warn("Shifted ID mapping is unavailable. Continuing with the remaining isolation.")
+        return None
+    return mapping
+
+
+def validate_shifted_rootfs(rootfs: str, mapping: OwnerMap) -> None:
+    if not namespace.probe_rootfs_remap(
+        rootfs, mapping, shifted=True, prepare=partial(prepare_shifted_mounts, mapping=mapping),
+    ):
+        raise NamespaceError("the kernel could not start a guest with the shifted IDs")
 
 
 @contextlib.contextmanager
@@ -520,6 +572,7 @@ def max_isolation_session(
     minimal: bool = False,
     dist_type: str = "normal",
     hostname: str | None = None,
+    shift: OwnerMap | None = None,
 ) -> Iterator[NamespaceHolder | None]:
     """Set up a maximum-isolation namespace holder around *rootfs* and yield it.
 
@@ -534,8 +587,10 @@ def max_isolation_session(
     """
     from chroot_distro.commands.login import bindings
 
-    probe_result = probe_isolation()
+    probe_result = probe_isolation(shifted=True) if shift is not None else probe_isolation()
     if probe_result.missing_mandatory:
+        if shift is not None:
+            raise NamespaceError("A shifted build rootfs requires a mount namespace.")
         warn(
             "Mount namespace (CLONE_NEWNS) is unavailable on this kernel; "
             "cannot isolate this step. Running without isolation."
@@ -546,11 +601,20 @@ def max_isolation_session(
     with namespace._state_dir(container_key, create=True) as state_fd:
         holder: NamespaceHolder | None = None
         try:
-            holder = namespace.acquire_holder(container_key, rootfs=rootfs, state_fd=state_fd)
+            if shift is None:
+                holder = namespace.acquire_holder(container_key, rootfs=rootfs, state_fd=state_fd)
+            else:
+                holder = namespace.acquire_holder(
+                    container_key, rootfs=rootfs, state_fd=state_fd, shift=shift,
+                    prepare_shifted=partial(prepare_shifted_mounts, mapping=shift),
+                )
             finalize_holder(holder, container_key, hostname=hostname or container_key, state_fd=state_fd)
             use_userns = bool(holder.ns_flags & CLONE_NEWUSER)
 
-            write_resolv_conf(rootfs, root_fd=root_fd)
+            if shift is None:
+                write_resolv_conf(rootfs, root_fd=root_fd)
+            else:
+                write_resolv_conf(rootfs, root_fd=root_fd, owner=(shift.uid, shift.gid))
 
             # Maximum isolation binds nothing from the host, so this set is
             # normally empty.
@@ -563,16 +627,20 @@ def max_isolation_session(
                 use_userns=use_userns,
                 dist_type=dist_type,
             )
-            with contextlib.suppress(Exception):
-                mount_manager.unmount_all(rootfs, holder=holder)
+            if shift is None:
+                with contextlib.suppress(Exception):
+                    mount_manager.unmount_all(rootfs, holder=holder)
 
             apply_bind_mounts(
                 rootfs, resolved_binds, holder=holder, use_userns=use_userns, recursive_targets=tuple(recursive_targets)
             )
 
-            apply_special_mounts(rootfs, holder, max_isolation=True, minimal=minimal, use_userns=use_userns)
+            if shift is None:
+                apply_special_mounts(rootfs, holder, max_isolation=True, minimal=minimal, use_userns=use_userns)
 
         except NamespaceError as exc:
+            if shift is not None:
+                raise
             warn(f"Failed to set up isolation: {exc}. Running without isolation.")
             if holder is not None:
                 _teardown(container_key, rootfs, holder, state_fd=state_fd)

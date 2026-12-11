@@ -92,11 +92,11 @@ def _remove_one(container_name: str, verbose: bool) -> None:
     """Delete an installed container's directory tree after stopping running sessions and unmounting."""
     require_valid_name(container_name)
 
-    rootfs_dir = container_rootfs(container_name)
-    rootfs_leaf = os.path.basename(rootfs_dir)
     marker = os.path.basename(container_incomplete_marker(container_name))
 
     with ContainerLock(container_name, exclusive=True, command="remove"), contextlib.ExitStack() as pins:
+        rootfs_dir = container_rootfs(container_name)
+        rootfs_leaf = os.path.basename(rootfs_dir)
         try:
             containers_fd = open_containers_dir()
             pins.callback(os.close, containers_fd)

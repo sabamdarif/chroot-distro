@@ -61,6 +61,7 @@ import re
 import signal
 import time
 import typing
+from dataclasses import replace
 
 from chroot_distro import dirfd
 from chroot_distro.arch import needs_emulation
@@ -68,6 +69,7 @@ from chroot_distro.atomic import publish_file
 from chroot_distro.constants import (
     DEFAULT_PATH_ENV,
 )
+from chroot_distro.exceptions import MountError
 from chroot_distro.helpers.binfmt import ensure_handler
 from chroot_distro.helpers.build_cache import (
     compute_recipe_hash,
@@ -95,7 +97,9 @@ from chroot_distro.helpers.layer_diff import (
     snapshot,
     write_layer_tar,
 )
+from chroot_distro.helpers.shifted_rootfs import switch_rootfs
 from chroot_distro.message import log_info, quote_path, warn
+from chroot_distro.ownership import OwnerMap
 from chroot_distro.syscalls import CLONE_NEWPID, CLONE_NEWUSER
 from chroot_distro.syscalls.capabilities import should_drop_caps
 from chroot_distro.syscalls.chroot import (
@@ -374,18 +378,65 @@ def _exec_chroot(
 
         container_key = f"build_{os.path.basename(engine.tmp_root)}_{stage.index}"
         session = isolation.max_isolation_session if engine.isolation_mode == "max" else isolation.namespace_session
-        with session(container_key, rootfs, minimal=True, root_fd=stage.rootfs_fd) as holder:
-            if holder is not None:
-                with run_mount_session(engine, stage, mounts or [], holder=holder) as extra_env:
-                    return _run_in_holder(
-                        holder, config, {**child_env, **extra_env},
-                        stdin_input=stdin_input, output=_step_output(engine),
-                    )
-            if engine.isolation_mode == "max":
-                return _run_plain(rootfs, config, child_env, stdin_input, engine, stage, mounts or [], max_isolation=True)
-            return _run_plain(rootfs, config, child_env, stdin_input, engine, stage, mounts or [])
+        ownership = _build_ownership(stage, mounts or []) if engine.isolation_mode == "max" else contextlib.nullcontext()
+        with ownership as shift:
+            if shift is not None:
+                config = replace(config, rootfs=stage.rootfs_dir)
+                isolated_session = isolation.max_isolation_session(
+                    container_key, stage.rootfs_dir, minimal=True, root_fd=stage.rootfs_fd, shift=shift,
+                )
+            else:
+                isolated_session = session(container_key, rootfs, minimal=True, root_fd=stage.rootfs_fd)
+            with isolated_session as holder:
+                if holder is not None:
+                    with run_mount_session(engine, stage, mounts or [], holder=holder) as extra_env:
+                        return _run_in_holder(
+                            holder, config, {**child_env, **extra_env},
+                            stdin_input=stdin_input, output=_step_output(engine),
+                        )
+                if engine.isolation_mode == "max":
+                    return _run_plain(rootfs, config, child_env, stdin_input, engine, stage, mounts or [], max_isolation=True)
+                return _run_plain(rootfs, config, child_env, stdin_input, engine, stage, mounts or [])
 
     return _run_plain(rootfs, config, child_env, stdin_input, engine, stage, mounts or [])
+
+
+@contextlib.contextmanager
+def _build_ownership(stage: typing.Any, mounts: list[RunMount]) -> typing.Iterator[OwnerMap | None]:
+    from chroot_distro.helpers import isolation
+    from chroot_distro.helpers.namespace import NamespaceError
+
+    directory = getattr(stage, "dir_fd", None)
+    if directory is None:
+        yield None
+        return
+    mapping = isolation.choose_ownership(stage.rootfs_dir, None)
+    if mapping is None:
+        yield None
+        return
+    if any(mount.type != "tmpfs" for mount in mounts):
+        warn("A host-backed RUN mount requires ordinary file ownership. Continuing with the remaining isolation.")
+        yield None
+        return
+
+    def select(leaf: str) -> None:
+        fd = dirfd.opendir_at(directory, leaf)
+        if stage.rootfs_fd is not None:
+            os.close(stage.rootfs_fd)
+        stage.rootfs_fd = fd
+        stage.rootfs_dir = os.path.join(os.path.dirname(stage.rootfs_dir), leaf)
+
+    try:
+        leaf = switch_rootfs(directory, mapping, validate=lambda path: isolation.validate_shifted_rootfs(path, mapping))
+    except (OSError, MountError, NamespaceError) as exc:
+        warn(f"Could not shift build rootfs ownership: {exc}. Continuing with the remaining isolation.")
+        yield None
+        return
+    select(leaf)
+    try:
+        yield mapping
+    finally:
+        select(switch_rootfs(directory, None))
 
 
 def _step_output(engine: typing.Any) -> str:
@@ -501,15 +552,20 @@ def _fork_step(
                 for sig in _RELAY_SIGNALS:
                     signal.signal(sig, signal.SIG_DFL)
             flags = 0
+            shifted = False
             if holder is not None:
                 _close_fds_above((rootfs_fd,) if rootfs_fd is not None else ())
                 flags = holder._live_ns_flags()
-                holder.enter(flags, regain_ids=False)
+                shifted = bool(getattr(holder, "shifted_ids", None))
+                if shifted:
+                    holder.enter(flags, regain_ids=False, guest_root=config.rootfs)
+                else:
+                    holder.enter(flags, regain_ids=False)
                 if flags & CLONE_NEWPID:
                     _fork_into_pid_namespace(restore_sigmask)
             if restore_sigmask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, restore_sigmask)
-            newroot = config.rootfs
+            newroot = os.curdir if shifted else config.rootfs
             if rootfs_fd is not None:
                 os.fchdir(rootfs_fd)
                 newroot = os.curdir
@@ -520,7 +576,8 @@ def _fork_step(
                 groups=config.groups,
                 workdir=config.workdir,
                 drop_caps=not bool(flags & CLONE_NEWUSER),
-                regain_ids=bool(flags & CLONE_NEWUSER),
+                regain_ids=bool(flags & CLONE_NEWUSER) and not shifted,
+                shifted=shifted,
             )
             _close_fds_above(())
             _try_exec(config.command, env)

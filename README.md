@@ -621,8 +621,8 @@ On Linux, `~` is root's home by default. Set `XDG_DATA_HOME` and
 `XDG_CACHE_HOME` to use other storage folders, including those in your previous
 home. If shell completion cannot read them, use `chroot-distro list -q`.
 
-In the data folder, `containers/<name>/rootfs/` contains the container's files.
-`containers/<name>/manifest.json` saves image details. `data/<name>/` holds
+In the data folder, `containers/<name>/` holds the root filesystem and
+`manifest.json` with image details. `data/<name>/` holds
 session hints and the background log, `run.log`. Lock files in `locks/` may
 remain after removal. The cache saves image layers in `oci_layers/` and
 image manifests in `oci_manifests/`. Its `build_cache_index.json` tracks
@@ -675,9 +675,14 @@ Change these only when needed. Some weaken security or affect host mounts.
   Containers still use your device's network. Check startup warnings for kernel
   or SELinux limits. Without user namespaces, a container may keep host-level
   `CAP_SYS_ADMIN` and `CAP_SYS_CHROOT` permissions.
-- **ID mapping needs host support.** On Linux, the filesystem must support it.
-  Root also needs the same range of at least 65,536 IDs in `/etc/subuid` and
-  `/etc/subgid`. Android uses unchanged IDs by default.
+- **ID remapping depends on the host.** `--isolated` uses an ID-mapped mount
+  when possible. On older kernels it can copy an idle rootfs and shift file
+  ownership. This needs working user namespaces, trusted filesystem attributes,
+  space for the copy, and reserved UID and GID ranges. Linux reads root's
+  ranges from `/etc/subuid` and `/etc/subgid`. On Android, set `CD_SUBID_BASE`
+  to use a reserved range.
+  Build steps with host-backed mounts need native ID mapping to remap IDs.
+  If remapping is unavailable, check the warning for the isolation in use.
 - **No full init systems.** Run services directly. Init systems such as
   `systemd` are not supported.
 - **Backups save files and metadata.** They do not save running programs.

@@ -29,7 +29,7 @@ from chroot_distro.helpers.layer_diff import (
 from chroot_distro.locking import ContainerLock
 from chroot_distro.message import C, emit_json, msg, quote_path
 from chroot_distro.names import require_valid_name
-from chroot_distro.paths import _container_state_at, container_manifest, container_rootfs, open_container_dir
+from chroot_distro.paths import _container_state_at, container_manifest, open_container_dir
 from chroot_distro.progress import loading_line
 
 
@@ -52,7 +52,6 @@ def command_diff(args) -> None:
     container_name = args.container_name
     require_valid_name(container_name)
 
-    rootfs = container_rootfs(container_name)
     manifest_path = container_manifest(container_name)
 
     with ContainerLock(container_name, exclusive=False, command="diff"), contextlib.ExitStack() as pins:
@@ -94,7 +93,7 @@ def command_diff(args) -> None:
             raise ChrootDistroError(f"cannot reconstruct the image baseline for '{container_name}': {exc}") from exc
         try:
             with loading_line("Scanning container filesystem..."):
-                live, mounts = snapshot_live(directory, os.path.basename(rootfs))
+                live, mounts = snapshot_live(directory)
         except (OSError, ValueError, MountError) as exc:
             raise ChrootDistroError(f"cannot scan container '{container_name}': {exc}") from exc
 
