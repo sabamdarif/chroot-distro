@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import http.client
 import io
 import ssl
+import threading
 import urllib.error
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -82,8 +85,9 @@ class TestProbeServer:
 
     def test_range_ok(self):
         resp = _FakeResp(
-            status=200,
-            headers={"Content-Length": "1024", "Accept-Ranges": "bytes"},
+            status=206,
+            headers={"Content-Length": "1", "Content-Range": "bytes 0-0/1024", "ETag": '"cdn"'},
+            body=b"x",
             url="http://cdn.example.com/final.tar",
         )
         with mock.patch(HTTP_OPENER, return_value=_opener(resp)):
@@ -92,6 +96,7 @@ class TestProbeServer:
         assert result.range_ok is True
         assert result.content_length == 1024
         assert result.final_url == "http://cdn.example.com/final.tar"
+        assert result.etag == '"cdn"'
 
     def test_no_range_header(self):
         resp = _FakeResp(
@@ -114,32 +119,12 @@ class TestProbeServer:
         assert result is not None
         assert result.range_ok is False
 
-    def test_head_405_fallback_to_get(self):
-        """HEAD returns 405 → fallback GET Range:0-0 → 206."""
-        import urllib.error
-
-        head_exc = urllib.error.HTTPError("http://example.com/file.tar", 405, "Method Not Allowed", {}, None)
-        get_resp = _FakeResp(
-            status=206,
-            headers={"Content-Range": "bytes 0-0/4096"},
-            body=b"\x00",
-            url="http://cdn.example.com/final.tar",
-        )
-
-        call_count = 0
-
-        def _urlopen_side_effect(req, *a, **kw):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise head_exc
-            return get_resp
-
-        with mock.patch(HTTP_OPENER, return_value=_opener(_urlopen_side_effect)):
-            result = _probe_server("http://example.com/file.tar", {})
-        assert result is not None
-        assert result.range_ok is True
-        assert result.content_length == 4096
+    def test_http_error_disables_ranges(self):
+        error = urllib.error.HTTPError("http://example.com/file.tar", 416, "Unsatisfiable", {}, None)
+        transport = _opener(error)
+        with mock.patch(HTTP_OPENER, return_value=transport):
+            assert _probe_server("http://example.com/file.tar", {}) is None
+        transport.open.assert_called_once()
 
     def test_network_error(self):
         import urllib.error
@@ -209,9 +194,10 @@ class TestDownloadFile:
 
         def open_response(req, **kwargs):
             requests.append((req.get_method(), req.full_url))
-            if req.get_method() == "HEAD":
+            if req.get_header("Range") == "bytes=0-0":
                 return _FakeResp(
-                    headers={"Content-Length": str(8 * 1024 * 1024), "Accept-Ranges": "bytes", "ETag": '"stable"'}, url=redirected
+                    status=206, body=b"x", url=redirected,
+                    headers={"Content-Length": "1", "Content-Range": f"bytes 0-0/{8 * 1024 * 1024}", "ETag": '"stable"'},
                 )
             code = 503 if workers == 1 else 403
             raise urllib.error.HTTPError(redirected, code, f"Echoed {redirected}", {}, None)
@@ -229,7 +215,7 @@ class TestDownloadFile:
             assert requests == [("GET", original)] * 2
             assert "HTTP 503" in output
         else:
-            assert requests[0] == ("HEAD", original)
+            assert requests[0] == ("GET", original)
             assert requests[1:]
             assert all(request == ("GET", redirected) for request in requests[1:])
             assert "HTTP 403" in output
@@ -241,9 +227,9 @@ class TestDownloadFile:
 
         def open_response(req, **kwargs):
             methods.append(req.get_method())
-            if req.get_method() == "HEAD":
+            if req.get_header("Range") == "bytes=0-0":
                 if head == "bad length":
-                    return _FakeResp(headers={"Content-Length": token})
+                    return _FakeResp(status=206, body=b"x", headers={"Content-Length": token, "Content-Range": "bytes 0-0/1024"})
                 if head == "refused redirect":
                     download.check_redirect(req.full_url, f"http://example.net/archive.tar?token={token}")
             raise http.client.BadStatusLine(token)
@@ -257,10 +243,10 @@ class TestDownloadFile:
         output = capsys.readouterr().err + str(failure.value)
         assert token not in output
         if head == "refused redirect":
-            assert methods == ["HEAD"]
+            assert methods == ["GET"]
             assert "--allow-insecure" in output
         else:
-            assert methods == ["HEAD", "GET"]
+            assert methods == ["GET", "GET"]
             assert "invalid or incomplete HTTP response" in output
 
     def test_malformed_get_length_keeps_destination_and_hides_header(self, tmp_path, monkeypatch, capsys):
@@ -347,123 +333,40 @@ class TestConstants:
 
 
 # ---------------------------------------------------------------------------
-# Two-stage Range detection tests
+# Range detection tests
 # ---------------------------------------------------------------------------
 
 
-class TestTwoStageRangeDetection:
-    """Tests for the two-stage HEAD → GET probe strategy."""
-
-    def test_head_no_accept_ranges_but_range_works(self):
-        """HEAD omits Accept-Ranges header; GET bytes=0-0 → 206.
-
-        This is the primary scenario that was broken before: many CDNs
-        support Range requests but don't include Accept-Ranges in HEAD.
-        """
-        head_resp = _FakeResp(
-            status=200,
-            headers={"Content-Length": "1048576"},  # no Accept-Ranges!
-            url="http://cdn.example.com/final.tar",
-        )
-        get_resp = _FakeResp(
-            status=206,
-            headers={"Content-Range": "bytes 0-0/1048576"},
-            body=b"\x00",
-            url="http://cdn.example.com/final.tar",
-        )
-
-        call_count = 0
-
-        def _urlopen_side_effect(req, *a, **kw):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                # HEAD request
-                return head_resp
-            # GET Range:0-0 request
-            return get_resp
-
-        with mock.patch(HTTP_OPENER, return_value=_opener(_urlopen_side_effect)):
+class TestRangeDetection:
+    @pytest.mark.parametrize("hint", [None, "bytes", "none"])
+    def test_probe_checks_get_instead_of_range_hint(self, hint):
+        headers = {"Content-Range": "bytes 0-0/1048576"}
+        if hint is not None:
+            headers["Accept-Ranges"] = hint
+        response = _FakeResp(status=206, headers=headers, body=b"x")
+        transport = _opener(response)
+        with mock.patch(HTTP_OPENER, return_value=transport):
             result = _probe_server("http://example.com/file.tar", {})
-
-        assert result is not None
-        assert result.range_ok is True
+        assert result is not None and result.range_ok
         assert result.content_length == 1048576
-        assert call_count == 2  # HEAD + GET
+        transport.open.assert_called_once()
+        request = transport.open.call_args.args[0]
+        assert request.get_method() == "GET"
+        assert request.get_header("Range") == "bytes=0-0"
+        assert request.get_header("Accept-encoding") == "identity"
 
-    def test_head_no_accept_ranges_and_range_fails(self):
-        """HEAD omits Accept-Ranges; GET bytes=0-0 → 200 (no range support)."""
-        head_resp = _FakeResp(
-            status=200,
-            headers={"Content-Length": "1048576"},
-            url="http://example.com/file.tar",
-        )
-        get_resp = _FakeResp(
-            status=200,
-            headers={"Content-Length": "1048576"},
-            body=b"\x00",
-            url="http://example.com/file.tar",
-        )
-
-        call_count = 0
-
-        def _urlopen_side_effect(req, *a, **kw):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return head_resp
-            return get_resp
-
-        with mock.patch(HTTP_OPENER, return_value=_opener(_urlopen_side_effect)):
-            result = _probe_server("http://example.com/file.tar", {})
-
-        assert result is not None
-        assert result.range_ok is False
-        assert call_count == 2
-
-    def test_head_accept_ranges_none_skips_get_probe(self):
-        """Accept-Ranges: none → don't bother with GET probe."""
-        resp = _FakeResp(
-            status=200,
-            headers={"Content-Length": "1024", "Accept-Ranges": "none"},
-            url="http://example.com/file.tar",
-        )
-
-        call_count = 0
-
-        def _urlopen_side_effect(req, *a, **kw):
-            nonlocal call_count
-            call_count += 1
-            return resp
-
-        with mock.patch(HTTP_OPENER, return_value=_opener(_urlopen_side_effect)):
-            result = _probe_server("http://example.com/file.tar", {})
-
-        assert result is not None
-        assert result.range_ok is False
-        assert call_count == 1  # Only HEAD, no GET probe
-
-    def test_head_zero_content_length_skips_get_probe(self):
-        """HEAD returns no Content-Length → no point probing ranges."""
-        resp = _FakeResp(
-            status=200,
-            headers={},  # no Content-Length, no Accept-Ranges
-            url="http://example.com/file.tar",
-        )
-
-        call_count = 0
-
-        def _urlopen_side_effect(req, *a, **kw):
-            nonlocal call_count
-            call_count += 1
-            return resp
-
-        with mock.patch(HTTP_OPENER, return_value=_opener(_urlopen_side_effect)):
-            result = _probe_server("http://example.com/file.tar", {})
-
-        assert result is not None
-        assert result.range_ok is False
-        assert call_count == 1  # Only HEAD, no GET probe
+    @pytest.mark.parametrize("headers,body", [
+        ({"Content-Range": "bytes 1-1/100"}, b"x"),
+        ({"Content-Range": "bytes 0-1/100"}, b"xx"),
+        ({"Content-Range": "bytes 0-0/100", "Content-Length": "2"}, b"x"),
+        ({"Content-Range": "bytes 0-0/100", "Content-Encoding": "gzip"}, b"x"),
+        ({"Content-Range": "bytes 0-0/100"}, b""),
+        ({"Content-Range": "bytes 0-0/100"}, b"xx"),
+    ])
+    def test_probe_refuses_invalid_range(self, headers, body):
+        response = _FakeResp(status=206, headers=headers, body=body)
+        with mock.patch(HTTP_OPENER, return_value=_opener(response)):
+            assert _probe_server("http://example.com/file.tar", {}) is None
 
 
 # ---------------------------------------------------------------------------
@@ -558,11 +461,11 @@ def test_real_http_range_validation(http_fixture, tmp_path, mode):
     def reply(handler):
         byte_range = handler.headers.get("Range")
         requests.append((handler.command, byte_range))
-        if handler.command == "HEAD":
-            _reply(handler, 200, [
-                ("Content-Length", len(body)), ("Accept-Ranges", "bytes"),
+        if byte_range == "bytes=0-0":
+            _reply(handler, 206, [
+                ("Content-Length", 1), ("Content-Range", f"bytes 0-0/{len(body)}"),
                 ("ETag", 'W/"one"' if mode == "weak" else '"one"'),
-            ])
+            ], body[:1])
         elif not byte_range or mode == "ignored":
             _reply(handler, 200, [("Content-Length", len(whole))], whole)
         elif mode == "416":
@@ -589,17 +492,20 @@ def test_real_http_range_validation(http_fixture, tmp_path, mode):
     assert legacy.read_text() == "stale download metadata"
     assert requests.count(("GET", None)) == (0 if mode == "valid" else 1)
     if mode == "weak":
-        assert requests == [("HEAD", None), ("GET", None)]
+        assert requests == [("GET", "bytes=0-0"), ("GET", None)]
 
 
-def test_real_http_retries_only_the_unfinished_part_of_a_range(http_fixture, tmp_path):
+def test_real_http_retries_only_the_unfinished_part_of_a_range(http_fixture, tmp_path, monkeypatch):
     server, url = http_fixture
     body = bytes(range(32))
     ranges = []
+    monkeypatch.setattr(download, "MIN_SEGMENT_BYTES", 16)
 
     def reply(handler):
-        if handler.command == "HEAD":
-            _reply(handler, 200, [("Content-Length", len(body)), ("Accept-Ranges", "bytes"), ("ETag", '"one"')])
+        if handler.headers.get("Range") == "bytes=0-0":
+            _reply(handler, 206, [
+                ("Content-Length", 1), ("Content-Range", f"bytes 0-0/{len(body)}"), ("ETag", '"one"'),
+            ], body[:1])
             return
         byte_range = handler.headers["Range"]
         ranges.append(byte_range)
@@ -616,6 +522,120 @@ def test_real_http_retries_only_the_unfinished_part_of_a_range(http_fixture, tmp
 
     assert destination.read_bytes() == body
     assert sorted(ranges) == ["bytes=0-15", "bytes=16-31", "bytes=5-15"]
+
+
+@pytest.mark.parametrize("mode", ["complete", "retry", "fallback"])
+def test_idle_worker_helps_a_slow_range(http_fixture, tmp_path, monkeypatch, mode):
+    server, url = http_fixture
+    body = bytes(range(128))
+    slow_started = threading.Event()
+    release_slow = threading.Event()
+    ranges = []
+    stolen = []
+    totals = []
+    progress = download.AggregateByteProgress
+
+    def track(total, **kwargs):
+        tracker = progress(total, **kwargs)
+        totals.append(tracker)
+        return tracker
+
+    monkeypatch.setattr(download, "AggregateByteProgress", track)
+
+    def reply(handler):
+        byte_range = handler.headers.get("Range")
+        ranges.append(byte_range)
+        if byte_range is None:
+            _reply(handler, 200, [("Content-Length", len(body))], body)
+            return
+        start, end = map(int, byte_range.removeprefix("bytes=").split("-"))
+        headers = [
+            ("Content-Length", end - start + 1), ("Content-Range", f"bytes {start}-{end}/{len(body)}"),
+            ("ETag", '"one"'),
+        ]
+        if (start, end) == (0, 63):
+            _reply(handler, 206, headers, body[:8])
+            handler.wfile.flush()
+            slow_started.set()
+            if release_slow.wait(3):
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    handler.wfile.write(body[8:64])
+            return
+        if start >= 64:
+            assert slow_started.wait(3)
+        elif start > 0:
+            stolen.append((start, end))
+            if mode == "fallback":
+                release_slow.set()
+                _reply(handler, 200, [("Content-Length", len(body))], body)
+                return
+            if mode == "retry" and len(stolen) == 1:
+                _reply(handler, 206, headers, body[start:start + 3])
+                return
+            release_slow.set()
+        _reply(handler, 206, headers, body[start:end + 1])
+
+    server.reply = reply
+    destination = tmp_path / "archive"
+    try:
+        download_file(url, destination, max_retries=1, retry_delay=0, connections=2)
+    finally:
+        release_slow.set()
+
+    assert destination.read_bytes() == body
+    assert stolen
+    assert all(0 < start <= end < 64 for start, end in stolen)
+    assert ranges.count(None) == (1 if mode == "fallback" else 0)
+    assert sum(tracker._done for tracker in totals) == len(body)
+    if mode == "retry":
+        assert stolen[1] == (stolen[0][0] + 3, stolen[0][1])
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_registry_get_redirect_uses_digest_instead_of_head_etag(http_fixture, tmp_path, monkeypatch, corrupt):
+    import hashlib
+    from chroot_distro.helpers.docker import cache, layers
+
+    server, url = http_fixture
+    body = bytes(range(128))
+    digest = "sha256:" + hashlib.sha256(body).hexdigest()
+    requests = []
+    monkeypatch.setattr(cache, "LAYER_CACHE_DIR", str(tmp_path / "layers"))
+
+    def reply(handler):
+        byte_range = handler.headers.get("Range")
+        requests.append((handler.command, byte_range))
+        if handler.path.startswith("/v2/"):
+            assert handler.headers["Authorization"] == "Bearer fixture"
+            if handler.command == "HEAD":
+                _reply(handler, 200, [
+                    ("Content-Length", len(body)), ("Accept-Ranges", "bytes"), ("ETag", '"registry"'),
+                ])
+            else:
+                _reply(handler, 307, [("Location", f"http://localhost:{server.server_port}/cdn/blob")])
+            return
+        assert handler.headers.get("Authorization") is None
+        assert handler.headers.get("If-Range") is None
+        if byte_range is None:
+            _reply(handler, 200, [("Content-Length", len(body))], body)
+            return
+        start, end = map(int, byte_range.removeprefix("bytes=").split("-"))
+        data = b"x" * (end - start + 1) if corrupt and end > 0 else body[start:end + 1]
+        _reply(handler, 206, [
+            ("Content-Length", len(data)), ("Content-Range", f"bytes {start}-{end}/{len(body)}"),
+            ("ETag", '"cdn"' if end == 0 else '"other-cdn"'),
+        ], data)
+
+    server.reply = reply
+    dest = layers.download_blob(
+        "library/demo", digest, "Bearer fixture", base=url.rsplit("/", 1)[0], connections=2,
+        expected_size=len(body),
+    )
+
+    assert Path(dest).read_bytes() == body
+    assert all(method == "GET" for method, _ in requests)
+    assert requests.count(("GET", None)) == (2 if corrupt else 0)
+    assert any(byte_range not in (None, "bytes=0-0") for _, byte_range in requests)
 
 
 @pytest.mark.parametrize("mode", ["truncated", "unsolicited 206", "duplicate length", "length and chunked"])

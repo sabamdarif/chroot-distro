@@ -26,6 +26,8 @@ All metadata must pass before the cache is updated.
 
 Each missing digest gets one download, up to `layer_download_workers()` in
 parallel. Every manifest position is applied in order, including repeated layers.
+Spare connections go to layers with the largest ranges, leaving small blobs on
+one connection.
 
 Failures are translated where the HTTP status is known and left alone otherwise: 401
 and 403 become the credential message, 404 becomes "does not exist", and a cache miss
@@ -74,6 +76,7 @@ from chroot_distro.helpers.docker.transport import (
 from chroot_distro.helpers.download import (
     MAX_METADATA_BYTES,
     NETWORK_ERRORS,
+    _compute_segments,
     _LiveResponses,
     declared_length,
     new_request,
@@ -144,13 +147,14 @@ def _download_layers_parallel(
     bucket = TokenBucket(rate) if rate > 0 else None
 
     workers_limit = layer_download_workers()
-    # When a single layer is pending, give it every worker as segment
-    # connections. With several pending layers, split the workers between
-    # concurrent layers so the total connection count stays near the budget
-    # instead of multiplying workers_limit by the number of layers.
-    connections_per_layer = (
-        workers_limit if len(pending) == 1 else max(1, workers_limit // min(len(pending), workers_limit))
-    )
+    connections_per_layer = {digest: 1 for _, digest in pending}
+    for _ in range(max(0, workers_limit - len(pending))):
+        digest = max(connections_per_layer, key=lambda digest: (sizes[digest] or 0) / (connections_per_layer[digest] + 1))
+        count = connections_per_layer[digest] + 1
+        size = sizes[digest]
+        if size is not None and len(_compute_segments(size, count)) < count:
+            break
+        connections_per_layer[digest] = count
 
     def _download_one(item: tuple[int, str]) -> None:
         i, digest = item
@@ -167,7 +171,7 @@ def _download_layers_parallel(
                 byte_progress=aggregate,
                 abort_event=abort_event,
                 live_responses=live_responses,
-                connections=connections_per_layer,
+                connections=connections_per_layer[digest],
                 insecure=insecure,
                 expected_size=size,
                 bucket=bucket,

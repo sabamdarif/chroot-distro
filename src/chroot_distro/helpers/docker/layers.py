@@ -4,8 +4,10 @@
 
 Cache hits are checked by digest and size, and corrupt files are replaced only
 after a complete, verified transfer. Publication and validation use a pinned
-cache directory. Range workers are scoped to one blob so a recoverable failure
-can switch to a single connection while sibling layers continue.
+cache directory. The descriptor digest pins ranged bytes without relying on a
+registry or CDN's ETag. Small blobs skip probing. Range workers are scoped to
+one blob so a recoverable failure can switch to a single connection while
+sibling layers continue.
 
 Layer consumers extract a private verified copy into a pinned rootfs. Whiteouts
 are applied with the rest of the layer.
@@ -45,6 +47,7 @@ from chroot_distro.helpers.download import (
     _SOCKET_TIMEOUT,
     InvalidBody,
     _check_abort,
+    _compute_segments,
     _download_ranges,
     _download_whole,
     _FallbackToSingleError,
@@ -80,7 +83,10 @@ def _probe_blob(
             _check_abort(abort_event)
             yield resp
 
-    return _probe_url(url, headers, open_probe)
+    probe = _probe_url(url, headers, open_probe)
+    if probe is None:
+        return None
+    return _ProbeResult(probe.content_length, probe.final_url, probe.range_ok)
 
 
 class _LayerIntegrityError(RuntimeError):
@@ -176,12 +182,12 @@ def _fetch_blob(
                 raise _LayerIntegrityError(f"Layer integrity check failed for digest '{digest}'.")
 
     try:
-        if connections > 1:
+        if connections > 1 and (expected_size is None or len(_compute_segments(expected_size, connections)) > 1):
             _check_abort(abort_event)
             probe = _probe_blob(
                 url, headers, insecure=insecure, abort_event=abort_event, live_responses=live_responses,
             )
-            if probe is not None and probe.range_ok and probe.content_length > 0 and (
+            if probe is not None and probe.range_ok and len(_compute_segments(probe.content_length, connections)) > 1 and (
                 expected_size is None or expected_size == probe.content_length
             ):
                 segment_headers = headers.copy()

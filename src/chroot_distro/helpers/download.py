@@ -25,8 +25,11 @@ details. URLs sent in requests and text supplied by servers can contain credenti
 
 Ranges require exact response framing. URL ranges also require a strong
 validator for the same resource. Verified registry blobs can use their expected
-digest instead. Segments resume within one attempt on anonymous files. On fallback
-or cancellation every worker exits before its files and cache locks are released.
+digest instead. A one-byte GET probes the resource that serves the body, since
+HEAD can stop at a registry while GET redirects to a CDN. Finished workers split
+the largest unfinished range, retaining at least MIN_SEGMENT_BYTES on each side.
+Segments resume on anonymous files. On fallback or cancellation every worker
+exits before its files and cache locks are released.
 Socket shutdown wakes blocked readers without taking the buffer lock held by read().
 """
 
@@ -50,7 +53,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from http.client import HTTPResponse
 
@@ -613,10 +616,31 @@ class _ProbeResult:
     etag: str | None = None
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Segment:
     start: int
     end: int
+    received: int = 0
+    lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+    @property
+    def remaining(self) -> int:
+        with self.lock:
+            return self.end - self.start + 1 - self.received
+
+    def split(self) -> "_Segment | None":
+        with self.lock:
+            remaining = self.end - self.start + 1 - self.received
+            if remaining < 2 * MIN_SEGMENT_BYTES:
+                return None
+            start = self.end - remaining // 2 + 1
+            other = _Segment(start, self.end)
+            self.end = start - 1
+            return other
+
+
+class _SegmentCompleteError(Exception):
+    """A worker reached a boundary shortened by another worker."""
 
 
 class _RangeNotSupportedError(Exception):
@@ -686,24 +710,9 @@ def _probe_url(
     headers: dict[str, str],
     open_fn: Callable[..., contextlib.AbstractContextManager[HTTPResponse]] | None = None,
 ) -> _ProbeResult | None:
-    """Use HEAD or a one-byte GET to discover the size, range support and validator."""
+    """Use a one-byte GET to discover the size, range support and validator."""
     if open_fn is None:
         open_fn = functools.partial(urllib.request.urlopen, timeout=_SOCKET_TIMEOUT)
-    try:
-        request = new_request(url, headers={**headers, "Accept-Encoding": "identity"}, method="HEAD")
-        with open_fn(request) as resp:
-            size = declared_length(resp)
-            ranges = resp.headers.get("Accept-Ranges", "").strip().lower()
-            if not size or ranges in ("bytes", "none"):
-                return _ProbeResult(size, resp.url, ranges == "bytes" and _identity_encoding(resp), _strong_etag(resp))
-    except urllib.error.HTTPError as exc:
-        exc.close()
-        if exc.code != 405:
-            return None
-    except (RedirectRefused, InvalidRequest):
-        raise
-    except NETWORK_ERRORS:
-        return None
     try:
         return _range_probe(url, headers, open_fn)
     except (RedirectRefused, InvalidRequest):
@@ -800,10 +809,11 @@ def _copy_body(
 ) -> int:
     received = 0
     chunk_size = _READ_CHUNK if bucket is None else min(_READ_CHUNK, max(1, bucket.rate))
+    read = resp.read1 if isinstance(resp, HTTPResponse) else resp.read
     while True:
         _check_abort(abort_event)
         limit = chunk_size if length is None else min(chunk_size, length - received + 1)
-        chunk = resp.read(limit)
+        chunk = read(limit)
         _check_abort(abort_event)
         if not chunk:
             break
@@ -835,8 +845,12 @@ def _download_segment(
     opener = opener_factory()
 
     def attempt() -> None:
-        start = segment.start + scratch.tell()
-        request = new_request(probe.final_url, headers={**headers, "Range": f"bytes={start}-{segment.end}"})
+        with segment.lock:
+            start = segment.start + segment.received
+            end = segment.end
+        if start > end:
+            return
+        request = new_request(probe.final_url, headers={**headers, "Range": f"bytes={start}-{end}"})
         try:
             response = opener.open(request, timeout=_SOCKET_TIMEOUT)
         except urllib.error.HTTPError as exc:
@@ -850,25 +864,37 @@ def _download_segment(
             _check_abort(abort_event)
             if (
                 response.status != 206
-                or _content_range(response) != (start, segment.end, probe.content_length)
+                or _content_range(response) != (start, end, probe.content_length)
                 or not _identity_encoding(response)
                 or (probe.etag is not None and (response.url != probe.final_url or _strong_etag(response) != probe.etag))
             ):
                 raise _RangeNotSupportedError
-            length = segment.end - start + 1
+            length = end - start + 1
             try:
                 if _body_length(response) not in (None, length):
                     raise InvalidBody("range length disagrees with Content-Length.")
                 def write(chunk: bytes) -> None:
-                    scratch.write(chunk)
+                    with segment.lock:
+                        chunk = chunk[:segment.end - segment.start + 1 - segment.received]
+                        scratch.write(chunk)
+                        segment.received += len(chunk)
+                        complete = segment.end < end and segment.received == segment.end - segment.start + 1
                     progress(len(chunk))
+                    if complete:
+                        raise _SegmentCompleteError
                 _copy_body(response, write, length, bucket=bucket, abort_event=abort_event)
+            except _SegmentCompleteError:
+                return
             except InvalidBody as exc:
                 raise _RangeNotSupportedError from exc
             except NETWORK_ERRORS:
-                if scratch.tell() == segment.end - segment.start + 1:
-                    scratch.seek(start - segment.start)
-                    scratch.truncate()
+                with segment.lock:
+                    complete = segment.received == end - segment.start + 1
+                    if complete:
+                        scratch.seek(start - segment.start)
+                        scratch.truncate()
+                        segment.received = scratch.tell()
+                if complete:
                     progress(-length)
                 raise
 
@@ -909,17 +935,30 @@ def _download_ranges(
         )
 
     with contextlib.ExitStack() as stack:
-        files = [stack.enter_context(tempfile.TemporaryFile(dir=scratch_dir)) for _ in segments]
+        files: list[tuple[_Segment, typing.BinaryIO]] = []
         pool = ThreadPoolExecutor(max_workers=len(segments))
         try:
-            futures = [pool.submit(fetch, segment, scratch) for segment, scratch in zip(segments, files, strict=True)]
-            for future in as_completed(futures):
-                future.result()
+            def submit(segment: _Segment):
+                scratch = stack.enter_context(tempfile.TemporaryFile(dir=scratch_dir))
+                files.append((segment, scratch))
+                return pool.submit(fetch, segment, scratch)
+
+            futures = {submit(segment): segment for segment in segments}
+            while futures:
+                done, _ = wait(futures, return_when=FIRST_COMPLETED)
+                for future in done:
+                    future.result()
+                    del futures[future]
+                for _ in done:
+                    for donor in sorted(futures.values(), key=lambda segment: segment.remaining, reverse=True):
+                        if (segment := donor.split()) is not None:
+                            futures[submit(segment)] = segment
+                            break
         except BaseException as exc:
             abort.local.set()
             live.close_all()
             pool.shutdown(wait=True, cancel_futures=True)
-            progress.add(-sum(scratch.tell() for scratch in files))
+            progress.add(-sum(scratch.tell() for _, scratch in files))
             if isinstance(exc, _RangeNotSupportedError) or (
                 isinstance(exc, NETWORK_ERRORS) and is_retryable_http_error(exc)
             ):
@@ -929,7 +968,7 @@ def _download_ranges(
             raise
         else:
             pool.shutdown(wait=True)
-        for scratch in files:
+        for _, scratch in sorted(files, key=lambda item: item[0].start):
             scratch.seek(0)
             while chunk := scratch.read(_READ_CHUNK):
                 _check_abort(abort)
@@ -981,7 +1020,9 @@ def _download_stream(
     if connections > 1:
         with loading_line("Connecting..."):
             probe = _probe_server(url, headers, insecure=insecure)
-        if probe is not None and probe.range_ok and probe.etag is not None and probe.content_length > 0:
+        if probe is not None and probe.range_ok and probe.etag is not None and (
+            len(_compute_segments(probe.content_length, connections)) > 1
+        ):
             progress = AggregateByteProgress(probe.content_length, label="download")
             try:
                 _download_ranges(

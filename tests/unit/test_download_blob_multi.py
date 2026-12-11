@@ -64,108 +64,36 @@ class _FakeHeaders:
 
 
 class TestProbeBlob:
-    """Tests for _probe_blob()."""
-
-    def test_range_ok(self):
-        resp = _FakeResp(
-            status=200,
-            headers={"Content-Length": "1024", "Accept-Ranges": "bytes"},
-            url="https://cdn.example.com/final.blob",
+    def test_probe_uses_cdn_get_metadata(self):
+        response = _FakeResp(
+            status=206, body=b"x", url="https://cdn.example.com/final.blob",
+            headers={"Content-Length": "1", "Content-Range": "bytes 0-0/1024", "ETag": '\"cdn\"'},
         )
-        mock_opener = mock.MagicMock()
-        mock_opener.open.return_value = resp
-        with mock.patch("chroot_distro.helpers.docker.layers.opener", return_value=mock_opener):
+        transport = mock.Mock(open=mock.Mock(return_value=response))
+        with mock.patch("chroot_distro.helpers.docker.layers.opener", return_value=transport):
             result = _probe_blob("https://registry-1.docker.io/v2/f", {})
-        assert result is not None
-        assert result.range_ok is True
+        assert result is not None and result.range_ok
         assert result.content_length == 1024
         assert result.final_url == "https://cdn.example.com/final.blob"
+        assert result.etag is None
+        transport.open.assert_called_once()
+        request = transport.open.call_args.args[0]
+        assert request.get_method() == "GET"
+        assert request.get_header("Range") == "bytes=0-0"
 
-    def test_no_range_header(self):
-        resp = _FakeResp(
-            status=200,
-            headers={"Content-Length": "2048"},
-        )
-        mock_opener = mock.MagicMock()
-        mock_opener.open.return_value = resp
-        with mock.patch("chroot_distro.helpers.docker.layers.opener", return_value=mock_opener):
+    def test_range_ignored(self):
+        transport = mock.Mock(open=mock.Mock(return_value=_FakeResp(headers={"Content-Length": "2048"})))
+        with mock.patch("chroot_distro.helpers.docker.layers.opener", return_value=transport):
             result = _probe_blob("https://registry-1.docker.io/v2/f", {})
-        assert result is not None
-        assert result.range_ok is False
+        assert result is not None and not result.range_ok
         assert result.content_length == 2048
 
-    def test_head_405_fallback_to_get(self):
-        """HEAD returns 405 -> fallback GET Range:0-0 -> 206."""
-        head_exc = urllib.error.HTTPError("https://registry-1.docker.io/v2/f", 405, "Method Not Allowed", {}, None)
-        get_resp = _FakeResp(
-            status=206,
-            headers={"Content-Range": "bytes 0-0/4096"},
-            body=b"\x00",
-            url="https://cdn.example.com/final.blob",
-        )
-
-        mock_opener = mock.MagicMock()
-        call_count = 0
-
-        def _open_side_effect(req, *a, **kw):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                raise head_exc
-            return get_resp
-
-        mock_opener.open.side_effect = _open_side_effect
-        with mock.patch("chroot_distro.helpers.docker.layers.opener", return_value=mock_opener):
-            result = _probe_blob("https://registry-1.docker.io/v2/f", {})
-        assert result is not None
-        assert result.range_ok is True
-        assert result.content_length == 4096
-
     def test_network_error(self):
-        mock_opener = mock.MagicMock()
-        mock_opener.open.side_effect = urllib.error.URLError("Connection refused")
-        with mock.patch("chroot_distro.helpers.docker.layers.opener", return_value=mock_opener):
-            result = _probe_blob("https://registry-1.docker.io/v2/f", {})
-        assert result is None
-
-    def test_no_accept_ranges_but_range_works(self):
-        """HEAD omits Accept-Ranges; GET bytes=0-0 → 206.
-
-        Verifies the two-stage probe works through the blob auth_opener path.
-        """
-        head_resp = _FakeResp(
-            status=200,
-            headers={"Content-Length": "1048576"},  # no Accept-Ranges!
-            url="https://cdn.example.com/final.blob",
-        )
-        get_resp = _FakeResp(
-            status=206,
-            headers={"Content-Range": "bytes 0-0/1048576"},
-            body=b"\x00",
-            url="https://cdn.example.com/final.blob",
-        )
-
-        mock_opener = mock.MagicMock()
-        call_count = 0
-
-        def _open_side_effect(req, *a, **kw):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return head_resp
-            return get_resp
-
-        mock_opener.open.side_effect = _open_side_effect
-        with mock.patch("chroot_distro.helpers.docker.layers.opener", return_value=mock_opener):
-            result = _probe_blob("https://registry-1.docker.io/v2/f", {})
-
-        assert result is not None
-        assert result.range_ok is True
-        assert result.content_length == 1048576
-        assert call_count == 2  # HEAD + GET
+        transport = mock.Mock(open=mock.Mock(side_effect=urllib.error.URLError("Connection refused")))
+        with mock.patch("chroot_distro.helpers.docker.layers.opener", return_value=transport):
+            assert _probe_blob("https://registry-1.docker.io/v2/f", {}) is None
 
 
-# ---------------------------------------------------------------------------
 def _digest(body):
     return "sha256:" + hashlib.sha256(body).hexdigest()
 
@@ -203,10 +131,6 @@ def test_registry_range_failure_allows_fallback_and_sibling_download(blob_cache,
         body = first if digest == bodies[first] else second
         byte_range = request.get_header("Range")
         requests.append((body, request.get_method(), byte_range))
-        if request.get_method() == "HEAD":
-            return _FakeResp(
-                url=request.full_url, headers={"Content-Length": str(len(body)), "Accept-Ranges": "bytes"},
-            )
         if byte_range is None:
             assert body == first
             fallback_started.set()
@@ -233,6 +157,43 @@ def test_registry_range_failure_allows_fallback_and_sibling_download(blob_cache,
     assert sum(body == first and method == "GET" and byte_range is None for body, method, byte_range in requests) == 1
     for body, digest in bodies.items():
         assert Path(cache.layer_cache_path(digest)).read_bytes() == body
+
+
+@pytest.mark.parametrize("sizes,workers,expected", [
+    ([40, 1], 4, [3, 1]),
+    ([40, 40], 4, [2, 2]),
+    ([40, 8, 1], 4, [2, 1, 1]),
+    ([40, 40, 40], 2, [1, 1, 1]),
+    ([40], 4, [4]),
+])
+def test_spare_connections_go_to_large_layers(blob_cache, monkeypatch, sizes, workers, expected):
+    digests = [_digest(str(index).encode()) for index in range(len(sizes))]
+    connections = {}
+    monkeypatch.setattr(pull, "layer_download_workers", lambda: workers)
+
+    def fetch(repo, digest, auth, **kwargs):
+        connections[digest] = kwargs["connections"]
+
+    monkeypatch.setattr(pull, "download_blob", fetch)
+    pull._download_layers_parallel(
+        "library/demo", [{"digest": digest} for digest in digests], dict(zip(digests, sizes)),
+        "", "https://example.invalid", "demo",
+    )
+    assert [connections[digest] for digest in digests] == expected
+
+
+def test_tiny_blob_uses_one_get_without_probing(blob_cache, monkeypatch, capsys):
+    body = b"x"
+    transport = mock.Mock(open=mock.Mock(return_value=_response(body)))
+    monkeypatch.setattr(layers, "opener", mock.Mock(side_effect=AssertionError("unexpected range probe")))
+    monkeypatch.setattr(layers, "auth_opener", lambda: transport)
+
+    dest = download_blob("library/demo", _digest(body), "", expected_size=1, connections=4)
+
+    assert Path(dest).read_bytes() == body
+    transport.open.assert_called_once()
+    assert transport.open.call_args.args[0].get_header("Range") is None
+    assert "falling back" not in capsys.readouterr().err.lower()
 
 
 @pytest.mark.parametrize("entry", ["corrupt", "symlink"])

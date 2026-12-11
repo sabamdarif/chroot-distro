@@ -636,7 +636,7 @@ Session records and device-wide locks use `/run/chroot-distro` on Linux or
 | Variable                          | What it does                                                                                                                 |
 | --------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
 | `CD_DOCKER_AUTH`                  | Sign in to a registry for `install`, `build` and `push`. Use `username:password` or `username:token`.                        |
-| `CD_DOWNLOAD_WORKERS`             | Number of download workers running at once (default 4, maximum 10).                                                          |
+| `CD_DOWNLOAD_WORKERS`             | Download workers across layers and file ranges (default 4, maximum 10). Idle range workers help finish slower ranges.        |
 | `CD_DOWNLOAD_RATE_LIMIT`          | Limit download speed, such as `5M` for 5 MiB/s. No limit by default.                                                         |
 | `CD_DOWNLOAD_MAX_RETRIES`         | Times to retry each failed download (default 3, maximum 20).                                                                 |
 | `CD_BUILD_CACHE_MAX`              | Limit the build cache size, such as `1G`. Remove old results after each build.                                               |
