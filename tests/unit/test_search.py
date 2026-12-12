@@ -7,7 +7,7 @@ import sys
 import urllib.error
 import urllib.parse
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -19,6 +19,10 @@ def _response(monkeypatch, body, length=None):
     response = io.BytesIO(body)
     response.headers = {} if length is None else {"Content-Length": str(length)}
     monkeypatch.setattr(search, "http_opener", lambda: Mock(open=Mock(return_value=response)))
+
+
+def _http_error(status, headers=None):
+    return urllib.error.HTTPError(search._HUB_SEARCH_URL, status, "reason-fixture", headers or {}, io.BytesIO())
 
 
 @pytest.mark.parametrize("payload", [[], {}, {"results": {}}, {"results": None}])
@@ -104,16 +108,67 @@ def test_search_cli_requests_only_the_first_page(monkeypatch, capsys, alias, opt
     assert "alpine" in capsys.readouterr().err
 
 
-def test_search_cli_quiet_http_error(monkeypatch, capsys):
-    body = io.BytesIO()
-    error = urllib.error.HTTPError(search._HUB_SEARCH_URL, 429, "reason-fixture", {}, body)
-    monkeypatch.setattr(search, "http_opener", lambda: Mock(open=Mock(side_effect=error)))
+@pytest.mark.parametrize(("headers", "delay"), [({}, 5), ({"Retry-After": "2"}, 5), ({"Retry-After": "7"}, 7)])
+def test_search_retries_rate_limited_request(monkeypatch, capsys, headers, delay):
+    error = _http_error(429, headers)
+    response = io.BytesIO(b'{"results":[{"name":"alpine"}]}')
+    response.headers = {}
+    open_ = Mock(side_effect=[error, response])
+
+    def wait(_seconds):
+        assert error.fp.closed
+
+    sleep = Mock(side_effect=wait)
+    monkeypatch.setattr("time.sleep", sleep)
+    monkeypatch.setattr(search, "http_opener", lambda: Mock(open=open_))
+    monkeypatch.setattr(message, "_quiet", False)
+
+    search.command_search(SimpleNamespace(term="alpine"))
+
+    assert open_.call_count == 2
+    sleep.assert_called_once_with(delay)
+    err = capsys.readouterr().err
+    assert f"retrying in {delay}s" in err
+    assert "  alpine " in err
+
+
+def test_quiet_search_reports_rate_limit_after_retries(monkeypatch, capsys):
+    errors = [_http_error(429) for _ in range(5)]
+    open_ = Mock(side_effect=errors)
+    sleep = Mock()
+    monkeypatch.setattr("time.sleep", sleep)
+    monkeypatch.setattr(search, "http_opener", lambda: Mock(open=open_))
     monkeypatch.setattr(message, "_quiet", False)
     monkeypatch.setattr(sys, "argv", ["chroot-distro", "find", "--quiet", "alpine"])
     with pytest.raises(SystemExit) as caught:
         cli.main()
     assert caught.value.code == 1
-    assert body.closed
+    assert open_.call_count == 5
+    assert sleep.call_args_list == [call(5)] * 4
+    assert all(error.fp.closed for error in errors)
     err = capsys.readouterr().err
     assert "Docker Hub search failed (HTTP 429)" in err
+    assert "retrying" not in err
     assert "reason-fixture" not in err
+
+
+@pytest.mark.parametrize(("status", "headers"), [
+    (429, {"Retry-After": "3600"}),
+    (429, {"X-RateLimit-Remaining": "0"}),
+    (503, {"Retry-After": "7"}),
+])
+def test_search_reports_nonretryable_http_error_at_once(monkeypatch, capsys, status, headers):
+    error = _http_error(status, headers)
+    open_ = Mock(side_effect=error)
+    sleep = Mock()
+    monkeypatch.setattr("time.sleep", sleep)
+    monkeypatch.setattr(search, "http_opener", lambda: Mock(open=open_))
+
+    with pytest.raises(SystemExit) as caught:
+        search.command_search(SimpleNamespace(term="alpine"))
+
+    assert caught.value.code == 1
+    open_.assert_called_once()
+    sleep.assert_not_called()
+    assert error.fp.closed
+    assert f"Docker Hub search failed (HTTP {status})" in capsys.readouterr().err

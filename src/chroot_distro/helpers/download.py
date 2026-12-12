@@ -534,6 +534,7 @@ def retry_http(
     what: str,
     max_retries: int = 5,
     retry_delay: float = 5,
+    retry_status: int | None = None,
     abort_event: "_Abort | None" = None,
 ) -> typing.Any:
     """Run *operation* (a zero-arg callable performing one HTTP request),
@@ -545,6 +546,8 @@ def retry_http(
     retrying or logging, so the caller can translate it into a meaningful
     message. The original exception is likewise re-raised once every attempt is
     spent. *what* is a short label for the retry log line.
+
+    When *retry_status* is given, only that HTTP status is eligible for retry.
 
     When *abort_event* is given, an abort (Ctrl+C) is honoured between
     attempts and during the retry delay: a force-closed socket surfaces as a
@@ -565,6 +568,8 @@ def retry_http(
         except NETWORK_ERRORS as exc:
             if abort_event is not None and abort_event.is_set():
                 raise KeyboardInterrupt from exc
+            if retry_status is not None and (not isinstance(exc, urllib.error.HTTPError) or exc.code != retry_status):
+                raise
             if not is_retryable_http_error(exc) or attempt >= max_retries - 1:
                 raise
             delay = retry_delay

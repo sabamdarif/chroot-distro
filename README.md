@@ -405,8 +405,8 @@ chroot-distro search [OPTIONS] TERM
 Aliases: find, se
 ```
 
-Search Docker Hub images. Use `-l` or `--limit N` to set the number of results
-(default 25, maximum 100). Use `-q` or `--quiet` to hide status messages.
+Search Docker Hub with retries for temporary rate limits. `-l N` or `--limit N`
+sets the limit (default 25, max 100). `-q` or `--quiet` hides status messages.
 
 ### info
 

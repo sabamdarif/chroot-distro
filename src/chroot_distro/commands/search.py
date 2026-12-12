@@ -5,6 +5,7 @@
 Hub's search endpoint is not part of the registry API, so this command is Hub-only by
 construction and there is nothing to generalise to other registries. Read-only and
 unauthenticated, which is why `cli.main` never elevates it.
+Temporary rate limits use the shared HTTP retry policy.
 """
 
 import json
@@ -22,6 +23,7 @@ from chroot_distro.helpers.download import (
     http_opener,
     new_request,
     require_complete_body,
+    retry_http,
 )
 from chroot_distro.message import C, crit_error, escape_controls, is_quiet, msg
 from chroot_distro.progress import loading_line
@@ -77,7 +79,7 @@ def command_search(args) -> None:
 
     try:
         with loading_line(f"Searching Docker Hub for '{display_term}'..."):
-            results = _fetch(term, limit)
+            results = retry_http(lambda: _fetch(term, limit), what="Docker Hub search", retry_status=429)
     except urllib.error.HTTPError as exc:
         exc.close()
         crit_error(f"Docker Hub search failed (HTTP {exc.code}).")
