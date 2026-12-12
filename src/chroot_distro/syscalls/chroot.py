@@ -26,7 +26,8 @@ kernels search both the process's session and its UID's user-session keyring
 for v1 fscrypt keys. When the filesystem itself has no active key, look for
 the matching key in Android's filesystem keyring under either session.
 If Android denies the policy query, use the named ring when the rootfs is
-encrypted and the filesystem lacks the fscrypt key status ioctl.
+encrypted and the filesystem lacks the fscrypt key status ioctl. If Android
+denies both queries, require a legacy fscrypt logon key in the named ring.
 Linking that ring lets Android remove the key while the guest is running.
 
 The guest waits at a startup gate when login or run needs to publish a session.
@@ -43,11 +44,13 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import enum
 import errno
 import fcntl
 import functools
 import logging
 import os
+import re
 import select
 import signal
 import struct
@@ -158,9 +161,11 @@ _KEY_SYSCALLS = {
     "riscv64": (219, 218),
 }
 KEYCTL_JOIN_SESSION_KEYRING = 1
+KEYCTL_DESCRIBE = 6
 KEYCTL_LINK = 8
 KEYCTL_UNLINK = 9
 KEYCTL_SEARCH = 10
+KEYCTL_READ = 11
 KEY_SPEC_PROCESS_KEYRING = -2
 KEY_SPEC_SESSION_KEYRING = -3
 
@@ -191,21 +196,29 @@ def _set_no_new_privs() -> None:
     check_syscall(libc_prctl(PR_SET_NO_NEW_PRIVS, 1), "prctl(PR_SET_NO_NEW_PRIVS)")
 
 
-def _needs_legacy_fscrypt_keyring(fd: int) -> bool:
-    """Check the encrypted inode flag and probe filesystem key support on the same fd."""
+class _KeyringLookup(enum.Enum):
+    BY_NAME = enum.auto()
+    REQUIRE_LOGON_KEY = enum.auto()
+
+
+def _encrypted_rootfs_lookup(fd: int) -> _KeyringLookup | None:
+    """Choose how to verify the ring when Android hides the rootfs policy."""
     flags = bytearray(4)
     fcntl.ioctl(fd, _FS_IOC_GETFLAGS, flags)
     if not (int.from_bytes(flags, sys.byteorder) & _FS_ENCRYPT_FL):
-        return False
+        return None
     try:
         fcntl.ioctl(fd, _FS_IOC_GET_ENCRYPTION_KEY_STATUS, 0)
+    except PermissionError:
+        return _KeyringLookup.REQUIRE_LOGON_KEY
     except OSError as exc:
-        return exc.errno == errno.ENOTTY
-    return False
+        if exc.errno == errno.ENOTTY:
+            return _KeyringLookup.BY_NAME
+    return None
 
 
-def _legacy_fscrypt_descriptor() -> bytes | None:
-    """Return a v1 descriptor, empty bytes for name-only lookup, or None to skip."""
+def _legacy_fscrypt_descriptor() -> bytes | _KeyringLookup | None:
+    """Return the v1 descriptor or fallback lookup to use for this rootfs."""
     policy = bytearray(12)
     try:
         fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -214,8 +227,10 @@ def _legacy_fscrypt_descriptor() -> bytes | None:
                 fcntl.ioctl(fd, _FS_IOC_GET_ENCRYPTION_POLICY, policy)
             except PermissionError:
                 override = os.environ.get("CD_ANDROID_FSCRYPT_KEYRING")
-                if override == "1" or (override is None and _needs_legacy_fscrypt_keyring(fd)):
-                    return b""
+                if override == "1":
+                    return _KeyringLookup.BY_NAME
+                if override is None:
+                    return _encrypted_rootfs_lookup(fd)
                 return None
             if policy[0] != _FSCRYPT_POLICY_V1:
                 return None
@@ -236,8 +251,28 @@ def _legacy_fscrypt_descriptor() -> bytes | None:
     return None
 
 
+def _contains_fscrypt_logon_key(keyctl: typing.Callable[..., int], keyring: int) -> bool:
+    """Inspect member IDs and descriptions. Only the ring itself is read."""
+    ring = ctypes.c_int(keyring)
+    size = keyctl(KEYCTL_READ, ring, None, 0)
+    if not 0 < size <= 1024 * 1024 or size % 4:
+        return False
+    members = (ctypes.c_int32 * (size // 4))()
+    used = keyctl(KEYCTL_READ, ring, members, size)
+    if not 0 < used <= size or used % 4:
+        return False
+    description = ctypes.create_string_buffer(128)
+    for member in members[: used // 4]:
+        length = keyctl(KEYCTL_DESCRIBE, ctypes.c_int(member), description, len(description))
+        if 0 < length <= len(description) and re.fullmatch(
+            rb"logon;[0-9]+;[0-9]+;[0-9a-fA-F]+;(?:ext4|f2fs|fscrypt):[0-9a-fA-F]{16}", description.value
+        ):
+            return True
+    return False
+
+
 def _find_legacy_fscrypt_keyring(
-    keyctl: typing.Callable[..., int], descriptor: bytes, *, request_key_nr: int | None = None
+    keyctl: typing.Callable[..., int], descriptor: bytes | _KeyringLookup, *, request_key_nr: int | None = None
 ) -> int | None:
     """A null request_key callout searches subscribed rings without starting a userspace helper."""
     for name in (b"fscrypt", b"e4crypt"):
@@ -253,8 +288,12 @@ def _find_legacy_fscrypt_keyring(
             keyring = syscall_libc().syscall(ctypes.c_long(request_key_nr), b"keyring", name, None, 0)
         if keyring < 0:
             continue
-        if descriptor == b"":
+        if descriptor is _KeyringLookup.BY_NAME:
             return keyring
+        if descriptor is _KeyringLookup.REQUIRE_LOGON_KEY:
+            if _contains_fscrypt_logon_key(keyctl, keyring):
+                return keyring
+            continue
         for prefix in (b"ext4:", b"f2fs:", b"fscrypt:"):
             key = keyctl(
                 KEYCTL_SEARCH,
@@ -297,7 +336,7 @@ def _join_session_keyring() -> None:
     libc = syscall_libc()
     keyctl_nr, request_key_nr = numbers
 
-    def keyctl(command: int, *args: ctypes.c_int | ctypes.c_char_p) -> int:
+    def keyctl(command: int, *args: object) -> int:
         return int(libc.syscall(ctypes.c_long(keyctl_nr), ctypes.c_int(command), *args))
 
     descriptor = _legacy_fscrypt_descriptor() if IS_TERMUX else None
@@ -308,7 +347,7 @@ def _join_session_keyring() -> None:
         if keyring is not None:
             _transfer_legacy_fscrypt_keyring(keyctl, keyring)
             return
-        if descriptor == b"" and os.environ.get("CD_ANDROID_FSCRYPT_KEYRING") == "1":
+        if descriptor is _KeyringLookup.BY_NAME and os.environ.get("CD_ANDROID_FSCRYPT_KEYRING") == "1":
             raise OSError(
                 errno.ENOKEY, "Android denied the fscrypt policy query and neither fscrypt nor e4crypt is accessible"
             )

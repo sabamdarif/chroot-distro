@@ -866,8 +866,8 @@ def test_termux_keyring_uses_32bit_python_abi(monkeypatch, kernel_arch, keyctl_n
         (None, 0, -errno.EACCES, b"00ff010203040506"),
         (errno.ENODATA, 0, None, None),
         (errno.ENOTTY, 0, None, None),
-        (errno.EACCES, 0, None, b""),
-        (errno.EPERM, 0, None, b""),
+        (errno.EACCES, 0, None, chroot._KeyringLookup.BY_NAME),
+        (errno.EPERM, 0, None, chroot._KeyringLookup.BY_NAME),
         (None, 2, None, None),
     ],
 )
@@ -1008,8 +1008,16 @@ def test_denied_android_policy_keyring(monkeypatch, override, found):
     assert searches == ([] if override == "0" else [b"fscrypt", b"e4crypt"] * 2)
 
 
-@pytest.mark.parametrize("flags, status_errno", [(0, None), (None, None), (0x800, errno.EFAULT), (0x800, errno.EACCES)])
-def test_denied_android_policy_skips_unconfirmed_legacy_storage(monkeypatch, flags, status_errno):
+@pytest.mark.parametrize(
+    "flags, status_errno, expected",
+    [
+        (0x80800, errno.EACCES, chroot._KeyringLookup.REQUIRE_LOGON_KEY),
+        (0x80000, None, None),
+        (None, None, None),
+        (0x80800, errno.EFAULT, None),
+    ],
+)
+def test_denied_android_policy_selects_only_confirmed_legacy_storage(monkeypatch, flags, status_errno, expected):
     monkeypatch.delenv("CD_ANDROID_FSCRYPT_KEYRING", raising=False)
 
     def ioctl(fd, request, arg):
@@ -1025,7 +1033,43 @@ def test_denied_android_policy_skips_unconfirmed_legacy_storage(monkeypatch, fla
         raise OSError(status_errno, "key status")
 
     monkeypatch.setattr(chroot.fcntl, "ioctl", ioctl)
-    assert chroot._legacy_fscrypt_descriptor() is None
+    assert chroot._legacy_fscrypt_descriptor() == expected
+
+
+@pytest.mark.parametrize(
+    "member_description, expected",
+    [
+        (b"logon;0;0;3f010000;ext4:0123456789abcdef", 32),
+        (b"logon;0;0;3f010000;f2fs:0123456789abcdef", 32),
+        (b"logon;0;0;3f010000;fscrypt:0123456789abcdef", 32),
+        (b"fscrypt-provisioning;0;0;3f010000;fscrypt:0123456789abcdef", None),
+        (b"user;0;0;3f010000;ext4:0123456789abcdef", None),
+        (b"logon;0;0;3f010000;ext4:other", None),
+        (None, None),
+    ],
+)
+def test_hidden_policy_requires_a_legacy_logon_key_in_the_named_ring(member_description, expected):
+    def keyctl(command, key, *args):
+        if command == chroot.KEYCTL_SEARCH:
+            kind, name, dest = args
+            assert (kind.value, dest.value) == (b"keyring", 0)
+            return {b"fscrypt": 31, b"e4crypt": 32}[name.value]
+        if command == chroot.KEYCTL_READ:
+            assert key.value in (31, 32)
+            if key.value == 31:
+                return 0
+            members, size = args
+            if size:
+                members[0] = 73
+            return 4
+        assert command == chroot.KEYCTL_DESCRIBE and key.value == 73
+        if member_description is None:
+            return -1
+        buffer, size = args
+        buffer.value = member_description
+        return len(member_description) + 1
+
+    assert chroot._find_legacy_fscrypt_keyring(keyctl, chroot._KeyringLookup.REQUIRE_LOGON_KEY) == expected
 
 
 @pytest.mark.parametrize("failure", [None, "process link", "join", "session link", "unlink"])
