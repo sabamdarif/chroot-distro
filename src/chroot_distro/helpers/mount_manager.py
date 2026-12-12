@@ -13,6 +13,8 @@ outside.
 Every mount target is resolved by descriptor (`helpers/mount_targets.py`) rather
 than a joined name: the rootfs is untrusted input, and mount(2) resolving a name
 through a symlink the image planted is the host-write hole the walk refuses.
+Verified desktop bind sources are also opened by descriptor in the namespace
+doing the mount, since mount(2) rejects a source from another mount namespace.
 
 An existing bind is reused only after stopping outward propagation, since concurrent
 sessions share mounts. A mount left by a dead namespace is MNT_LOCKED, so umount2
@@ -228,7 +230,7 @@ def _filter_bind_options(options: str) -> str:
 
 
 def safe_mount(
-    source: str | int,
+    source: str,
     target: str,
     *,
     rootfs: str,
@@ -238,10 +240,12 @@ def safe_mount(
     required_child: str = "",
     create: bool = True,
     replace_existing: bool = False,
+    source_stat: os.stat_result | None = None,
 ) -> None:
     """Safely bind-mount *source* onto *target* under *rootfs*.
 
-    An integer source is a descriptor the caller pins until this call returns.
+    With *source_stat*, open the canonical source without following symlinks
+    and verify its identity, mode and owner before binding by descriptor.
     The target is resolved by descriptor (mount_targets.bind_mount_fd): every
     component is opened O_NOFOLLOW off the rootfs, and mount(2) is handed the
     leaf's procfs fd name, so a symlink the image planted on the target path
@@ -257,14 +261,14 @@ def safe_mount(
     remount pass applies them, re-resolving the leaf first: a descriptor
     opened before the bind still names the pre-bind mount.
     """
-    if isinstance(source, int):
-        source_abs = fd_path(source)
-        source_is_dir = stat.S_ISDIR(os.fstat(source).st_mode)
-    else:
+    if source_stat is None:
         source_abs = os.path.realpath(source)
         if not os.path.exists(source_abs):
             raise MountError(f"Mount source does not exist: {source}")
         source_is_dir = os.path.isdir(source_abs)
+    else:
+        source_abs = source
+        source_is_dir = stat.S_ISDIR(source_stat.st_mode)
 
     parts = mount_targets.guest_parts(rootfs, target)
     if not parts:
@@ -288,7 +292,15 @@ def safe_mount(
     kernel_options = _filter_bind_options(options)
 
     def _do_mount(rootfs_fd: int = -1) -> bytes:
+        source_fd = -1
         try:
+            if source_stat is not None:
+                source_fd = mount_targets.open_bind_source(source_abs)
+                info = os.fstat(source_fd)
+                if not os.path.samestat(source_stat, info) or (source_stat.st_mode, source_stat.st_uid, source_stat.st_gid) != (
+                    info.st_mode, info.st_uid, info.st_gid
+                ):
+                    raise MountError("Desktop bind source changed before mounting")
             if already_mounted:
                 fd = mount_targets.resolve_mount_target(rootfs, parts, create=False, rootfs_fd=rootfs_fd)
                 if fd is None:
@@ -303,7 +315,7 @@ def safe_mount(
                 if reuse_existing:
                     return b""
             mount_targets.bind_mount_fd(
-                source_abs,
+                fd_path(source_fd) if source_fd >= 0 else source_abs,
                 rootfs,
                 parts,
                 want=want,
@@ -322,6 +334,9 @@ def safe_mount(
             if not emit_json_diagnostic("error", message):
                 sys.stderr.write(message + "\n")
             raise
+        finally:
+            if source_fd >= 0:
+                os.close(source_fd)
         return b""
 
     if holder is not None:

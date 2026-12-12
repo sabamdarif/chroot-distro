@@ -156,31 +156,56 @@ def test_get_bindings_respects_destination_and_recurses_for_runtime(display_dirs
     assert str(root / "guest/tmp/.X11-unix") not in recursive
 
 
-def test_socket_replaced_after_planning_skips_mount(display_dirs, monkeypatch):
+@pytest.mark.parametrize("namespaced", [False, True])
+def test_desktop_bind_validates_source_in_mount_namespace(display_dirs, monkeypatch, namespaced):
     root, runtime, _ = display_dirs
-    path = root / "real"
-    alias = root / "alias"
-    alias.symlink_to(path)
-    fake_mount = Mock()
+    path = (root / "real").resolve()
+    target = runtime / "target"
+    in_holder = False
+
+    def call(mount, *, prepare):
+        nonlocal in_holder
+        in_holder = True
+        fd = prepare()
+        try:
+            return mount(rootfs_fd=fd)
+        except isolation.MountError:
+            return None
+        finally:
+            os.close(fd)
+            in_holder = False
+
+    open_source = isolation.mount_targets.open_bind_source
+
+    def open_in_mount_namespace(path):
+        assert in_holder == namespaced
+        return open_source(path)
+
+    def mounted(source, rootfs, parts, **opts):
+        assert in_holder == namespaced
+        assert os.path.samestat(os.fstat(int(source.rsplit("/", 1)[-1])), path.stat())
+        assert rootfs == str(runtime)
+        assert parts == [target.name]
+
+    holder = Mock(call=call) if namespaced else None
+    fake_mount = Mock(side_effect=mounted)
     monkeypatch.setattr(isolation.holder_state, "refuse_shared_authority", Mock())
-    monkeypatch.setattr(isolation.mount_manager, "safe_mount", fake_mount)
+    monkeypatch.setattr(isolation.mount_manager, "is_mounted", Mock(return_value=False))
+    monkeypatch.setattr(isolation.mount_targets, "open_bind_source", open_in_mount_namespace)
+    monkeypatch.setattr(isolation.mount_targets, "bind_mount_fd", fake_mount)
     with ExitStack() as stack:
         listen(stack, path)
         settings = {str(path): path.stat()}
         path.unlink()
         listen(stack, path)
-        kwargs = dict(best_effort_sources=frozenset({str(path)}), source_stats=settings)
-        assert isolation.apply_bind_mounts(str(runtime), [(str(path), str(alias))], **kwargs) == []
+        binds = [(str(path), str(target))]
+        kwargs = dict(holder=holder, best_effort_sources=frozenset({str(path)}), source_stats=settings)
+        assert isolation.apply_bind_mounts(str(runtime), binds, **kwargs) == []
         fake_mount.assert_not_called()
 
-        def mounted(fd, target, **opts):
-            assert os.path.samestat(os.fstat(fd), path.stat())
-            assert target == str(alias)
-
-        fake_mount.side_effect = mounted
         settings[str(path)] = path.stat()
-        assert isolation.apply_bind_mounts(str(runtime), [(str(path), str(alias))], **kwargs) == [str(alias)]
-        fd = fake_mount.call_args.args[0]
+        assert isolation.apply_bind_mounts(str(runtime), binds, **kwargs) == [str(target)]
+        fd = int(fake_mount.call_args.args[0].rsplit("/", 1)[-1])
         with pytest.raises(OSError) as closed:
             os.fstat(fd)
         assert closed.value.errno == errno.EBADF
