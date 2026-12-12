@@ -171,11 +171,11 @@ chroot-distro login ubuntu --bind "$PWD:/work:ro" --work-dir /work
   conflict with mounts already in use.
 - **Guest commands on Termux.** Programs use paths inside the container
   independently of the host's `termux-exec` preload.
-- **Legacy Android file-based encryption.** If a v1 rootfs needs a key from
-  Android's filesystem keyring, the guest gets a link to the matching ring.
-  If Android denies the policy query, login looks up the ring by name when it
-  detects encrypted storage without filesystem key support. Use trusted guests
-  on this storage. The ring can hold keys for other Android storage.
+- **Legacy Android file-based encryption.** A guest gets a link to Android's
+  keyring if its v1 rootfs needs it. On encrypted storage with a hidden policy,
+  login looks up the ring by name if the key status query is unsupported. If
+  Android denies both queries, the ring must contain a legacy fscrypt logon key.
+  Use trusted guests here. The ring can hold keys for other Android storage.
 
 ### run
 
