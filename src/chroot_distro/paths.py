@@ -26,7 +26,7 @@ the swap and pins the inode it validated. Handing the resolved string back to th
 kernel is the bug this file exists to prevent.
 
 Storage openers guard each component below the configured XDG data base or
-Termux prefix. Legacy lock writers also guard the prefix's ancestry on
+Termux prefix. Legacy lock cleanup also guards the prefix's ancestry on
 Termux. Discovery and the single-container installed check both treat any
 entry at the incomplete marker as unavailable for execution.
 FileNotFoundError is ordinary missing storage; other refusals become
@@ -350,10 +350,14 @@ def open_container_data_dir(name: str, *, create: bool = False) -> int:
     return _open_storage_dir(container_data_dir(name), anchor, create=create)
 
 
-def open_legacy_lock_root(runtime: str, *, create: bool) -> int:
-    """Reject Termux prefix symlinks before writing optional legacy locks."""
-    anchor = TERMUX_PREFIX if IS_TERMUX else os.path.dirname(runtime) or os.curdir
-    return _open_storage_dir(runtime, anchor, create=create, guarded_anchor=IS_TERMUX)
+def open_legacy_locks_dir() -> int:
+    """Pin existing legacy locks for cleanup, without creating runtime state."""
+    anchor = TERMUX_PREFIX if IS_TERMUX else os.path.dirname(RUNTIME_DIR) or os.curdir
+    root = _open_storage_dir(RUNTIME_DIR, anchor, create=False, guarded_anchor=IS_TERMUX)
+    try:
+        return dirfd.opendir_at(root, "locks")
+    finally:
+        os.close(root)
 
 
 # Android versions that symlink /data/user/0 use /data/data as the target.

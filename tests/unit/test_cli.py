@@ -134,18 +134,24 @@ def test_main_login_requires_root():
 
 
 @patch("chroot_distro.cli.IS_TERMUX", True)
-def test_main_termux_list_does_not_require_root():
-    # In Termux, 'list' does not require root
+@pytest.mark.parametrize("quiet", [False, True])
+def test_main_termux_list_requires_root_only_for_full_reports(quiet):
     mock_list = MagicMock()
     with (
-        patch("sys.argv", ["chroot-distro", "list"]),
+        patch("sys.argv", ["chroot-distro", "list"] + (["-q"] if quiet else [])),
         patch("os.geteuid", return_value=1000),
-        patch("chroot_distro.elevate.elevate_or_die") as mock_elevate,
+        patch("chroot_distro.elevate.elevate_or_die", side_effect=RootRequiredError("mock error")) as mock_elevate,
         patch.dict("chroot_distro.cli._COMMAND_HANDLERS", {"list": mock_list}),
     ):
-        main()
-        mock_list.assert_called_once()
-        mock_elevate.assert_not_called()
+        if quiet:
+            main()
+            mock_list.assert_called_once()
+            mock_elevate.assert_not_called()
+        else:
+            with pytest.raises(SystemExit, match="1"):
+                main()
+            mock_list.assert_not_called()
+            mock_elevate.assert_called_once()
 
 
 @patch("chroot_distro.cli.IS_TERMUX", False)
@@ -186,7 +192,7 @@ def test_main_version():
 def test_main_termux_clears_preload():
     mock_list = MagicMock()
     with (
-        patch("sys.argv", ["chroot-distro", "list"]),
+        patch("sys.argv", ["chroot-distro", "list", "-q"]),
         patch("os.geteuid", return_value=1000),
         patch.dict("os.environ", {"LD_PRELOAD": "fake-preload", "LD_LIBRARY_PATH": "fake-libpath"}),
         patch.dict("chroot_distro.cli._COMMAND_HANDLERS", {"list": mock_list}),
@@ -196,6 +202,7 @@ def test_main_termux_clears_preload():
         assert os.environ.get("LD_PRELOAD") == "fake-preload"
         assert os.environ.get("LD_LIBRARY_PATH") == "fake-libpath"
         main()
+        mock_list.assert_called_once()
         assert "LD_PRELOAD" not in os.environ
         assert "LD_LIBRARY_PATH" not in os.environ
 

@@ -18,6 +18,7 @@ process-tree walk then has nothing to find.
 Credentials and environment-backed build inputs use the anonymous descriptor
 in elevation_handoff.py. The Linux Python prelude restores the caller's
 working directory and fixed environment before replaying the original argv.
+It preserves the selected data and cache bases even when XDG variables are unset.
 It also sets HOME from the root account when sudo help lists no set-home option.
 
 Termux is the other half. `su -c` from Magisk, KernelSU or APatch drops into a raw
@@ -42,8 +43,10 @@ from importlib.machinery import ModuleSpec
 
 from chroot_distro.constants import (
     ANDROID_HOST_ENV_VARS,
+    BASE_CACHE_DIR,
     INVOKING_UID_ENV,
     IS_TERMUX,
+    RUNTIME_DIR,
     TERMUX_APP_PACKAGE,
     TERMUX_HOME,
     TERMUX_PREFIX,
@@ -126,9 +129,9 @@ def _forwarded_env(*, termux: bool = False) -> dict[str, str]:
             TERMUX__PREFIX=TERMUX_PREFIX,
         )
     else:
-        for name in ("XDG_DATA_HOME", "XDG_CACHE_HOME"):
-            if value := os.environ.get(name):
-                values[name] = value if os.path.isabs(value) else os.path.join(os.getcwd(), value)
+        for name, root in (("XDG_DATA_HOME", RUNTIME_DIR), ("XDG_CACHE_HOME", BASE_CACHE_DIR)):
+            value = os.environ.get(name) or os.path.dirname(root)
+            values[name] = value if os.path.isabs(value) else os.path.join(os.getcwd(), value)
 
     spec = _module_entry_point()
     if spec is not None and spec.origin and not sys.flags.ignore_environment:

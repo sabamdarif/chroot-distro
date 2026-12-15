@@ -486,5 +486,5 @@ Four places, all required:
 **Regular Linux:**
 
 - Elevates with `sudo`, `doas`, `pkexec` or `su`, and errors out when none is available
-- Containers live in root's XDG dirs
+- Containers use the invoking user's XDG dirs across automatic elevation
 - GPU passthrough auto-detected (NVIDIA/AMD/Intel)

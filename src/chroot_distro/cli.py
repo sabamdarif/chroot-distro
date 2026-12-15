@@ -11,8 +11,8 @@ For `login` and `run`, the sub-parser hands the guest arguments straight to the
 handler and checks only the host arguments.
 
 `help`, `search` and command replay output never elevate.
-On Termux `list` reads only container metadata so it stays
-unprivileged.
+On Termux `list -q` reads only names and stays unprivileged. Full list reports
+need the protected locks and session records.
 Everything else elevates, `info` included: its kernel answers come from probes that
 need root, and a rootless report would be the one a bug cannot be filed with. There is
 no rootless fallback, so a command that needs root and cannot get it fails here.
@@ -296,12 +296,11 @@ def _run() -> None:
     if canonical != "list" and getattr(args, "quiet", False):
         set_quiet(True)
 
-    # Termux list reads the shared prefix. ps needs the protected registry and procfs.
     requires_root = False
     if canonical in ("help", "search"):
         requires_root = False
     elif IS_TERMUX:
-        requires_root = canonical != "list"
+        requires_root = canonical != "list" or not getattr(args, "quiet", False)
     else:
         requires_root = True
 

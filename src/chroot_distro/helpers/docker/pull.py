@@ -2,8 +2,10 @@
 # Copyright (C) 2025-2026 Md Arif
 """Resolve an image reference to one platform's manifest, then fill the rootfs.
 
-`pull_image` checks the manifest cache for tagged references. Pinned references fetch
-metadata from the registry and verify it against the requested digest. Both download
+`resolve_image` verifies metadata before a caller creates container state. Install
+can refresh tags and pass the resolved metadata to `pull_image` without resolving
+them again. Other pulls check the manifest cache for tagged references. Pinned
+references fetch metadata and verify the requested digest. Both download
 missing layers in parallel and apply layers in order into a rootfs the caller has
 already validated. The whole platform selects a manifest from an index and addresses
 the manifest cache.
@@ -319,6 +321,42 @@ class _Image(typing.NamedTuple):
     sizes: dict[str, int | None]
 
 
+ResolvedImage = tuple[_Image, str, str | None]
+
+
+def resolve_image(
+    image_ref: str, platform: Platform, insecure: bool = False, *, refresh: bool = False,
+) -> ResolvedImage:
+    """Resolve metadata only, refreshing registry tags when requested.
+
+    Locally built manifests have no registry response digest and stay local.
+    """
+    parsed = parse_reference(image_ref)
+    manifest = None
+    if not parsed.digest:
+        manifest, _, config = load_manifest_cache(image_ref, platform)
+        if manifest is not None and (not refresh or "_digest" not in manifest):
+            layers, sizes = manifest_layers(manifest, size_optional=True)
+            return _Image(manifest, config, layers, sizes), "", None
+    insecure = insecure_for(parsed.registry, insecure)
+    try:
+        image, auth, base = _resolve_image(image_ref, platform, insecure=insecure)
+    except NETWORK_ERRORS as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            if exc.code in (401, 403):
+                raise RuntimeError(auth_denied_msg(image_ref, exc.code)) from exc
+            if exc.code == 429:
+                ref = (parsed.registry, parsed.repo, parsed.manifest_ref)
+                raise RuntimeError(rate_limited_msg(image_ref, ref, exc)) from exc
+            if exc.code == 404:
+                raise RuntimeError(f"Image not found: '{image_ref}' does not exist on the registry.") from exc
+        if not parsed.digest and manifest is None:
+            log_error(f"No cached manifest found for '{image_ref}' ({platform}).")
+        raise RuntimeError(f"Network error: {registry_failure(exc)}") from exc
+    save_manifest_cache(image_ref, platform, image.manifest, parsed.repo, image.config)
+    return image, auth, base
+
+
 def _resolve_image(image_ref: str, platform: Platform, insecure: bool = False) -> tuple[_Image, str, str]:
     """Resolve and verify the selected manifest and config."""
     parsed = parse_reference(image_ref)
@@ -434,6 +472,7 @@ def pull_image(
     insecure: bool = False,
     *,
     before_apply: typing.Callable[[], None] | None = None,
+    resolved: ResolvedImage | None = None,
 ) -> dict[str, typing.Any]:
     """Pull an OCI/Docker image and extract all layers into the *rootfs_fd* tree.
 
@@ -448,19 +487,14 @@ def pull_image(
 
     The parsed manifest cache cannot prove which bytes supplied it, so a digest
     reference always fetches metadata. *before_apply* runs after metadata and
-    missing layers are fetched, including for images with no layers.
+    missing layers are fetched, including for images with no layers. *resolved*
+    reuses a caller's validated metadata without another mutable tag lookup.
     """
-    auth = ""
-    base = None
-
     parsed = parse_reference(image_ref)
     registry, repo = parsed.registry, parsed.repo
     ref = (registry, repo, parsed.manifest_ref)
-    if parsed.digest:
-        manifest = None
-        image_config: dict[str, typing.Any] = {}
-    else:
-        manifest, _cached_repo, image_config = load_manifest_cache(image_ref, platform)
+    image, auth, base = resolved if resolved is not None else resolve_image(image_ref, platform, insecure=insecure)
+    manifest, image_config, layers, sizes = image
     # Docker Hub is verified HTTPS whatever --allow-insecure says; decided
     # here, once, so no request below can use the insecure opener for it.
     insecure = insecure_for(registry, insecure)
@@ -482,28 +516,11 @@ def pull_image(
             log_error(f"{missing} of {len(sizes)} cached layer blob(s) for '{image_ref}' ({platform}) need a download.")
             raise RuntimeError(f"Network error: {registry_failure(net_err)}") from net_err
 
-    if manifest is not None:
-        layers, sizes = manifest_layers(manifest, size_optional=True)
+    if base is None:
         missing = sum(not has_blob_file(layer_cache_path(digest)) for digest in sizes)
         if missing:
             log_info(f"Downloading {missing} missing layer(s) for '{image_ref}' ({platform})...")
             auth, base = authenticate_cached(missing)
-    else:
-        try:
-            image, auth, base = _resolve_image(image_ref, platform, insecure=insecure)
-            manifest, image_config, layers, sizes = image
-        except NETWORK_ERRORS as net_err:
-            if isinstance(net_err, urllib.error.HTTPError):
-                if net_err.code in (401, 403):
-                    raise RuntimeError(auth_denied_msg(image_ref, net_err.code)) from net_err
-                if net_err.code == 429:
-                    raise RuntimeError(rate_limited_msg(image_ref, ref, net_err)) from net_err
-                if net_err.code == 404:
-                    raise RuntimeError(f"Image not found: '{image_ref}' does not exist on the registry.") from net_err
-            if not parsed.digest:
-                log_error(f"No cached manifest found for '{image_ref}' ({platform}).")
-            raise RuntimeError(f"Network error: {registry_failure(net_err)}") from net_err
-        save_manifest_cache(image_ref, platform, manifest, repo, image_config)
 
     n_layers = len(layers)
     if base is not None:

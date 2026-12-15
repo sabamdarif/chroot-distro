@@ -2,9 +2,10 @@
 # Copyright (C) 2025-2026 Md Arif
 """Publish install and restore state and validate optional backup metadata.
 
-The marker is synced before rootfs writes. A retry clears only the pinned,
-unmounted rootfs. Completion checks that both directories still occupy their
-original names before and after syncing marker removal. Both archive readers
+The marker is synced before rootfs writes. Reinstallation refuses live sessions
+and verifies mount cleanup before clearing the pinned rootfs. Completion checks
+that both directories still occupy their original names before and after syncing
+marker removal. Both archive readers
 limit the sidecar and keep valid metadata compatible with older backups.
 """
 
@@ -115,6 +116,22 @@ def clear_incomplete_rootfs(name: str, container_fd: int, rootfs_fd: int) -> Non
     _check_identity(name, container_fd, rootfs_fd)
     for child in dirfd.listdir_at(rootfs_fd):
         dirfd.rmtree_at(rootfs_fd, child, force=True, check_mount=check_mount)
+
+
+def prepare_reinstall(name: str, container_fd: int, rootfs_fd: int | None) -> None:
+    """Require an idle container and verify its pinned rootfs after cleanup."""
+    from chroot_distro.helpers import mount_manager, session, session_stop
+
+    active = session.get_active_chroot_pids(name)
+    if active or session.has_active_session(name):
+        raise RuntimeError(f"Cannot reinstall container '{name}': It has active sessions (PIDs: {active}).")
+    rootfs = container_rootfs(name)
+    if rootfs_fd is not None:
+        session_stop.cleanup_idle(name, rootfs)
+    mount_manager.ensure_no_mounts(rootfs)
+    if rootfs_fd is not None:
+        _check_identity(name, container_fd, rootfs_fd)
+        mount_manager.refuse_rootfs_mounts(rootfs_fd)
 
 
 def finish_install(name: str, container_fd: int, rootfs_fd: int, marker: str) -> None:

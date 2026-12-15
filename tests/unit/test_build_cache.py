@@ -19,7 +19,6 @@ DIFF = "sha256:" + "2b" * 32
 def _redirect(monkeypatch, tmp_path):
     index = tmp_path / "build_cache_index.json"
     monkeypatch.setattr(build_cache, "_INDEX_PATH", str(index))
-    monkeypatch.setattr(build_cache, "_INDEX_LOCK_PATH", str(index) + ".lock")
     return index
 
 
@@ -149,13 +148,7 @@ def test_recipe_hash_perturbed_by_mount_flag():
 
 # ── planted entries ───────────────────────────────────────────────────────────
 #
-# The index and its lock live in the download cache, which on Termux sits under
-# the $PREFIX bound read-write into every non-isolated container. Both names are
-# fixed, so a guest can leave something of its own standing under either one.
-# The index is read, so what matters there is that a plant is never followed and
-# never believed; the lock is created, so what matters there is that a plant is
-# replaced -- and that a plant which cannot be replaced still leaves the build
-# able to record its step.
+# The index is guest-reachable on Termux; its coordination lock is protected.
 
 
 def test_a_planted_symlink_over_the_index_is_not_read(monkeypatch, tmp_path):
@@ -205,8 +198,6 @@ def test_a_planted_symlink_over_the_lock_is_left_in_place(monkeypatch, tmp_path)
 
 
 def test_a_directory_at_the_lock_name_still_records_the_step(monkeypatch, tmp_path):
-    # Unlike a container lock, an unserialised record() risks a concurrent
-    # build's entry and nothing else, so it goes ahead without the flock.
     index = _redirect(monkeypatch, tmp_path)
     planted = tmp_path / (index.name + ".lock")
     planted.mkdir()
@@ -216,6 +207,43 @@ def test_a_directory_at_the_lock_name_still_records_the_step(monkeypatch, tmp_pa
 
     assert build_cache.lookup("h") is not None
     assert (planted / "occupied").exists()
+
+
+@pytest.mark.parametrize("failure", ["open", "flock"])
+def test_index_update_requires_protected_lock(monkeypatch, tmp_path, failure):
+    import fcntl
+    from chroot_distro.helpers import holder_state
+
+    index = _redirect(monkeypatch, tmp_path)
+    target, name = (holder_state, "open_lock") if failure == "open" else (fcntl, "flock")
+    def refuse(*args, **kwargs):
+        raise OSError("injected lock failure")
+    with monkeypatch.context() as fault:
+        fault.setattr(target, name, refuse)
+        with pytest.raises(OSError, match="injected lock failure"):
+            build_cache.record("h", LAYER, DIFF, 1)
+    assert not index.exists()
+    build_cache.record("h", LAYER, DIFF, 1)
+    assert build_cache.lookup("h") is not None
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires fork")
+def test_concurrent_index_updates_keep_every_entry(monkeypatch, tmp_path, protected_runtime):
+    _redirect(monkeypatch, tmp_path)
+    workers = []
+    for number in range(8):
+        child = os.fork()
+        if child == 0:
+            try:
+                build_cache.record(str(number), LAYER, DIFF, 1)
+                os._exit(0)
+            except BaseException:
+                os._exit(1)
+        workers.append(child)
+    assert [os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]) for child in workers] == [0] * 8
+    assert all(build_cache.lookup(str(number)) is not None for number in range(8))
+    assert len(list(protected_runtime.glob("build-index-*.lock"))) == 1
+    assert not (tmp_path / "build_cache_index.json.lock").exists()
 
 
 def test_discard_index_drops_a_planted_symlink_without_following_it(monkeypatch, tmp_path):
@@ -252,7 +280,6 @@ def _nested(monkeypatch, tmp_path):
     monkeypatch.setattr(atomic, "_STATE_ROOTS", (str(runtime),))
     index = runtime / "cache" / "build_cache_index.json"
     monkeypatch.setattr(build_cache, "_INDEX_PATH", str(index))
-    monkeypatch.setattr(build_cache, "_INDEX_LOCK_PATH", str(index) + ".lock")
     return index
 
 

@@ -208,8 +208,8 @@ def test_one_image_is_one_cache_entry_and_one_lock():
     # they must address one cache entry and take one lock.
     from chroot_distro.arch import Platform
     from chroot_distro.helpers.docker.cache import manifest_cache_path
-    from chroot_distro.locking import _build_lock_path
+    from chroot_distro.locking import BuildLock
 
     platform = Platform("linux", "amd64", "")
     assert manifest_cache_path("myapp", platform) == manifest_cache_path("docker.io/library/myapp:latest", platform)
-    assert _build_lock_path("myapp", "x86_64") == _build_lock_path("docker.io/library/myapp:latest", "x86_64")
+    assert BuildLock("myapp", "x86_64").lock_path == BuildLock("docker.io/library/myapp:latest", "x86_64").lock_path

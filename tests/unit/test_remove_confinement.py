@@ -10,7 +10,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from chroot_distro import dirfd, paths, progress
+from chroot_distro import dirfd, locking, paths, progress
 from chroot_distro.commands import remove
 from chroot_distro.exceptions import ChrootDistroError
 
@@ -338,3 +338,109 @@ def test_directory_substituted_before_open_cannot_redirect_delete(tmp_path, monk
     assert remove._remove_path(str(tree)) is False
     assert (outside / "keep").read_text() == "KEEP"
     assert (original / "guest").exists()
+
+
+def legacy_entries(store):
+    locks = store.runtime / "locks"
+    locks.mkdir()
+    (locks / "box.lock").touch()
+    (locks / "box.info").write_text("stale holder")
+    (locks / "other.lock").touch()
+    return locks
+
+
+def test_legacy_cleanup_follows_tree_deletion_under_protected_lock(store, monkeypatch):
+    locks = legacy_entries(store)
+    monkeypatch.setattr(remove, "ContainerLock", locking.ContainerLock)
+    with locking.ContainerLock("box", True) as holder:
+        protected = holder.lock_path
+        identity = os.stat(protected)
+    original = remove.remove_legacy_container_locks
+    def cleanup(name, *, directory):
+        assert not store.data.exists()
+        assert not store.rootfs.parent.exists()
+        assert locking.container_busy_status("box") == "in use"
+        original(name, directory=directory)
+    monkeypatch.setattr(remove, "remove_legacy_container_locks", cleanup)
+    run_remove()
+    assert sorted(p.name for p in locks.iterdir()) == ["other.lock"]
+    assert os.path.samestat(identity, os.stat(protected))
+    with locking.ContainerLock("box", True):
+        pass
+
+
+@pytest.mark.parametrize("error", [ChrootDistroError("surviving processes"), OSError("unmount failed")])
+def test_failed_stop_preserves_trees_and_legacy_entries(store, monkeypatch, error):
+    locks = legacy_entries(store)
+    monkeypatch.setattr(remove, "ContainerLock", locking.ContainerLock)
+    monkeypatch.setattr(remove.session_stop, "stop", Mock(side_effect=error))
+    with pytest.raises(ChrootDistroError, match="use 'kill'"):
+        run_remove()
+    assert (store.rootfs / "kept").read_text() == "guest"
+    assert (store.data / "run.log").read_text() == "log"
+    assert (locks / "box.info").read_text() == "stale holder"
+    assert (locks / "box.lock").is_file()
+    assert not (store.rootfs.parent / ".install-incomplete").exists()
+    with locking.ContainerLock("box", True):
+        pass
+
+
+def test_tree_deletion_failure_retains_legacy_entries_for_retry(store, monkeypatch):
+    locks = legacy_entries(store)
+    original = remove._remove_path
+    with monkeypatch.context() as fault:
+        fault.setattr(remove, "_remove_path", lambda path, *a, **kw: False if path == str(store.rootfs) else original(path, *a, **kw))
+        with pytest.raises(SystemExit, match="1"):
+            run_remove()
+    assert (store.rootfs.parent / ".install-incomplete").is_file()
+    assert (locks / "box.lock").is_file()
+    assert (locks / "box.info").is_file()
+    run_remove()
+    assert not store.rootfs.parent.exists()
+    assert not (locks / "box.lock").exists()
+    assert not (locks / "box.info").exists()
+
+
+def test_legacy_cleanup_failure_reports_removed_container_and_releases_lock(store, monkeypatch, capsys):
+    locks = legacy_entries(store)
+    (locks / "box.info").unlink()
+    (locks / "box.info").mkdir()
+    monkeypatch.setattr(remove, "ContainerLock", locking.ContainerLock)
+    with pytest.raises(ChrootDistroError, match="was removed, but legacy lock cleanup failed"):
+        run_remove()
+    assert not store.rootfs.parent.exists()
+    assert not store.data.exists()
+    assert "Finished removing" not in capsys.readouterr().err
+    assert (locks / "box.lock").is_file()
+    with locking.ContainerLock("box", True):
+        pass
+
+
+def test_legacy_links_are_unlinked_without_touching_target(store, tmp_path):
+    locks = legacy_entries(store)
+    outside = tmp_path / "host"
+    outside.write_text("KEEP")
+    (locks / "box.info").unlink()
+    (locks / "box.info").symlink_to(outside)
+    run_remove()
+    assert outside.read_text() == "KEEP"
+    assert not (locks / "box.info").is_symlink()
+
+
+def test_legacy_directory_pin_survives_path_replacement(store, monkeypatch, tmp_path):
+    locks = legacy_entries(store)
+    saved = locks.with_name("old-locks")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "box.info").write_text("KEEP")
+    original = remove._remove_path
+    def replace(path, *a, **kw):
+        if not saved.exists():
+            locks.rename(saved)
+            locks.symlink_to(outside, target_is_directory=True)
+        return original(path, *a, **kw)
+    monkeypatch.setattr(remove, "_remove_path", replace)
+    run_remove()
+    assert (outside / "box.info").read_text() == "KEEP"
+    assert not (saved / "box.lock").exists()
+    assert not (saved / "box.info").exists()

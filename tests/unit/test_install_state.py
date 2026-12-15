@@ -1,6 +1,7 @@
 """Install state stays tied to the descriptors that were opened for it."""
 
 import errno
+import json
 import os
 import stat
 from types import SimpleNamespace
@@ -18,9 +19,12 @@ def store(tmp_path, monkeypatch):
     containers = tmp_path / "data" / "chroot-distro" / "containers"
     monkeypatch.setattr(paths, "CONTAINERS_DIR", str(containers))
     monkeypatch.setattr(paths, "IS_TERMUX", False)
-    monkeypatch.setattr(locking, "RUNTIME_DIR", str(containers.parent))
+    monkeypatch.setattr(paths, "RUNTIME_DIR", str(containers.parent))
     monkeypatch.setattr(install, "IS_TERMUX", False)
-    monkeypatch.setattr(install, "pull_image", Mock(return_value=None))
+    def pull(*args, before_apply=None, **kwargs):
+        if before_apply is not None:
+            before_apply()
+    monkeypatch.setattr(install, "pull_image", Mock(side_effect=pull))
     monkeypatch.setattr(install, "_print_start_hints", Mock())
     return containers
 
@@ -33,6 +37,7 @@ def marked_tree(store):
     rootfs = store / "box" / "rootfs"
     rootfs.mkdir(parents=True)
     (rootfs.parent / ".install-incomplete").touch()
+    (rootfs.parent / "manifest.json").write_text(json.dumps({"image_ref": "alpine", "arch": "x86_64"}))
     return rootfs
 
 
@@ -120,7 +125,7 @@ def test_replaced_storage_is_preserved(store, monkeypatch, part, failure):
         assert (container / "manifest.json").is_file()
 
 
-def test_retry_clears_pinned_rootfs_and_stale_metadata(store, monkeypatch, tmp_path):
+def test_archive_retry_refuses_unverifiable_source(store, monkeypatch, tmp_path):
     rootfs = marked_tree(store)
     (rootfs / "old").write_text("old")
     (rootfs.parent / "manifest.json").write_text('{"image_ref":"old"}')
@@ -128,21 +133,15 @@ def test_retry_clears_pinned_rootfs_and_stale_metadata(store, monkeypatch, tmp_p
     archive = tmp_path / "plain.tar"
     archive.touch()
 
-    def extract(path, fd, arch, *, require_platform):
-        assert os.fstat(fd).st_ino == original_inode
-        assert os.listdir(fd) == []
-        assert (rootfs.parent / ".install-incomplete").is_file()
-        assert not (rootfs.parent / "manifest.json").exists()
-        output, _ = dirfd.open_new_at(fd, "new")
-        os.close(output)
-        return None
-
+    extract = Mock()
     monkeypatch.setattr(install, "install_from_local_file", extract)
-    install._run_install("box", str(archive), str(archive), None, "x86_64")
+    with pytest.raises(SystemExit, match="1"):
+        install._run_install("box", str(archive), str(archive), None, "x86_64")
+    extract.assert_not_called()
     assert rootfs.stat().st_ino == original_inode
-    assert (rootfs / "new").exists()
-    assert not (rootfs.parent / ".install-incomplete").exists()
-    assert not (rootfs.parent / "manifest.json").exists()
+    assert (rootfs / "old").read_text() == "old"
+    assert (rootfs.parent / ".install-incomplete").is_file()
+    assert (rootfs.parent / "manifest.json").read_text() == '{"image_ref":"old"}'
 
 
 @pytest.mark.parametrize("kind", ["regular", "symlink", "hardlink", "fifo", "directory"])
@@ -351,7 +350,7 @@ def test_directory_marker_refuses_retry_without_clearing_payload(store):
     with pytest.raises(SystemExit):
         run_install()
     assert (rootfs / "keep").read_text() == "KEEP"
-    install.pull_image.assert_not_called()
+    install.pull_image.assert_called_once()
 
 
 def test_interrupt_closes_descriptors_and_retains_marker(store, monkeypatch):
@@ -398,6 +397,7 @@ def test_install_rejects_substituted_atomic_publication(store, monkeypatch, tmp_
 
     monkeypatch.setattr(os, publish, substitute)
     install.pull_image.return_value = {"image_ref": "alpine", "manifest": {}, "image_config": {}}
+    install.pull_image.side_effect = None
     with pytest.raises(SystemExit):
         run_install()
     assert not paths.container_is_installed("box")
@@ -492,6 +492,7 @@ def test_marker_without_rootfs_is_listed_and_retryable(store, monkeypatch):
     container = store / "box"
     container.mkdir(parents=True)
     (container / ".install-incomplete").touch()
+    (container / "manifest.json").write_text(json.dumps({"image_ref": "alpine", "arch": "x86_64"}))
     assert list_cmd._iter_container_names() == ([], ["box"])
     run_install()
     assert paths.container_is_installed("box")

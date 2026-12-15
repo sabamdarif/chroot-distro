@@ -5,6 +5,7 @@
 The Linux /run and Android /mnt anchors sit outside automatic guest binds.
 A record belongs to one pinned runtime directory and one boot. Its FIFO
 lets the holder exit on kernels that lack descriptor-based signals.
+Device-wide locks use stable inodes here and never depend on storage paths.
 """
 
 from __future__ import annotations
@@ -30,7 +31,7 @@ from chroot_distro.syscalls._constants import CLONE_NEWNS, NS_FILE_MAP
 from chroot_distro.syscalls.process import open_process, send_signal, start_ticks
 
 __all__ = (
-    "HolderRecord", "authority", "boot_id", "file_id", "load", "namespace_ids", "open_lock",
+    "HolderRecord", "authority", "boot_id", "file_id", "load", "lock_name", "namespace_ids", "open_lock",
     "open_process", "publish", "record_name", "refuse_shared_authority", "start_ticks", "stop",
     "storage_key", "transaction", "verify",
 )
@@ -102,12 +103,16 @@ def storage_key(store: str) -> bytes:
     return os.fsencode(os.path.realpath(store))
 
 
+def lock_name(scope: str, name: str = "") -> str:
+    key = hashlib.sha256(os.fsencode(name)).hexdigest()
+    return f"{scope}-{key}.lock"
+
+
 def open_lock(scope: str, name: str = "", *, create: bool = True) -> int:
     """Open a host-wide lock inode independent of configured storage paths."""
-    key = hashlib.sha256(os.fsencode(name)).hexdigest()
     flags = os.O_RDWR | os.O_CREAT if create else os.O_RDONLY
     with authority(create=create) as directory_fd:
-        fd, info = dirfd.open_regular_at(directory_fd, f"{scope}-{key}.lock", flags, 0o600)
+        fd, info = dirfd.open_regular_at(directory_fd, lock_name(scope, name), flags, 0o600)
         if info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077:
             os.close(fd)
             raise PermissionError(errno.EPERM, "unsafe protected lock file")

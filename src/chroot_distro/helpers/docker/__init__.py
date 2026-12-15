@@ -16,7 +16,7 @@ from chroot_distro.helpers.docker.layers import (
     apply_layer,
     download_blob,
 )
-from chroot_distro.helpers.docker.pull import pull_image
+from chroot_distro.helpers.docker.pull import pull_image, resolve_image
 from chroot_distro.helpers.docker.push import push_image
 from chroot_distro.helpers.docker.refs import (
     ARCH_TO_DOCKER,
@@ -73,6 +73,7 @@ __all__ = (
     "push_image",
     "referenced_blob_digests",
     "registry_base_url",
+    "resolve_image",
     "save_manifest_cache",
     "validate_digest",
     "with_explicit_tag",

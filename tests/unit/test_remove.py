@@ -59,8 +59,6 @@ def test_remove_preserves_lock_taken_by_another_opener(tmp_path, monkeypatch):
     rootfs = container / "rootfs"
     rootfs.mkdir(parents=True)
     locks = tmp_path / "locks"
-    monkeypatch.setattr(locking, "RUNTIME_DIR", str(tmp_path))
-    monkeypatch.setattr(locking, "LOCKS_DIR", str(locks))
     monkeypatch.setattr(paths, "RUNTIME_DIR", str(tmp_path))
     monkeypatch.setattr(paths, "CONTAINERS_DIR", str(container.parent))
     monkeypatch.setattr(paths, "IS_TERMUX", False)

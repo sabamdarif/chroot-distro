@@ -459,7 +459,14 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
             "to select a local archive whose name also parses as a tagged image."
             "\n\n"
             "Layers are cached locally and reused on subsequent "
-            "installs of the same image."
+            "installs of the same image. Registry tags refresh before creating "
+            "container state; a failed image lookup creates no container or per-container lock."
+            "\n\n"
+            "An existing name accepts only the same registry/repository and architecture. "
+            "Change the tag to upgrade. Reinstallation replaces the rootfs and loses "
+            "local changes and installed packages. Stop sessions first. Use another name "
+            "or remove the container for a different source. Unverifiable metadata "
+            "and unfinished archive installs require removal before installing again."
             "\n\n"
             "The default name comes from the image name or the archive filename "
             "with its recognized extension removed. For a URL, the filename "
@@ -514,6 +521,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
         "summary": (
             "List installed chroot containers with rootfs size, image "
             "source (from manifest.json when available), and busy/idle status."
+            " On Termux, full reports need root; names-only list -q stays unprivileged."
         ),
         "options": [
             ("-h, --help", "Show this help."),
@@ -679,7 +687,12 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
     "remove": {
         "usage": "remove [OPTIONS] CONTAINER...",
         "aliases": ("rm",),
-        "summary": ("Permanently delete the specified chroot container. No confirmation is requested, be careful."),
+        "summary": (
+            "Stop sessions, verify mount cleanup, then permanently delete the container "
+            "and its runtime data. Cleanup failure prevents deletion. No confirmation "
+            "is requested. Successful removal frees the name for any image and removes "
+            "legacy lock files. Protected lock files remain reusable."
+        ),
         "options": [
             ("-h, --help", "Show this help."),
             ("-v, --verbose", "Log each deleted file."),
@@ -718,7 +731,7 @@ HELP_PAGES: dict[str, dict[str, typing.Any]] = {
             "Rebuild the specified container from the registry reference stored "
             "in its manifest. All current data inside the container will be lost."
             "\n\n"
-            "A digest pin requires registry access before clearing files. "
+            "Stop sessions first. Metadata and layers are fetched before clearing files. "
             "Archive installs need a saved registry tag. "
             "Run reset again to retry an incomplete reset."
         ),

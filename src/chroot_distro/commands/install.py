@@ -10,12 +10,15 @@ URL path with the longest recognized suffix stripped. A source without an
 inferable name requires `--name`. Archives can supply a registry tag for reset.
 
 The container and rootfs are pinned for marker, metadata, extraction and guest
-configuration writes. Publish and sync the marker before creating or clearing
-a rootfs. A retry clears only children of the pinned rootfs. Completion checks
-storage identities and syncs marker removal, attempting restoration if
-finalization fails. Reset retains the old manifest until replacement. A reset
-by digest validates registry metadata and downloads missing layers before
-marking and clearing an existing rootfs.
+configuration writes. Registry metadata is resolved before taking the container
+lock or creating its tree. Existing names permit only same-repository,
+same-architecture replacement, with tags allowed to change. Missing source
+metadata refuses replacement. Publish and sync the marker before creating or
+clearing a rootfs, and save the source before applying layers. A retry clears
+only children of the pinned rootfs. Completion checks storage identities and
+syncs marker removal, attempting restoration if finalization fails. Reset retains
+the old manifest until replacement. Registry reinstallation downloads missing
+layers before marking and clearing an existing rootfs.
 
 An archive downloaded from a URL stays on one anonymous file descriptor from
 download through extraction.
@@ -51,7 +54,7 @@ from chroot_distro.constants import (
     PROGRAM_NAME,
     layer_download_workers,
 )
-from chroot_distro.exceptions import MountError
+from chroot_distro.exceptions import ChrootDistroError
 from chroot_distro.helpers.android import configure_android_rootfs
 from chroot_distro.helpers.docker import (
     InvalidReferenceError,
@@ -59,14 +62,17 @@ from chroot_distro.helpers.docker import (
     parse_reference,
     parse_tag_reference,
     pull_image,
+    resolve_image,
     with_explicit_tag,
 )
 from chroot_distro.helpers.docker.cache import open_cache_directory
+from chroot_distro.helpers.docker.pull import ResolvedImage
 from chroot_distro.helpers.download import MAX_METADATA_BYTES, download_file
 from chroot_distro.helpers.install_state import (
     clear_incomplete_rootfs,
     create_install_rootfs,
     finish_install,
+    prepare_reinstall,
     validate_image_config_maps,
     write_incomplete_marker,
 )
@@ -76,13 +82,14 @@ from chroot_distro.helpers.rootfs import (
     write_resolv_conf,
 )
 from chroot_distro.locking import ContainerLock
-from chroot_distro.message import C, crit_error, is_quiet, log_error, log_info, msg, quote_path
+from chroot_distro.message import C, crit_error, is_quiet, log_error, log_info, msg, quote_path, warn
 from chroot_distro.names import is_valid_name, require_valid_name
 from chroot_distro.paths import (
     container_incomplete_marker,
     container_manifest,
     container_rootfs,
     open_container_dir,
+    read_container_manifest,
 )
 from chroot_distro.progress import clear_bar
 from chroot_distro.syscalls.mount import fd_path
@@ -217,9 +224,19 @@ def _install_one(image_ref: str, args, custom_container_name) -> None:
 
     insecure = getattr(args, "insecure", False)
 
+    resolved = None
+    if local_path is None and url is None:
+        try:
+            resolved = resolve_image(image_ref, platform_from_arch(dist_arch), insecure=insecure, refresh=True)
+            validate_image_config_maps(resolved[0].config.get("config") or {})
+        except (OSError, RuntimeError, ValueError) as exc:
+            log_error(f"Failed to install: {exc}")
+            sys.exit(1)
+
     with ContainerLock(install_name, exclusive=True, command="install"):
         _run_install(
-            install_name, image_ref, local_path, url, dist_arch, insecure=insecure, require_platform=bool(raw_arch)
+            install_name, image_ref, local_path, url, dist_arch, insecure=insecure,
+            require_platform=bool(raw_arch), resolved=resolved,
         )
 
 
@@ -299,6 +316,45 @@ def _print_start_hints(install_name: str, container_fd: int, rootfs_fd: int) -> 
         _hint("Run entrypoint:", f"{PROGRAM_NAME} run {install_name}")
 
 
+def _validate_reinstall_source(name: str, image_ref: str, arch: str, container_fd: int) -> None:
+    try:
+        saved = read_container_manifest(name, dir_fd=container_fd)
+        raw_ref = saved.get("image_ref")
+        if not isinstance(raw_ref, str):
+            raise ValueError("image reference is unavailable")
+        old = parse_reference(raw_ref)
+        new = parse_reference(image_ref)
+        if old.registry:
+            old = parse_reference(f"{old.registry.lower()}/{old.repo}")
+        if new.registry:
+            new = parse_reference(f"{new.registry.lower()}/{new.repo}")
+        saved_arch = saved.get("arch")
+        if not isinstance(saved_arch, str) or normalize_arch(saved_arch) != arch:
+            raise ValueError("architecture differs or is unavailable")
+        if (old.registry, old.repo) != (new.registry, new.repo):
+            raise ValueError("image repository differs")
+        if saved.get("manifest") is not None and not isinstance(saved["manifest"], dict):
+            raise ValueError("image manifest must be an object")
+        validate_image_config_maps(image_config_from_manifest(saved))
+    except (OSError, ValueError, RuntimeError, RecursionError) as exc:
+        raise RuntimeError(
+            f"container '{name}' already exists with a different or unverifiable image source. "
+            "Use a different name or remove it first."
+        ) from exc
+
+
+def _save_install_manifest(container_fd: int, leaf: str, image_ref: str, arch: str, metadata: dict) -> None:
+    data = {
+        "image_ref": image_ref,
+        "arch": metadata.get("arch") or arch,
+        "manifest": metadata.get("manifest") or {},
+        "image_config": metadata.get("image_config") or {},
+    }
+    validate_image_config_maps(image_config_from_manifest(data))
+    with atomic_write(leaf, mode=0o644, dir_fd=container_fd) as stream:
+        json.dump(data, stream, indent=2)
+
+
 def _run_install(
     install_name: str,
     image_ref: str,
@@ -309,6 +365,7 @@ def _run_install(
     *,
     require_platform: bool = False,
     reset_from: tuple[int, int | None] | None = None,
+    resolved: ResolvedImage | None = None,
 ) -> None:
     """Install under the container lock, optionally replacing a pinned rootfs."""
     quiet = is_quiet()
@@ -320,10 +377,15 @@ def _run_install(
     manifest_leaf = os.path.basename(container_manifest(install_name))
     container_fd = None
     rootfs_fd = None
+    occupied = False
     interrupted = False
     try:
+        if reset_from is not None and resolved is None:
+            resolved = resolve_image(image_ref, platform_from_arch(dist_arch), insecure=insecure, refresh=True)
+            validate_image_config_maps(resolved[0].config.get("config") or {})
         if reset_from is None:
             container_fd = open_container_dir(install_name, create=True)
+            occupied = bool(dirfd.listdir_at(container_fd))
             try:
                 dirfd.lstat_at(container_fd, marker)
             except FileNotFoundError:
@@ -338,17 +400,13 @@ def _run_install(
                 rootfs_fd = os.dup(reset_from[1])
             incomplete = True
 
-        if rootfs_fd is not None and not incomplete:
-            if not quiet:
-                msg()
-            crit_error(f"container '{install_name}' already exists. Specify a different name with '--name NAME'.")
-            if not quiet:
-                msg()
-                _print_start_hints(install_name, container_fd, rootfs_fd)
-                _hint("Reinstall:", f"{PROGRAM_NAME} reset {install_name}")
-                _hint("Uninstall:", f"{PROGRAM_NAME} remove {install_name}")
-                msg()
-            sys.exit(1)
+        if reset_from is None and occupied:
+            if local_path is not None or url is not None:
+                raise RuntimeError(f"container '{install_name}' already exists; archive source identity is unverifiable.")
+            _validate_reinstall_source(install_name, image_ref, dist_arch, container_fd)
+            prepare_reinstall(install_name, container_fd, rootfs_fd)
+        if rootfs_fd is not None:
+            warn(f"Reinstalling '{install_name}' replaces its rootfs. Local changes and installed packages will be lost.")
 
         if local_path is not None:
             log_info(f"Installing from '{quote_path(os.path.basename(local_path))}' as '{install_name}'...")
@@ -362,24 +420,28 @@ def _run_install(
                 log_info(f"Parallel download workers: {workers}")
 
         before_apply = None
+        source_metadata = None if resolved is None else {
+            "manifest": resolved[0].manifest, "image_config": resolved[0].config,
+        }
         if rootfs_fd is None:
             rootfs_fd = create_install_rootfs(container_fd, rootfs_leaf, marker, incomplete=incomplete)
+            if source_metadata is not None:
+                _save_install_manifest(container_fd, manifest_leaf, image_ref, dist_arch, source_metadata)
         else:
             def clear_existing_rootfs() -> None:
                 write_incomplete_marker(marker, dir_fd=container_fd)
-                if reset_from is None:
+                if reset_from is None and source_metadata is not None:
+                    _save_install_manifest(container_fd, manifest_leaf, image_ref, dist_arch, source_metadata)
+                if reset_from is None and incomplete:
                     log_info(f"Found remnants of an interrupted install of '{install_name}'. Removing and reinstalling...")
                 else:
                     log_info(f"Clearing rootfs of '{install_name}'...")
                 clear_incomplete_rootfs(install_name, container_fd, rootfs_fd)
 
-            if reset_from is not None and parse_reference(image_ref).digest:
+            if local_path is None and url is None:
                 before_apply = clear_existing_rootfs
             else:
                 clear_existing_rootfs()
-        if reset_from is None:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(manifest_leaf, dir_fd=container_fd)
 
         if local_path is not None:
             log_info("Extracting rootfs from archive...")
@@ -397,6 +459,7 @@ def _run_install(
         else:
             metadata = pull_image(
                 image_ref, rootfs_fd, platform_from_arch(dist_arch), insecure=insecure, before_apply=before_apply,
+                resolved=resolved,
             )
 
         if metadata is not None:
@@ -408,22 +471,10 @@ def _run_install(
                     saved_ref = ""
             else:
                 saved_ref = saved_ref or image_ref
-            manifest_data = {
-                "image_ref": saved_ref,
-                "arch": metadata.get("arch") or dist_arch,
-                "manifest": metadata.get("manifest") or {},
-                "image_config": metadata.get("image_config") or {},
-            }
             try:
-                validate_image_config_maps(image_config_from_manifest(manifest_data))
+                _save_install_manifest(container_fd, manifest_leaf, saved_ref, dist_arch, metadata)
             except ValueError as exc:
                 raise RuntimeError(f"Invalid image metadata: {exc}") from exc
-            try:
-                with atomic_write(manifest_leaf, mode=0o644, dir_fd=container_fd) as fh:
-                    json.dump(manifest_data, fh, indent=2)
-            except OSError as exc:
-                crit_error(f"could not write manifest.json for '{install_name}': {exc}")
-                sys.exit(1)
 
         try:
             etc_fd = dirfd.opendir_at(rootfs_fd, "etc")
@@ -447,7 +498,7 @@ def _run_install(
         clear_bar()
         log_error("Aborted by user.")
         interrupted = True
-    except (EOFError, OSError, tarfile.TarError, RuntimeError, MountError) as exc:
+    except (EOFError, OSError, tarfile.TarError, RuntimeError, ChrootDistroError) as exc:
         clear_bar()
         log_error(f"Failed to install: {exc}")
         sys.exit(1)

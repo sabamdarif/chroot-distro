@@ -85,7 +85,6 @@ def captured_run(tmp_path, monkeypatch):
     def run(config, **arg_overrides):
         name, container = _write_manifest(tmp_path, config)
         monkeypatch.setattr("chroot_distro.paths.CONTAINERS_DIR", str(tmp_path / "containers"))
-        monkeypatch.setattr("chroot_distro.locking.RUNTIME_DIR", str(tmp_path))
         args = SimpleNamespace(
             container_name=name,
             run_args=[],
@@ -230,7 +229,6 @@ def test_run_refuses_malformed_manifest_objects(tmp_path, monkeypatch, capsys, m
     root.mkdir(parents=True)
     (root.parent / "manifest.json").write_text(json.dumps(manifest))
     monkeypatch.setattr(paths, "CONTAINERS_DIR", str(store))
-    monkeypatch.setattr("chroot_distro.locking.RUNTIME_DIR", str(tmp_path))
 
     with pytest.raises(SystemExit):
         command_run(SimpleNamespace(container_name="t"))

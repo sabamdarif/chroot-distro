@@ -3,8 +3,8 @@
 """`chroot-distro remove`: stop the container, unmount it, delete both its trees.
 
 Remove `containers/<name>/` and the per-container runtime state under
-`data/<name>/`. Keep the lock file because another command may already
-have it open when `remove` releases its flock.
+`data/<name>/`, then unlink that name's legacy lock and holder hint. The
+protected host lock stays held through cleanup and its inode is never removed.
 
 Sessions end the way `unmount` ends them, SIGTERM and then SIGKILL after a grace
 period, and a container with a process or a mount still standing afterwards is
@@ -27,7 +27,7 @@ from chroot_distro import dirfd
 from chroot_distro.exceptions import ChrootDistroError
 from chroot_distro.helpers import session_stop
 from chroot_distro.helpers.install_state import write_incomplete_marker
-from chroot_distro.locking import ContainerLock
+from chroot_distro.locking import ContainerLock, remove_legacy_container_locks
 from chroot_distro.message import crit_error, log_error, log_info, quote_path
 from chroot_distro.names import require_valid_name
 from chroot_distro.paths import (
@@ -36,6 +36,7 @@ from chroot_distro.paths import (
     container_incomplete_marker,
     container_rootfs,
     open_containers_dir,
+    open_legacy_locks_dir,
     open_runtime_data_dir,
 )
 
@@ -116,12 +117,27 @@ def _remove_one(container_name: str, verbose: bool) -> None:
 
         if rootfs_fd is not None:
             with session.lock(container_name) as state_fd:
-                session_stop.stop(container_name, rootfs_dir, state_fd)
+                try:
+                    session_stop.stop(container_name, rootfs_dir, state_fd)
+                except (ChrootDistroError, OSError) as exc:
+                    raise ChrootDistroError(
+                        f"Cannot remove '{container_name}': {exc} "
+                        "Exit its sessions or use 'kill', then retry removal."
+                    ) from exc
             if not os.path.samestat(os.fstat(rootfs_fd), dirfd.lstat_at(container_fd, rootfs_leaf)):
                 raise ChrootDistroError(f"Rootfs changed during removal of '{container_name}'.")
         elif session.has_active_session(container_name):
             raise ChrootDistroError(f"Container '{container_name}' still has an active session.")
         check_container_mount = mount_manager.rootfs_mount_check(container_fd)
+
+        legacy_fd = None
+        try:
+            legacy_fd = open_legacy_locks_dir()
+            pins.callback(os.close, legacy_fd)
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            raise ChrootDistroError(f"Cannot access legacy locks for '{container_name}': {exc}") from exc
 
         check_runtime_mount = None
         try:
@@ -196,6 +212,13 @@ def _remove_one(container_name: str, verbose: bool) -> None:
                 raise
             if on_remove is not None:
                 on_remove(container_path)
+            if legacy_fd is not None:
+                try:
+                    remove_legacy_container_locks(container_name, directory=legacy_fd)
+                except OSError as exc:
+                    raise ChrootDistroError(
+                        f"Container '{container_name}' was removed, but legacy lock cleanup failed: {exc}"
+                    ) from exc
         finally:
             if show_progress:
                 clear_bar()

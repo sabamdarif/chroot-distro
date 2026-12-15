@@ -23,8 +23,6 @@ def store(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "IS_TERMUX", False)
     monkeypatch.setattr(paths, "RUNTIME_DIR", str(runtime))
     monkeypatch.setattr(paths, "CONTAINERS_DIR", str(containers))
-    monkeypatch.setattr(locking, "RUNTIME_DIR", str(runtime))
-    monkeypatch.setattr(locking, "LOCKS_DIR", str(runtime / "locks"))
     monkeypatch.setattr(rename.session, "get_active_chroot_pids", lambda _: [])
     monkeypatch.setattr(rename.session, "has_active_session", lambda _: False)
     return containers, data

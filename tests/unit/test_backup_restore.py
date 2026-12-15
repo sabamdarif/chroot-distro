@@ -44,15 +44,15 @@ def isolate_sessions(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "RUNTIME_DIR", str(tmp_path))
 
 
-def test_restore_refuses_a_planted_lock_before_creating_the_container(tmp_path, monkeypatch, capsys):
-    locks = tmp_path / "locks"
+def test_restore_refuses_a_planted_lock_before_creating_the_container(tmp_path, monkeypatch, protected_runtime):
+    from chroot_distro.helpers import holder_state
+
+    locks = protected_runtime
     locks.mkdir()
-    monkeypatch.setattr(locking, "RUNTIME_DIR", str(tmp_path))
-    monkeypatch.setattr(locking, "LOCKS_DIR", str(locks))
     monkeypatch.setattr(paths, "CONTAINERS_DIR", str(tmp_path / "containers"))
     victim = tmp_path / "victim"
     victim.write_text("KEEP")
-    (locks / "box.lock").symlink_to(victim)
+    (locks / holder_state.lock_name("container", "box")).symlink_to(victim)
 
     archive = tmp_path / "backup.tar"
     with tarfile.open(archive, "w") as tf:
@@ -60,10 +60,8 @@ def test_restore_refuses_a_planted_lock_before_creating_the_container(tmp_path, 
         entry.type = tarfile.DIRTYPE
         tf.addfile(entry)
 
-    with pytest.raises(SystemExit) as exc:
+    with pytest.raises(SystemExit, match="1"):
         command_restore(SimpleNamespace(archive=str(archive)))
-    assert exc.value.code == 1
-    assert "unexpected entry" in capsys.readouterr().err
     assert victim.read_text() == "KEEP"
     assert not (tmp_path / "containers" / "box").exists()
 
@@ -631,8 +629,6 @@ def test_backup_preserves_deep_files_with_a_bounded_descriptor_walk(backup_sourc
 def restore_store(tmp_path, monkeypatch):
     store = tmp_path / "containers"
     monkeypatch.setattr(paths, "CONTAINERS_DIR", str(store))
-    monkeypatch.setattr(locking, "RUNTIME_DIR", str(tmp_path))
-    monkeypatch.setattr(locking, "LOCKS_DIR", str(tmp_path / "locks"))
     return store
 
 

@@ -15,7 +15,6 @@ DIFF = "sha256:" + "2b" * 32
 def _redirect(monkeypatch, tmp_path):
     index = tmp_path / "build_cache_index.json"
     monkeypatch.setattr(build_cache, "_INDEX_PATH", str(index))
-    monkeypatch.setattr(build_cache, "_INDEX_LOCK_PATH", str(index) + ".lock")
     return index
 
 

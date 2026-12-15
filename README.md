@@ -109,8 +109,14 @@ selects the image. Pinned installs fetch metadata and reuse cached layers.
 
 - To sign in for private images or after reaching Docker Hub's download limit,
   set [`CD_DOCKER_AUTH`](#environment-variables).
-- If `list` shows an unfinished install, unmount any folders still mounted
-  inside the container. Then run `install` again or delete it with `remove`.
+- An existing name accepts only the same registry/repository and CPU type.
+  Change its tag to upgrade, for example `install -n ubuntu ubuntu:26.04`.
+  **Reinstallation replaces the rootfs and loses local changes and packages.**
+  Stop its sessions first. A different source requires `remove` or another name.
+- Registry tags refresh before container state is created; digest requests stay
+  pinned. Failed image lookups leave no new container or per-container lock.
+- Retry an unfinished registry install with its saved source after unmounting,
+  or use `remove`. Missing source metadata and archive retries require removal.
 
 ```sh
 chroot-distro install --name alpine-dev alpine:latest
@@ -212,8 +218,8 @@ chroot-distro list [OPTIONS]
 Aliases: li, ls
 ```
 
-See your installed containers, their disk usage and whether they are in use.
-Unfinished installs and removals appear in a separate list.
+See installed containers, sizes and busy status (root required on Termux).
+Unfinished installs/removals appear separately; Termux `-q` stays unprivileged.
 
 | Option            | What it does                                                               |
 | ----------------- | -------------------------------------------------------------------------- |
@@ -328,11 +334,11 @@ before using `unmount`.
 chroot-distro reset [-q] [--allow-insecure] CONTAINER
 ```
 
-**Delete the container's files** and reinstall from the saved tag or digest.
-Digest pins require registry access before clearing files. Archive installs need
-a saved registry tag. If reinstalling fails after clearing files, run `reset`
-again. Use `-q` or `--quiet` to hide status messages. `--allow-insecure` allows
-HTTP or untrusted certificates for a custom registry. Docker Hub uses verified
+**Delete local changes and packages** and reinstall the saved tag or digest.
+Stop sessions first. Resolve metadata and download layers before clearing files.
+Archive installs need a saved registry tag. Retry a failed reset with `reset`.
+Use `-q` or `--quiet` to hide status messages. `--allow-insecure` permits HTTP
+or untrusted certificates for a custom registry. Docker Hub requires verified
 HTTPS.
 
 ### backup
@@ -592,8 +598,9 @@ Aliases: rm
 ```
 
 **Permanently delete a container and its data, with no confirmation.**
-The command first stops its programs and unmounts its folders. If removal
-fails and `list` shows an unfinished container, run `remove` again.
+Stopping or unmounting failure prevents deletion: exit sessions or use `kill`,
+then retry. For an unfinished removal shown by `list`, run `remove` again.
+Successful removal frees the name for any image and clears its legacy locks.
 
 Use `-v` or `--verbose` to show each deleted file, or `-q` or `--quiet` to hide
 status messages.
@@ -624,19 +631,21 @@ output to stderr. Scripts should ignore JSON keys they do not know.
 | Regular Linux | `~/.local/share/chroot-distro/`  | `~/.cache/chroot-distro/`              |
 | Termux        | `$PREFIX/var/lib/chroot-distro/` | `$PREFIX/var/lib/chroot-distro/cache/` |
 
-On Linux, `~` is root's home by default. Set `XDG_DATA_HOME` and
-`XDG_CACHE_HOME` to use other storage folders, including those in your previous
-home. If shell completion cannot read them, use `chroot-distro list -q`.
+On Linux, `~` is the invoking user's home. `XDG_DATA_HOME` and `XDG_CACHE_HOME`
+override these defaults. Automatic elevation preserves both locations for all
+commands, including `login --isolated`; it does not switch to root's folders.
 
 In the data folder, `containers/<name>/rootfs/` contains the container's files.
 `containers/<name>/manifest.json` saves image details. `data/<name>/` holds
-session hints and the background log, `run.log`. Lock files in `locks/` may
-remain after removal. The cache saves image layers in `oci_layers/` and
+session hints and the background log, `run.log`. Successful removal deletes
+that name's old `locks/*.lock` and `locks/*.info`. The cache uses `oci_layers/` and
 image manifests in `oci_manifests/`. Its `build_cache_index.json` tracks
 saved build steps.
 
-Session records and device-wide locks use `/run/chroot-distro` on Linux or
-`/mnt/chroot-distro` on Termux. Stop all sessions and commands before upgrading.
+Only protected locks coordinate commands: `/run/chroot-distro` on Linux and
+`/mnt/chroot-distro` on Termux. Lock files remain reusable after release and
+removal; their existence does not mean busy. Legacy locks are ignored. Stop all
+sessions and commands before upgrading; never run old and new versions together.
 
 ## Environment variables
 

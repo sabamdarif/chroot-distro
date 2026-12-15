@@ -27,10 +27,10 @@ entry shaped like one: the fields are read as a layer to apply and as the
 manifest a build publishes, and a miss costs a rebuild where a malformed entry
 costs a traceback or a stranger's file.
 
-`record()` and `merge_entries()` lock, because they are the read-modify-write
-cycles. `lookup()` and `entries_for()` read and `discard_index()` unlinks without
-one: none of them can observe a torn file, and where flock is unsupported the
-update falls back to last-writer-wins, which costs one entry.
+`record()` and `merge_entries()` hold a protected host lock for their
+read-modify-write cycles and refuse to update without it. `lookup()` and
+`entries_for()` read atomic snapshots. The CLI cache activity lock excludes
+updates while `discard_index()` removes the index.
 
 `entries_for()` and `merge_entries()` are the two halves `build_cache_io` moves a
 portable copy of this index through, and `entry_is_usable` is public because that
@@ -56,14 +56,13 @@ import stat
 import time
 import typing
 
-from chroot_distro import dirfd, locking
+from chroot_distro import dirfd
 from chroot_distro.atomic import atomic_write
 from chroot_distro.constants import BASE_CACHE_DIR, RUNTIME_DIR
 from chroot_distro.helpers.docker import is_valid_digest
 from chroot_distro.helpers.layer_diff import snapshot
 
 _INDEX_PATH = os.path.join(BASE_CACHE_DIR, "build_cache_index.json")
-_INDEX_LOCK_PATH = _INDEX_PATH + ".lock"
 
 # What the index is allowed to cost to read.
 #
@@ -120,34 +119,12 @@ def _index_dir_fd(*, create: bool = False) -> int:
 
 @contextlib.contextmanager
 def _index_lock() -> typing.Iterator[None]:
-    """Hold an exclusive flock on the index for the read-modify-write cycle.
+    """Serialize index read-modify-write cycles with a protected host lock."""
+    from chroot_distro.helpers.holder_state import open_lock
 
-    The index is a single JSON file shared across all builds, so two
-    concurrent `record()` calls would otherwise read-modify-write
-    independently and the last writer would silently drop the other's
-    entry. The flock serialises updates; on filesystems that don't
-    support flock the call proceeds unlocked (last-writer-wins, same
-    behaviour as before).
-
-    `locking` opens the lock file relative to the index directory descriptor.
-    An unexpected entry leaves the index unlocked. A concurrent `record()` may
-    lose its update, but `atomic_write` still publishes a complete file.
-    """
+    fd = open_lock("build-index")
     try:
-        dir_fd = _index_dir_fd(create=True)
-    except OSError:
-        yield
-        return
-    try:
-        fd = locking.open_lock_file_at(dir_fd, os.path.basename(_INDEX_LOCK_PATH), _INDEX_LOCK_PATH)
-    finally:
-        os.close(dir_fd)
-    if fd is None:
-        yield
-        return
-    try:
-        with contextlib.suppress(OSError):
-            fcntl.flock(fd, fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX)
         yield
     finally:
         with contextlib.suppress(OSError):

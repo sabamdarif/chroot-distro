@@ -12,6 +12,8 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from chroot_distro.elevate import (
+    BASE_CACHE_DIR,
+    RUNTIME_DIR,
     _elevation_help_text,
     _find_escalation_tool,
     _forwarded_env,
@@ -100,7 +102,11 @@ def test_forwarded_env_only_present_vars():
         clear=True,
     ):
         values = _forwarded_env()
-    assert values == {"CD_USE_NS": "1", "CD_DOWNLOAD_WORKERS": "8"}
+    assert values == {
+        "CD_USE_NS": "1", "CD_DOWNLOAD_WORKERS": "8",
+        "XDG_DATA_HOME": os.path.abspath(os.path.dirname(RUNTIME_DIR)),
+        "XDG_CACHE_HOME": os.path.abspath(os.path.dirname(BASE_CACHE_DIR)),
+    }
 
 
 def test_forwarded_linux_env_preserves_storage_and_runtime_settings(tmp_path, monkeypatch):
@@ -114,7 +120,10 @@ def test_forwarded_linux_env_preserves_storage_and_runtime_settings(tmp_path, mo
         "CD_NO_BINFMT": "1",
     }
     with patch.dict(os.environ, {**settings, "XDG_DATA_HOME": "data", "XDG_CACHE_HOME": ""}, clear=True):
-        assert _forwarded_env() == {**settings, "XDG_DATA_HOME": str(tmp_path / "data")}
+        assert _forwarded_env() == {
+            **settings, "XDG_DATA_HOME": str(tmp_path / "data"),
+            "XDG_CACHE_HOME": os.path.abspath(os.path.dirname(BASE_CACHE_DIR)),
+        }
         assert _forwarded_env(termux=True)["CD_JSON"] == "1"
 
 
@@ -243,6 +252,66 @@ def test_linux_bootstrap_restores_cwd_and_fixed_env(help_text, prefix, tmp_path,
     assert run.returncode == 1
     assert run.stdout == ""
     assert "root re-entry failed" in run.stderr
+
+
+@pytest.mark.parametrize("tool", ["sudo", "doas", "pkexec", "su"])
+@pytest.mark.parametrize("storage", ["explicit", "relative", "unset", "empty", "mixed"])
+@pytest.mark.parametrize("isolated", [False, True])
+def test_linux_reentry_keeps_caller_storage_in_both_login_modes(tool, storage, isolated, tmp_path, monkeypatch):
+    from chroot_distro import elevate
+
+    if tool == "sudo" and sys.platform == "win32":
+        pytest.skip("sudo uses the Unix account database")
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    home = caller / "home"
+    data = home / ".local/share"
+    cache = home / ".cache"
+    monkeypatch.chdir(caller)
+    monkeypatch.setattr(elevate, "IS_TERMUX", False)
+    monkeypatch.setattr(elevate, "RUNTIME_DIR", str(data / "chroot-distro"))
+    monkeypatch.setattr(elevate, "BASE_CACHE_DIR", str(cache / "chroot-distro"))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.delenv("XDG_CACHE_HOME", raising=False)
+    if storage in {"explicit", "relative", "mixed"}:
+        data = caller / "custom data"
+        monkeypatch.setenv("XDG_DATA_HOME", "custom data" if storage == "relative" else str(data))
+    if storage in {"explicit", "relative"}:
+        cache = caller / "custom cache"
+        monkeypatch.setenv("XDG_CACHE_HOME", "custom cache" if storage == "relative" else str(cache))
+    if storage == "empty":
+        monkeypatch.setenv("XDG_DATA_HOME", "")
+        monkeypatch.setenv("XDG_CACHE_HOME", "")
+    prefix = ["su", "-c"] if tool == "su" else [tool, "--"]
+    monkeypatch.setattr(elevate, "_find_escalation_tool", lambda: prefix.copy())
+    monkeypatch.setattr(elevate, "_elevation_help_text", lambda *a, **kw: None)
+    monkeypatch.setattr(elevate, "send_handoff", lambda args: nullcontext(""))
+    source = str(Path(__file__).resolve().parents[2] / "src")
+    probe = (
+        f"import sys; sys.path.insert(0, {source!r}); "
+        "import json; from chroot_distro import constants, paths; "
+        "print(json.dumps([constants.RUNTIME_DIR, constants.BASE_CACHE_DIR, "
+        "paths.container_data_dir('alpine'), '--isolated' in sys.argv]))"
+    )
+    command = [sys.executable, "-c", probe, "login", "alpine"] + (["--isolated"] if isolated else [])
+    monkeypatch.setattr(elevate, "get_reexec_argv", lambda: command)
+    execvp = MagicMock()
+    monkeypatch.setattr(os, "execvp", execvp)
+
+    elevate_or_die(Namespace(isolated=isolated))
+
+    argv = execvp.call_args.args[1]
+    bootstrap = shlex.split(argv[-1]) if tool == "su" else argv[len(prefix):]
+    result = subprocess.run(
+        bootstrap, cwd=tmp_path,
+        env={"HOME": "/root", "XDG_DATA_HOME": "/root/.local/share", "XDG_CACHE_HOME": "/root/.cache"},
+        capture_output=True, text=True, check=True,
+    )
+    assert json.loads(result.stdout) == [
+        str(data / "chroot-distro"), str(cache / "chroot-distro"),
+        str(data / "chroot-distro/data/alpine"), isolated,
+    ]
 
 
 def test_elevation_fails_before_launch_if_cwd_is_gone(monkeypatch):

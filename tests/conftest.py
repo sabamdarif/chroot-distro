@@ -66,6 +66,7 @@ def protected_runtime(tmp_path, monkeypatch):
             os.close(fd)
 
     monkeypatch.setattr(holder_state, "authority", authority)
+    monkeypatch.setattr(holder_state, "authority_path", lambda: str(directory))
     return directory
 
 

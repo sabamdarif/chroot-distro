@@ -335,15 +335,13 @@ def test_command_copy_holds_the_container_lock_while_it_runs(rootfs, tmp_path, m
 
     locks = tmp_path / "locks"
     locks.mkdir()
-    monkeypatch.setattr("chroot_distro.locking.RUNTIME_DIR", str(tmp_path))
-    monkeypatch.setattr("chroot_distro.locking.LOCKS_DIR", str(locks))
     src = tmp_path / "f.txt"
     src.write_text("data")
 
     command_copy(Namespace(source=str(src), destination="distro:/f.txt", verbose=False, move=False, recursive=False))
 
     assert (rootfs / "f.txt").read_text() == "data"
-    assert sorted(os.listdir(locks)) == ["distro.info", "distro.lock"]
+    assert os.listdir(locks) == []
 
 
 # ── --chown ───────────────────────────────────────────────────────────────────
@@ -445,8 +443,6 @@ def test_invalid_transfer_spec_takes_precedence_over_busy_lock(tmp_path, monkeyp
 
     locks = tmp_path / "locks"
     locks.mkdir()
-    monkeypatch.setattr("chroot_distro.locking.RUNTIME_DIR", str(tmp_path))
-    monkeypatch.setattr("chroot_distro.locking.LOCKS_DIR", str(locks))
     valid, invalid = "a:/source", "z\n\\name:/file\r\\tail"
     source, destination = (invalid, valid) if invalid_first else (valid, invalid)
     invoke = command_copy if command == "copy" else command_sync
@@ -467,8 +463,6 @@ def test_move_source_requires_exclusive_lock(rootfs, tmp_path, monkeypatch):
     from chroot_distro.exceptions import LockConflictError
     from chroot_distro.locking import ContainerLock
 
-    monkeypatch.setattr("chroot_distro.locking.RUNTIME_DIR", str(tmp_path))
-    monkeypatch.setattr("chroot_distro.locking.LOCKS_DIR", str(tmp_path / "locks"))
     (rootfs / "source").write_text("payload")
     args = Namespace(source="distro:/source", destination=str(tmp_path / "dest"), move=True)
     with ContainerLock("distro", exclusive=False), pytest.raises(LockConflictError):
@@ -560,8 +554,6 @@ def test_transfer_between_containers_and_back_to_host(rootfs, tmp_path, monkeypa
 
     other_root = rootfs.parent.parent / "other" / "rootfs"
     other_root.mkdir(parents=True)
-    monkeypatch.setattr("chroot_distro.locking.RUNTIME_DIR", str(tmp_path))
-    monkeypatch.setattr("chroot_distro.locking.LOCKS_DIR", str(tmp_path / "locks"))
     (rootfs / "start").write_text("payload")
     invoke = command_copy if command == "copy" else command_sync
     invoke(Namespace(source="distro:/start", destination="other:/middle"))

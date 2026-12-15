@@ -90,7 +90,7 @@ def test_install_derives_url_name_and_passes_original_url(monkeypatch, url, name
 
     install.command_install(args)
 
-    run_install.assert_called_once_with(expected, url, None, url, "x86_64", insecure=False, require_platform=True)
+    run_install.assert_called_once_with(expected, url, None, url, "x86_64", insecure=False, require_platform=True, resolved=None)
 
 
 @pytest.mark.parametrize("ref", ["alpine:release.tar.gz", "registry.example:5000/team/alpine:release.tgz"])
@@ -99,10 +99,12 @@ def test_install_sends_archive_suffixed_tags_to_the_registry(monkeypatch, ref):
     monkeypatch.setattr(install, "_run_install", run_install)
     monkeypatch.setattr(install, "ContainerLock", lambda *args, **kwargs: nullcontext())
     args = SimpleNamespace(image_ref=[ref], override_arch="x86_64")
+    resolved = (SimpleNamespace(config={}), "", None)
+    monkeypatch.setattr(install, "resolve_image", Mock(return_value=resolved))
 
     install.command_install(args)
 
-    run_install.assert_called_once_with("alpine", ref, None, None, "x86_64", insecure=False, require_platform=True)
+    run_install.assert_called_once_with("alpine", ref, None, None, "x86_64", insecure=False, require_platform=True, resolved=resolved)
 
 
 @pytest.mark.parametrize(

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2025-2026 Md Arif
-"""Verify registry metadata through pull_image with a temporary manifest cache."""
+"""Verify registry metadata, preflight resolution and resolved-image reuse."""
 
 import hashlib
 import io
@@ -128,6 +128,64 @@ def test_verified_image_caches_exact_metadata_and_can_be_reused_offline(registry
     registry.requests.clear()
     assert registry.pull() == result
     assert registry.requests == []
+
+
+def test_install_preflight_refreshes_tag_and_applies_resolved_manifest_once(registry, tmp_path, monkeypatch):
+    from chroot_distro import paths
+
+    config = _descriptor(CONFIG)
+    old_manifest = _manifest(config, layers=[])
+    new_manifest = _manifest(config, layers=[{"digest": LAYER_DIGEST, "size": 5}])
+    cache.save_manifest_cache(REF, PLATFORM, {**json.loads(old_manifest), "_digest": _descriptor(old_manifest)["digest"]}, "project/image", json.loads(CONFIG))
+    registry.routes[TAG] = [_response(new_manifest, OCI_MANIFEST_MEDIA)]
+    registry.routes[API + "/blobs/" + config["digest"]] = [_response(CONFIG)]
+    containers = tmp_path / "containers"
+    monkeypatch.setattr(paths, "CONTAINERS_DIR", str(containers))
+    monkeypatch.setattr(install, "IS_TERMUX", False)
+    monkeypatch.setattr(install, "get_device_cpu_arch", lambda: "x86_64")
+
+    install.command_install(SimpleNamespace(image_ref=REF, custom_container_name="box"))
+
+    assert registry.requests == [TAG, API + "/blobs/" + config["digest"]]
+    assert registry.download_layers.call_count == 1
+    assert registry.apply_layer.call_count == 1
+    saved = json.loads((containers / "box/manifest.json").read_text())
+    assert saved["manifest"]["_digest"] == _descriptor(new_manifest)["digest"]
+
+
+def test_install_unknown_image_creates_no_per_container_state(registry, tmp_path, monkeypatch, protected_runtime):
+    from chroot_distro import paths
+
+    registry.routes[TAG] = [urllib.error.HTTPError(TAG, 404, "not found", {}, None)]
+    containers = tmp_path / "containers"
+    monkeypatch.setattr(paths, "CONTAINERS_DIR", str(containers))
+    monkeypatch.setattr(install, "get_device_cpu_arch", lambda: "x86_64")
+    with pytest.raises(SystemExit, match="1"):
+        install.command_install(SimpleNamespace(image_ref=REF, custom_container_name="debain"))
+    assert registry.requests == [TAG]
+    assert not containers.exists()
+    assert not protected_runtime.exists()
+    registry.download_layers.assert_not_called()
+    registry.apply_layer.assert_not_called()
+
+
+def test_refresh_keeps_locally_built_image_usable_without_registry(registry):
+    manifest = {"layers": []}
+    cache.save_manifest_cache(REF, PLATFORM, manifest, "project/image", {})
+    image, auth, base = pull.resolve_image(REF, PLATFORM, refresh=True)
+    assert image.manifest == manifest
+    assert auth == ""
+    assert base is None
+    assert registry.requests == []
+    pull.get_auth_token.assert_not_called()
+
+
+def test_failed_refresh_does_not_fall_back_to_stale_registry_manifest(registry):
+    cache.save_manifest_cache(REF, PLATFORM, {"layers": [], "_digest": LAYER_DIGEST}, "project/image", {})
+    registry.routes[TAG] = [urllib.error.HTTPError(TAG, 404, "not found", {}, None)]
+    with pytest.raises(RuntimeError, match="Image not found"):
+        pull.resolve_image(REF, PLATFORM, refresh=True)
+    assert registry.requests == [TAG]
 
 
 @pytest.mark.parametrize("indexed", [False, True])

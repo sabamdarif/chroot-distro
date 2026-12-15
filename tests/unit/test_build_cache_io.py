@@ -28,7 +28,6 @@ def caches(tmp_path, monkeypatch):
     index = tmp_path / "build_cache_index.json"
     monkeypatch.setattr(docker_cache, "LAYER_CACHE_DIR", str(layers))
     monkeypatch.setattr(build_cache, "_INDEX_PATH", str(index))
-    monkeypatch.setattr(build_cache, "_INDEX_LOCK_PATH", str(index) + ".lock")
     return SimpleNamespace(layers=layers, index=index, shared=tmp_path / "shared")
 
 

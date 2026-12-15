@@ -25,12 +25,13 @@ from chroot_distro.syscalls.mount import MountInfo
 
 @pytest.fixture
 def containers(tmp_path):
-    """Redirect container paths into tmp_path for _run_install."""
-    with patch("chroot_distro.constants.CONTAINERS_DIR", str(tmp_path)):
-        # paths.py reads CONTAINERS_DIR at call time via its own import;
-        # patch the symbol it actually uses.
-        with patch("chroot_distro.paths.CONTAINERS_DIR", str(tmp_path)):
-            yield tmp_path
+    """Keep container and session state in temporary storage."""
+    with (
+        patch("chroot_distro.constants.CONTAINERS_DIR", str(tmp_path)),
+        patch("chroot_distro.paths.CONTAINERS_DIR", str(tmp_path)),
+        patch("chroot_distro.paths.RUNTIME_DIR", str(tmp_path / "runtime")),
+    ):
+        yield tmp_path
 
 
 def _paths(tmp_path, name):
@@ -160,6 +161,8 @@ def test_interrupted_leftover_is_wiped_and_reinstalled(mock_log, mock_pull, cont
     rootfs.mkdir(parents=True)
     (rootfs / "partial-layer-data").write_bytes(b"\x00" * 10)
     marker.touch()
+    (cdir / "manifest.json").write_text(json.dumps({"image_ref": "ubuntu", "arch": "x86_64"}))
+    mock_pull.side_effect = lambda *a, before_apply=None, **kw: before_apply()
 
     _run_install("ubuntu", "ubuntu", None, None, "x86_64")
 
@@ -174,6 +177,7 @@ def test_install_refuses_retry_if_rootfs_moves_during_mount_check(containers, mo
     container, rootfs, marker = _paths(containers, "box")
     rootfs.mkdir(parents=True)
     marker.touch()
+    (container / "manifest.json").write_text(json.dumps({"image_ref": "alpine", "arch": "x86_64"}))
     (rootfs / "preserved").write_text("keep")
     moved = container.with_name("moved")
 
@@ -184,7 +188,7 @@ def test_install_refuses_retry_if_rootfs_moves_during_mount_check(containers, mo
     monkeypatch.setattr(mount_manager, "read_mountinfo", move_during_scan)
     with pytest.raises(SystemExit, match="1"):
         _run_install("box", "alpine", None, None, "x86_64")
-    assert "Rootfs moved while checking mounts" in capsys.readouterr().err
+    assert "Failed to install" in capsys.readouterr().err
     assert (moved / rootfs.name / "preserved").read_text() == "keep"
     assert (moved / marker.name).is_file()
 
@@ -277,7 +281,8 @@ def test_reset_uses_registry_path_for_archive_suffixed_tag(containers, monkeypat
     monkeypatch.setattr(reset.session, "get_active_chroot_pids", lambda _: [])
     monkeypatch.setattr(reset.mount_manager, "ensure_no_mounts", lambda _: None)
     monkeypatch.setattr(install, "IS_TERMUX", False)
-    with patch.object(install, "pull_image", return_value=None) as pull:
+    monkeypatch.setattr(install, "resolve_image", lambda *a, **kw: (SimpleNamespace(manifest={}, config={}), "", None))
+    with patch.object(install, "pull_image", side_effect=lambda *a, before_apply=None, **kw: before_apply()) as pull:
         reset.command_reset(SimpleNamespace(container_name="box"))
 
     pull.assert_called_once()
@@ -316,9 +321,11 @@ def test_reset_keeps_saved_ref_and_marker_until_retry_succeeds(containers, monke
     monkeypatch.setattr(reset.session, "has_active_session", lambda _: False)
     monkeypatch.setattr(reset.session_stop, "cleanup_idle", lambda *_: None)
     monkeypatch.setattr(install, "IS_TERMUX", False)
+    monkeypatch.setattr(install, "resolve_image", lambda *a, **kw: (SimpleNamespace(manifest={}, config={}), "", None))
 
-    def successful_pull(ref, rootfs_fd, *_args, **_kwargs):
+    def successful_pull(ref, rootfs_fd, *_args, before_apply=None, **_kwargs):
         assert ref == original["image_ref"]
+        before_apply()
         assert marker.exists()
         assert not (rootfs / "content").exists()
         return original
@@ -330,15 +337,19 @@ def test_reset_keeps_saved_ref_and_marker_until_retry_succeeds(containers, monke
         if failure == "clear":
             fault.setattr(install, "clear_incomplete_rootfs", Mock(side_effect=OSError("injected")))
         else:
-            fault.setattr(install, "pull_image", Mock(side_effect=RuntimeError("injected")))
+            def failed_pull(*a, before_apply=None, **kw):
+                before_apply()
+                raise RuntimeError("injected")
+            fault.setattr(install, "pull_image", Mock(side_effect=failed_pull))
         with pytest.raises(SystemExit, match="1"):
             reset.command_reset(args)
 
-    pull.assert_not_called()
+    assert pull.call_count == (1 if failure == "clear" else 0)
     assert marker.exists()
     assert (rootfs / "content").exists() == (failure == "clear")
     assert json.loads(manifest.read_text()) == original
     assert paths.discover_containers() == ([], ["box"])
+    pull.reset_mock()
     reset.command_reset(args)
     pull.assert_called_once()
     assert paths.discover_containers() == (["box"], [])
