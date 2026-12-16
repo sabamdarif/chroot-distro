@@ -46,8 +46,12 @@ for name in "${containers[@]}"; do
 	sudo chroot-distro remove "$name" 2>/dev/null || true
 done
 echo "=== Final state ==="
-sudo chroot-distro list
-echo "=== Cleanup complete ==="
-
-output=$(sudo chroot-distro list -q 2>&1)
-echo "Remaining containers: '$output'"
+if command -v chroot-distro >/dev/null 2>&1; then
+	sudo chroot-distro list
+	echo "=== Cleanup complete ==="
+	output=$(sudo chroot-distro list -q 2>&1)
+	echo "Remaining containers: '$output'"
+else
+	echo "chroot-distro not installed; skipping list"
+	echo "=== Cleanup complete ==="
+fi
