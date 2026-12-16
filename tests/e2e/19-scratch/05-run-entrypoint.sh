@@ -9,10 +9,11 @@ rm -rf /tmp/e2e-scratch-exec
 mkdir -p /tmp/e2e-scratch-exec
 cat >/tmp/e2e-scratch-exec/Dockerfile <<'DOCKERFILE'
 FROM alpine:latest AS bins
+RUN mkdir -p /export/lib && cp /bin/busybox /export/busybox && cp /lib/ld-musl-*.so.1 /export/lib/
 
 FROM scratch
-COPY --from=bins /bin/busybox /app/busybox
-COPY --from=bins /lib/ld-musl-*.so.1 /lib/
+COPY --from=bins /export/busybox /app/busybox
+COPY --from=bins /export/lib/ /lib/
 ENTRYPOINT ["/app/busybox", "echo"]
 CMD ["hello-from-scratch"]
 DOCKERFILE
