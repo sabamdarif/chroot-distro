@@ -81,9 +81,10 @@ if sudo chroot-distro login alpine -- test -e /tmp/should-not-run; then
 fi
 echo "PASS: --get-chroot-cmd prints the command without running it"
 
-who=$(sudo chroot-distro login debian --user nobody -- id -un)
-[ "$who" = "nobody" ] || {
-	echo "FAIL: --user nobody ran as $who"
+sudo chroot-distro login debian -- sh -c 'id e2euser >/dev/null 2>&1 || useradd -m -s /bin/sh e2euser'
+who=$(sudo chroot-distro login debian --user e2euser -- id -un)
+[ "$who" = "e2euser" ] || {
+	echo "FAIL: --user e2euser ran as $who"
 	exit 1
 }
 ids=$(sudo chroot-distro login debian --user 1234:1235 -- sh -c 'printf "%s:%s" "$(id -u)" "$(id -g)"')
