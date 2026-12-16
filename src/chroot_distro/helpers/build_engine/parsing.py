@@ -197,19 +197,21 @@ TAR_HEADER_BYTES = 265
 
 
 def is_tar_header(head: bytes) -> bool:
-    """True when *head* opens a tar / tar.gz / tar.bz2 / tar.xz stream.
+    """True when *head* opens a tar / tar.gz / tar.bz2 / tar.xz / tar.zst stream.
 
     A signature-only check, and it takes the bytes rather than a name: the one
     caller (ADD's auto-extract) already holds a descriptor on the file, so it
     sniffs the very inode it is about to read instead of resolving the path a
     second time and hoping for the same file.
     """
-    if len(head) < TAR_HEADER_BYTES:
-        return False
-    if head[257:263] == b"ustar\x00" or head[257:265] == b"ustar  \x00":
-        return True
     if head[:3] == b"\x1f\x8b\x08":
         return True
     if head[:3] == b"BZh":
         return True
-    return head[:6] == b"\xfd7zXZ\x00"
+    if head[:6] == b"\xfd7zXZ\x00":
+        return True
+    if head[:4] == b"\x28\xb5\x2f\xfd":
+        return True
+    if len(head) < TAR_HEADER_BYTES:
+        return False
+    return head[257:263] == b"ustar\x00" or head[257:265] == b"ustar  \x00"

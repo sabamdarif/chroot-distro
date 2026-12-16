@@ -128,10 +128,12 @@ def test_looks_like_url(value, expected):
         (b"\x1f\x8b\x08" + b"\x00" * 300, True),
         (b"BZh" + b"\x00" * 300, True),
         (b"\xfd7zXZ\x00" + b"\x00" * 300, True),
+        (b"\x28\xb5\x2f\xfd" + b"\x00" * 10, True),
         (b"\x00" * 300, False),
-        # Shorter than the ustar magic's offset, so nothing can be concluded.
+        # Small compressed tarballs can be well under 265 bytes.
+        (b"\x1f\x8b\x08" + b"\x00" * 10, True),
+        # Shorter than the ustar magic's offset with no compression header.
         (b"short", False),
-        (b"\x1f\x8b\x08" + b"\x00" * 10, False),
         (b"", False),
     ],
 )
