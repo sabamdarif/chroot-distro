@@ -36,7 +36,7 @@ containers=(
 	test-ratelim test-truncated-install lifecycle-tmp
 	xfer-a xfer-b xfer-from-backup xfer-plain-local xfer-plain-url
 	bfeat-stage1 bfeat-tag2 bfeat-onbuild bfeat-ns bfeat-iso bfeat-still-cached
-	reg-pulled reg-unauth reg-bad-redir reg-cached-app
+	reg-pulled reg-unauth reg-bad-redir reg-cached-app reg-alpine-warm
 )
 for name in "${containers[@]}"; do
 	sudo chroot-distro unmount "$name" 2>/dev/null || true

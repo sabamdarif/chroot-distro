@@ -16,6 +16,7 @@ sudo chroot-distro build /tmp/e2e-tar-ctx \
 	-t e2e-plain-tar:latest \
 	--export type=tar,dest=/tmp/e2e-tar-serve/rootfs.tar.gz \
 	--progress plain
+sudo chmod 0644 /tmp/e2e-tar-serve/rootfs.tar.gz
 
 sudo chroot-distro install /tmp/e2e-tar-serve/rootfs.tar.gz --name xfer-plain-local
 out=$(sudo chroot-distro login xfer-plain-local -- cat /plain-marker.txt)

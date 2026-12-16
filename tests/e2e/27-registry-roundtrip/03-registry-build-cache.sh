@@ -24,6 +24,9 @@ grep -q "Exported" /tmp/e2e-regcache-export.log
 echo "PASS: exported build cache to registry"
 
 sudo chroot-distro clear-cache
+# Re-cache alpine:latest anonymously so CD_DOCKER_AUTH is only sent to the mock registry.
+sudo chroot-distro install alpine:latest --name reg-alpine-warm
+sudo chroot-distro remove reg-alpine-warm
 
 sudo env CD_DOCKER_AUTH="user:pass" chroot-distro build /tmp/e2e-regcache-ctx \
 	-t e2e-regcache:latest \
