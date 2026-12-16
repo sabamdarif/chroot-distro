@@ -7,10 +7,15 @@ set -e
 
 chroot-distro help login 2>&1 | grep -q -- "--isolated"
 chroot-distro help build 2>&1 | grep -q -- "--target"
-chroot-distro h 2>&1 | grep -q "Usage:"
+chroot-distro h 2>&1 | grep -q "USAGE"
 echo "PASS: help subpages and alias work"
 
-chroot-distro search alpine -l 3 -q 2>&1 | grep -qi "alpine"
+chroot-distro search alpine -l 3 2>&1 | grep -qi "alpine"
+quiet_out=$(chroot-distro search alpine -l 3 -q 2>&1)
+if [ -n "$quiet_out" ]; then
+	echo "FAIL: search -q printed output: $quiet_out"
+	exit 1
+fi
 chroot-distro find alpine -l 2 2>&1 | grep -qi "alpine"
 echo "PASS: search --limit, --quiet and find alias work"
 

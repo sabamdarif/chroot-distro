@@ -15,6 +15,7 @@ echo "PASS: --minimal mode works"
 
 rm -rf /tmp/e2e-bind-rw /tmp/e2e-bind-ro /tmp/e2e-xdg-runtime /tmp/e2e-shared-tmp.txt
 mkdir -p /tmp/e2e-bind-rw /tmp/e2e-bind-ro /tmp/e2e-xdg-runtime
+chmod 0700 /tmp/e2e-xdg-runtime
 echo "from-host-rw" >/tmp/e2e-bind-rw/host.txt
 echo "from-host-ro" >/tmp/e2e-bind-ro/ro.txt
 echo "shared-tmp-val" >/tmp/e2e-shared-tmp.txt

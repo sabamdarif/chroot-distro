@@ -30,7 +30,7 @@ set -e
 	echo "FAIL: login entered a shell-less scratch container"
 	exit 1
 }
-echo "$login_err" | grep -q "use 'chroot-distro run scratch-exec' instead" || {
+echo "$login_err" | grep -qi "use 'chroot-distro run scratch-exec' instead" || {
 	echo "FAIL: login did not point at run: $login_err"
 	exit 1
 }
