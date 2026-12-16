@@ -41,7 +41,7 @@ set -e
 	echo "FAIL: ftp:// redirect was accepted by install"
 	exit 1
 }
-echo "$redir_err" | grep -q "only http:// and https:// URLs" || {
+echo "$redir_err" | grep -q "refused a redirect without a valid HTTP or HTTPS destination" || {
 	echo "FAIL: missing redirect refusal message: $redir_err"
 	exit 1
 }
