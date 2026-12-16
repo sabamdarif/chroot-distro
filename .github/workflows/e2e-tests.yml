@@ -24,6 +24,11 @@ jobs:
               with:
                   python-version: ${{ matrix.python-version }}
 
+            - name: Install QEMU user-mode emulator
+              run: |
+                  sudo apt-get update -qq
+                  sudo apt-get install -y --no-install-recommends qemu-user-static
+
             - name: Install chroot-distro
               run: |
                   # The suites run chroot-distro under sudo (root's install)

@@ -22,3 +22,16 @@ echo "PASS: the arm64 platform installed from the local cache"
 sudo chroot-distro info 2>&1 | tee /tmp/multi-info.txt >/dev/null
 grep "test-build-multi-arm" /tmp/multi-info.txt | grep -q "aarch64"
 echo "PASS: the installed rootfs is the aarch64 one"
+
+if command -v qemu-aarch64-static >/dev/null 2>&1 || command -v qemu-aarch64 >/dev/null 2>&1; then
+	arch_out=$(sudo chroot-distro login test-build-multi-arm -- uname -m)
+	[ "$arch_out" = "aarch64" ] || {
+		echo "FAIL: foreign arm64 guest reported uname -m='$arch_out'"
+		exit 1
+	}
+	report=$(sudo chroot-distro login test-build-multi-arm -- cat /report)
+	echo "$report" | grep -qx "target=linux/arm64"
+	echo "PASS: foreign aarch64 container executed via binfmt_misc"
+else
+	echo "NOTE: qemu-aarch64 not installed locally; foreign-arch login skipped"
+fi
